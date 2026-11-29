@@ -8,7 +8,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 use wirken_agent::skill::LoadedSignature;
-use wirken_agent::sse_approval_gate::resolve_webchat_timeout;
 use wirken_agent::{AgentFactory, session_id_for};
 use wirken_audit::{
     ActorKind, AlarmLog, AlarmVerifyStatus, AuditEvent, AuditLog, AuditWriter, SessionId,
@@ -4217,22 +4216,20 @@ fn conversation_rows(
 /// never leaves the gateway through this route; neither does the
 /// request id.
 ///
-/// `remaining_seconds` is null: the queue stores when a request was
-/// made but not the deadline the gate is waiting on, so a countdown
-/// would be a guess. `timeout_seconds` is the window the webchat gate
-/// applies, as configured.
-/// The same list scoped to one conversation. `mine` is that
-/// conversation's requests; `elsewhere` names each other webchat
-/// conversation holding one, with when it asked and nothing else: no
-/// request id and no trigger text, since the page navigates to it and
-/// never decides from here. With no conversation given, `mine` is the
-/// whole channel, as before.
+/// Scoped to one conversation, `mine` is that conversation's requests;
+/// `elsewhere` names each other webchat conversation holding one, with
+/// when it asked, how long it has left and nothing else: no request id
+/// and no trigger text, since the page navigates to it and never
+/// decides from here. With no conversation given, `mine` is the whole
+/// channel.
+///
+/// `timeout_seconds` and `remaining_seconds` come from the deadline the
+/// gate registered with the queue and waits until.
 fn approvals_snapshot_for(
     queue: &PendingApprovalQueue,
     conversation: Option<&str>,
 ) -> serde_json::Value {
-    use serde_json::{Value, json};
-    let timeout = resolve_webchat_timeout().as_secs();
+    use serde_json::json;
     let viewing = conversation.map(webchat_session_id);
     let mut mine = Vec::new();
     let mut elsewhere = Vec::new();
@@ -4245,6 +4242,7 @@ fn approvals_snapshot_for(
                     "requested_tier": entry.requested_tier,
                     "requested_at": entry.requested_at.to_rfc3339(),
                     "age_seconds": entry.age_seconds,
+                    "remaining_seconds": entry.remaining_seconds,
                 }));
                 continue;
             }
@@ -4266,8 +4264,8 @@ fn approvals_snapshot_for(
                 "requested_tier": entry.requested_tier,
                 "requested_at": entry.requested_at.to_rfc3339(),
                 "age_seconds": entry.age_seconds,
-                "timeout_seconds": timeout,
-                "remaining_seconds": Value::Null,
+                "timeout_seconds": entry.timeout_seconds,
+                "remaining_seconds": entry.remaining_seconds,
                 "trigger_message": trigger,
                 // The arguments the model sent and what it said
                 // alongside them. A card restored after a reload
@@ -7110,6 +7108,7 @@ mod tests {
             exec_runtime: None,
             session_id: session_id.into(),
             prompt_conversation: None,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         }
     }
 
@@ -7175,8 +7174,9 @@ mod tests {
     #[test]
     fn approvals_snapshot_scopes_to_webchat_and_counts_the_rest() {
         let queue = PendingApprovalQueue::new();
-        let (mine_id, _rx1) =
-            queue.register(pending("default/webchat/webchat-default", "clean up api-2"));
+        let mut mine_req = pending("default/webchat/webchat-default", "clean up api-2");
+        mine_req.deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let (mine_id, _rx1) = queue.register(mine_req);
         let (telegram_id, _rx2) = queue.register(pending(
             "default/telegram/-1001234",
             "a telegram user's words",
@@ -7189,11 +7189,12 @@ mod tests {
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0]["request_id"], mine_id);
         assert_eq!(mine[0]["trigger_message"], "clean up api-2");
-        assert!(
-            mine[0]["remaining_seconds"].is_null(),
-            "no deadline is stored"
-        );
-        assert!(mine[0]["timeout_seconds"].as_u64().unwrap() > 0);
+        // The countdown is the gate's deadline, not a configured window.
+        assert_eq!(mine[0]["timeout_seconds"], 90);
+        assert!((89..=90).contains(&mine[0]["remaining_seconds"].as_u64().unwrap()));
+        let other = approvals_snapshot_for(&queue, Some("c-0123456789ab"));
+        let elsewhere = other["elsewhere"].as_array().unwrap();
+        assert!((89..=90).contains(&elsewhere[0]["remaining_seconds"].as_u64().unwrap()));
         assert_eq!(v["other_channels"]["count"], 2);
         assert_eq!(v["other_channels"]["by_channel"]["telegram"], 1);
         assert_eq!(v["other_channels"]["by_channel"]["signal"], 1);

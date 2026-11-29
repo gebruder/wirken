@@ -122,6 +122,7 @@ impl ApprovalGate for SignalApprovalGate {
             return ApprovalOutcome::Timeout;
         };
 
+        let deadline = std::time::Instant::now() + self.timeout;
         let request = PendingRequest {
             agent_id: ctx.agent_id.clone(),
             session_id: ctx.session_id.clone(),
@@ -137,6 +138,7 @@ impl ApprovalGate for SignalApprovalGate {
                 .as_ref()
                 .map(|l| runtime_name(l.mode).to_string()),
             prompt_conversation: Some(target_conversation.clone()),
+            deadline,
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -189,8 +191,7 @@ impl ApprovalGate for SignalApprovalGate {
             "signal approval pending; awaiting operator decision via text command"
         );
 
-        let timeout = self.timeout;
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(decision)) => match decision {
                 PendingDecision::Allow { actor } => ApprovalOutcome::Approved { actor },
                 PendingDecision::Deny { reason, actor } => {

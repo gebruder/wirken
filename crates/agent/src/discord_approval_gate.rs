@@ -97,6 +97,7 @@ impl ApprovalGate for DiscordApprovalGate {
         };
 
         let runtime = ctx.exec_location.as_ref().map(|l| runtime_name(l.mode));
+        let deadline = std::time::Instant::now() + self.timeout;
         let (request_id, decided) = self.queue.register(PendingRequest {
             agent_id: ctx.agent_id.clone(),
             session_id: ctx.session_id.clone(),
@@ -109,6 +110,7 @@ impl ApprovalGate for DiscordApprovalGate {
             exec_location: ctx.exec_location.as_ref().map(|l| l.text.clone()),
             exec_runtime: runtime.map(str::to_string),
             prompt_conversation: Some(channel_id.clone()),
+            deadline,
         });
 
         let mut message = capnp::message::Builder::new_default();
@@ -145,7 +147,7 @@ impl ApprovalGate for DiscordApprovalGate {
             "discord approval: card sent, waiting for a decision"
         );
 
-        match tokio::time::timeout(self.timeout, decided).await {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), decided).await {
             Ok(Ok(PendingDecision::Allow { actor })) => ApprovalOutcome::Approved { actor },
             Ok(Ok(PendingDecision::Deny { reason, actor })) => {
                 ApprovalOutcome::Denied { reason, actor }
@@ -375,6 +377,7 @@ mod tests {
             exec_location: None,
             exec_runtime: None,
             prompt_conversation: Some(CHANNEL_ID.into()),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         });
         for decision in [Decision::Allow, Decision::Deny] {
             let custom_id = wirken_adapter_core::approval::encode(&ApprovalPayload {

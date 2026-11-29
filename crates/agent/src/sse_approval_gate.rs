@@ -115,6 +115,7 @@ impl ApprovalGate for SseApprovalGate {
             return ApprovalOutcome::Timeout;
         };
 
+        let deadline = std::time::Instant::now() + self.timeout;
         let request = PendingRequest {
             agent_id: ctx.agent_id.clone(),
             session_id: ctx.session_id.clone(),
@@ -130,6 +131,7 @@ impl ApprovalGate for SseApprovalGate {
                 .as_ref()
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
             prompt_conversation: None,
+            deadline,
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -147,6 +149,12 @@ impl ApprovalGate for SseApprovalGate {
                 .exec_location
                 .as_ref()
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
+            timeout_secs: u32::try_from(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs(),
+            )
+            .unwrap_or(u32::MAX),
         };
 
         if let Err(e) = sender.send(event).await {
@@ -167,8 +175,7 @@ impl ApprovalGate for SseApprovalGate {
             "webchat approval pending; awaiting operator decision via /api/approvals POST"
         );
 
-        let timeout = self.timeout;
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(decision)) => match decision {
                 PendingDecision::Allow { actor } => ApprovalOutcome::Approved {
                     // Default to the literal `"webchat"` label when
@@ -407,10 +414,18 @@ mod tests {
                 ref request_id,
                 tool_name,
                 triggering_agent,
+                timeout_secs,
                 ..
             } => {
                 assert_eq!(tool_name, "exec");
                 assert_eq!(triggering_agent, "default");
+                // The card counts down from what the queue holds: the
+                // deadline the gate waits until.
+                let wait = resolve_webchat_timeout().as_secs();
+                assert!(u64::from(timeout_secs) + 1 >= wait && u64::from(timeout_secs) <= wait);
+                let held = queue.show(request_id).expect("still pending");
+                assert_eq!(held.timeout_seconds, wait);
+                assert!(held.remaining_seconds.abs_diff(u64::from(timeout_secs)) <= 1);
                 request_id.clone()
             }
             other => panic!("expected ApprovalRequest, got {other:?}"),

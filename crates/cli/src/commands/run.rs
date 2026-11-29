@@ -6910,6 +6910,7 @@ mod agent_stop_tests {
             exec_location: None,
             exec_runtime: None,
             prompt_conversation: None,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         }
     }
 
@@ -6977,6 +6978,7 @@ mod stop_record_tests {
             exec_location: None,
             exec_runtime: None,
             prompt_conversation: None,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         });
         let withdrawn = queue.withdraw_all();
         assert_eq!(record_withdrawn_approvals(&log, &withdrawn), 1);
@@ -10487,6 +10489,7 @@ mod approver_removed_mid_run_tests {
             exec_location: None,
             exec_runtime: None,
             prompt_conversation: posted_in.map(str::to_string),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         }
     }
 

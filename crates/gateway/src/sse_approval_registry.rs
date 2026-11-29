@@ -99,6 +99,11 @@ pub enum SseEvent {
         exec_location: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exec_runtime: Option<String>,
+        /// Whole seconds left of the gate's wait when this event is
+        /// sent, from the deadline the gate registered with the queue.
+        /// The browser counts down from receipt; at zero the request
+        /// is treated as denied.
+        timeout_secs: u32,
     },
     /// Gateway → browser. Fires after the operator POSTs to
     /// /api/approvals/{request_id}. Distinct from
@@ -311,8 +316,10 @@ mod tests {
             exec_location: None,
             exec_runtime: None,
             arguments: None,
+            timeout_secs: 300,
         };
         let line = ev.to_sse_line();
+        assert!(line.contains(r#""timeout_secs":300"#), "{line}");
         assert!(line.starts_with("data: "));
         assert!(line.ends_with("\n\n"));
         let body = line

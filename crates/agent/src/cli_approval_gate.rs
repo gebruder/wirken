@@ -62,6 +62,7 @@ impl CliApprovalGate {
 #[async_trait]
 impl ApprovalGate for CliApprovalGate {
     async fn request_approval(&self, ctx: &PermissionDenialContext) -> ApprovalOutcome {
+        let deadline = std::time::Instant::now() + self.timeout;
         let request = PendingRequest {
             agent_id: ctx.agent_id.clone(),
             session_id: ctx.session_id.clone(),
@@ -77,6 +78,7 @@ impl ApprovalGate for CliApprovalGate {
                 .as_ref()
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
             prompt_conversation: None,
+            deadline,
         };
         let (request_id, rx) = self.queue.register(request);
         tracing::info!(
@@ -86,8 +88,7 @@ impl ApprovalGate for CliApprovalGate {
             "approval pending; awaiting operator decision via `wirken permissions pending approve`",
         );
 
-        let timeout = self.timeout;
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
             Ok(Ok(decision)) => match decision {
                 PendingDecision::Allow { actor } => ApprovalOutcome::Approved { actor },
                 PendingDecision::Deny { reason, actor } => {

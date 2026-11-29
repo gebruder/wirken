@@ -32,6 +32,14 @@ tagged.
   from another origin spends none of the page's quota
   (`a_refused_origin_spends_no_rate_limit_token`).
 
+### Added
+
+- Every approval gate registers its deadline with the pending queue and waits
+  until that instant. WebChat's `approval_request` event carries
+  `timeout_secs`, and `GET /api/approvals` reports `timeout_seconds` and
+  `remaining_seconds` from the deadline, on `elsewhere` entries too
+  (`an_entry_carries_the_deadline_its_gate_set`).
+
 ### Fixed
 
 - `wirken skills verify --strict` passes a bundle whose signer is delegated by

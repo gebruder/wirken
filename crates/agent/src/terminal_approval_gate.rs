@@ -112,6 +112,7 @@ impl ApprovalGate for TerminalApprovalGate {
             return client_gone();
         }
 
+        let deadline = std::time::Instant::now() + self.timeout;
         let request = PendingRequest {
             agent_id: ctx.agent_id.clone(),
             session_id: ctx.session_id.clone(),
@@ -127,6 +128,7 @@ impl ApprovalGate for TerminalApprovalGate {
                 .as_ref()
                 .map(|l| runtime_name(l.mode).to_string()),
             prompt_conversation: None,
+            deadline,
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -194,7 +196,7 @@ impl ApprovalGate for TerminalApprovalGate {
                 );
                 client_gone()
             }
-            () = tokio::time::sleep(self.timeout) => {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                 self.queue.forget(&request_id);
                 ApprovalOutcome::Timeout
             }

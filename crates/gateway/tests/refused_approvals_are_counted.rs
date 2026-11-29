@@ -58,6 +58,7 @@ fn pending(queue: &PendingApprovalQueue) -> String {
         exec_runtime: None,
         session_id: SESSION.to_string(),
         prompt_conversation: None,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
     });
     id
 }

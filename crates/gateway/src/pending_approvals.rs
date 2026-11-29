@@ -100,6 +100,11 @@ pub struct PendingRequest {
     /// Conversation the prompt was posted in. An adapter decision must
     /// come from it; `None` accepts no adapter decision.
     pub prompt_conversation: Option<String>,
+    /// When the gate stops waiting and the request times out. The gate
+    /// sets it before registering and waits until exactly this instant,
+    /// so a surface that counts down from it shows what the gate
+    /// enforces.
+    pub deadline: Instant,
 }
 
 /// Per-entry shape kept in the queue. The receiver half of the
@@ -110,6 +115,28 @@ struct Entry {
     requested_at: Timestamp,
     requested_instant: Instant,
     tx: oneshot::Sender<PendingDecision>,
+}
+
+impl Entry {
+    /// The gate's whole wait, from registration to its deadline, to
+    /// the nearest second. The gate takes its deadline a moment before
+    /// it registers, so the exact span is a hair under the timeout.
+    fn timeout_seconds(&self) -> u64 {
+        let span = self
+            .request
+            .deadline
+            .saturating_duration_since(self.requested_instant);
+        span.as_secs() + u64::from(span.subsec_millis() >= 500)
+    }
+
+    /// Whole seconds left before the gate times out, rounded down so
+    /// it never claims more time than there is.
+    fn remaining_seconds(&self, now: Instant) -> u64 {
+        self.request
+            .deadline
+            .saturating_duration_since(now)
+            .as_secs()
+    }
 }
 
 /// Every entry taken out of a queue at shutdown. While this is held the
@@ -153,6 +180,10 @@ pub struct PendingDetail {
     pub prompt_conversation: Option<String>,
     pub requested_at: Timestamp,
     pub age_seconds: u64,
+    /// The gate's whole wait and what is left of it; see
+    /// [`PendingRequest::deadline`].
+    pub timeout_seconds: u64,
+    pub remaining_seconds: u64,
 }
 
 /// Compact per-entry shape for the list path.
@@ -166,6 +197,9 @@ pub struct PendingSummary {
     pub requested_tier: String,
     pub requested_at: Timestamp,
     pub age_seconds: u64,
+    /// See [`PendingDetail::timeout_seconds`].
+    pub timeout_seconds: u64,
+    pub remaining_seconds: u64,
 }
 
 /// Default wall-clock cap on an awaiting `request_approval`.
@@ -286,6 +320,8 @@ impl PendingApprovalQueue {
                 requested_tier: e.request.requested_tier.clone(),
                 requested_at: e.requested_at,
                 age_seconds: now.saturating_duration_since(e.requested_instant).as_secs(),
+                timeout_seconds: e.timeout_seconds(),
+                remaining_seconds: e.remaining_seconds(now),
             })
             .collect()
     }
@@ -312,6 +348,8 @@ impl PendingApprovalQueue {
             prompt_conversation: e.request.prompt_conversation.clone(),
             requested_at: e.requested_at,
             age_seconds: now.saturating_duration_since(e.requested_instant).as_secs(),
+            timeout_seconds: e.timeout_seconds(),
+            remaining_seconds: e.remaining_seconds(now),
         })
     }
 
@@ -358,7 +396,30 @@ mod tests {
             exec_runtime: None,
             session_id: String::new(),
             prompt_conversation: None,
+            deadline: Instant::now() + Duration::from_secs(300),
         }
+    }
+
+    /// The list and show paths carry the deadline the gate set: its
+    /// whole span and what is left of it.
+    #[test]
+    fn an_entry_carries_the_deadline_its_gate_set() {
+        let q = PendingApprovalQueue::new();
+        let mut r = req("ls");
+        r.deadline = Instant::now() + Duration::from_secs(120);
+        let (id, _rx) = q.register(r);
+
+        let shown = q.show(&id).unwrap();
+        assert_eq!(shown.timeout_seconds, 120);
+        assert!((119..=120).contains(&shown.remaining_seconds));
+        let listed = q.list().into_iter().find(|s| s.request_id == id).unwrap();
+        assert_eq!(listed.timeout_seconds, 120);
+        assert!(listed.remaining_seconds <= 120);
+
+        let mut late = req("cat");
+        late.deadline = Instant::now();
+        let (late_id, _rx) = q.register(late);
+        assert_eq!(q.show(&late_id).unwrap().remaining_seconds, 0);
     }
 
     #[tokio::test]
