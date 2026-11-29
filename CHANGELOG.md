@@ -90,6 +90,12 @@ tagged.
   A sender refused on a channel that routes to the agent shows as a card with
   the channel, the full id, when, and `wirken senders add <channel> <id> --label
   …` to copy (`an_empty_chat_introduces_its_agent`).
+- WebChat's events route reports the chat's context now: `context_tokens`, the
+  prompt the newest model reply was sent (Anthropic's cached tokens added,
+  another provider's counted inside its input), and `context_budget`, the
+  agent's effective conversation budget. A compaction after the newest reply
+  leaves it unknown until the next one
+  (`the_events_route_reports_the_context_against_the_budget`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.

@@ -4354,7 +4354,17 @@ fn route_session_events(
             "events are served for webchat sessions only",
         ));
     }
-    let body = session_events(&shared.cfg, session_id, after);
+    let mut body = session_events(&shared.cfg, session_id, after);
+    // The window the agent's conversation is held to, for the share of
+    // it the chat holds now.
+    let budget = agent_of(session_id)
+        .and_then(|agent| shared.factory.agent_settings(agent))
+        .map(|(llm, _)| wirken_agent::context::effective_budget(llm.context_window));
+    if let Some(obj) = body.as_object_mut()
+        && obj.contains_key("context_tokens")
+    {
+        obj.insert("context_budget".into(), serde_json::json!(budget));
+    }
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -6184,6 +6194,11 @@ pub fn session_events(
     let mut last_compaction: Value = Value::Null;
     let mut head_seq: Option<u64> = None;
     let mut head_hash: Value = Value::Null;
+    // The prompt the newest model reply was sent, in tokens: what the
+    // session holds now. A compaction after it leaves it unknown until
+    // the next reply.
+    let mut context_tokens: Option<u64> = None;
+    let mut last_provider = String::new();
 
     for row in &rows {
         head_seq = Some(row.seq);
@@ -6247,9 +6262,12 @@ pub fn session_events(
                 model,
                 request_id,
                 ..
-            } => Some(json!({
-                "kind": "llm_request", "provider": provider, "model": model, "request_id": request_id,
-            })),
+            } => {
+                last_provider.clone_from(provider);
+                Some(json!({
+                    "kind": "llm_request", "provider": provider, "model": model, "request_id": request_id,
+                }))
+            }
             SessionEvent::LlmRequestFailed {
                 request_id,
                 error,
@@ -6264,11 +6282,22 @@ pub fn session_events(
                 finish_reason,
                 input_tokens: inp,
                 output_tokens: out,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
                 latency_ms,
                 total_cost_usd_micros,
                 ..
             } => {
                 llm_calls += 1;
+                // Anthropic counts cached prompt tokens apart from
+                // input_tokens; the other providers count them inside it.
+                let cached = if last_provider == "anthropic" {
+                    u64::from(*cache_read_input_tokens)
+                } else {
+                    0
+                };
+                context_tokens =
+                    Some(u64::from(*inp) + u64::from(*cache_creation_input_tokens) + cached);
                 input_tokens += u64::from(*inp);
                 output_tokens += u64::from(*out);
                 match total_cost_usd_micros {
@@ -6466,6 +6495,7 @@ pub fn session_events(
                 }))
             }
             SessionEvent::Compaction { extracts, .. } => {
+                context_tokens = None;
                 let v = json!({
                     "kind": "compaction",
                     "trimmed_bytes": extracts.get("trimmed_bytes").cloned().unwrap_or(Value::Null),
@@ -6684,6 +6714,7 @@ pub fn session_events(
             "attestations": attestations,
         },
         "last_compaction": last_compaction,
+        "context_tokens": context_tokens,
         // The grants this chat holds for the rest of the chat, made here
         // or with `wirken permissions approve --session`, from the rows.
         "session_grants": wirken_gateway::permissions::list_active_session_scoped_grants_in_session(&log, session_id)
@@ -9214,6 +9245,10 @@ mod tests {
         assert_eq!(v["totals"]["attestations"], 1);
         assert_eq!(v["last_compaction"]["trimmed_bytes"], 4096);
         assert_eq!(v["last_compaction"]["dropped_messages"], 30);
+        assert!(
+            v["context_tokens"].is_null(),
+            "a compaction after the newest reply leaves the context unknown"
+        );
         let text = serde_json::to_string(&v).unwrap();
         assert!(
             !text.contains("PROMPT BODY"),
@@ -13307,6 +13342,92 @@ mod tests {
             "codeBlock(null, 'wirken senders add ' + r.channel + ' ' + shellWord(r.sender_id) + ' --label …')"
         ));
         assert!(script.contains("line.appendChild(el('code', null, r.sender_id));"));
+    }
+
+    /// The events route reports the chat's context now: the prompt of the
+    /// newest model reply, Anthropic's cached tokens added and another
+    /// provider's not, against the agent's effective budget. A chat with
+    /// no reply yet reports none.
+    #[tokio::test]
+    async fn the_events_route_reports_the_context_against_the_budget() {
+        use wirken_audit::{HashHex, SessionEvent, ToolsHashVersion, TrustLevel};
+        let routes = Routes::open();
+        let session = webchat_session_id("default", "c-0123456789ab");
+        let events = |s: &str| format!("GET /api/sessions/{}/events", s.replace('/', "%2F"));
+        let resp = routes.call(&request(&events(&session), "")).await;
+        let (_, body) = answered(&resp);
+        assert!(body["context_tokens"].is_null(), "{body}");
+
+        let log = routes.shared.factory.session_log();
+        let handle = log.handle_for(SessionId::new(session.clone()));
+        let call = |provider: &str, id: &str, input: u32, created: u32, read: u32| {
+            [
+                SessionEvent::LlmRequest {
+                    provider: provider.into(),
+                    model: "m".into(),
+                    request_id: id.into(),
+                    tools_hash: HashHex::from_bytes(&[1u8; 32]),
+                    tools_hash_version: ToolsHashVersion::V2,
+                    messages_hash: HashHex::from_bytes(&[2u8; 32]),
+                    agent_id: "default".into(),
+                    credential_id: None,
+                    sender_id: None,
+                    request_bytes: None,
+                    purpose: Default::default(),
+                    step: None,
+                },
+                SessionEvent::LlmResponse {
+                    request_id: id.into(),
+                    finish_reason: "stop".into(),
+                    stop_reason: None,
+                    stop_reason_raw: None,
+                    input_tokens: input,
+                    output_tokens: 20,
+                    cache_creation_input_tokens: created,
+                    cache_read_input_tokens: read,
+                    latency_ms: 5,
+                    agent_id: "default".into(),
+                    credential_id: None,
+                    input_cost_usd_micros: None,
+                    output_cost_usd_micros: None,
+                    total_cost_usd_micros: None,
+                    sender_id: None,
+                    step: None,
+                    reported: None,
+                    estimated_cost_usd_micros: None,
+                },
+            ]
+        };
+        for event in call("openai", "r1", 1_000, 0, 200) {
+            log.append(&handle, TrustLevel::System, event).unwrap();
+        }
+        let resp = routes.call(&request(&events(&session), "")).await;
+        let (_, body) = answered(&resp);
+        assert_eq!(
+            body["context_tokens"], 1_000,
+            "cached tokens are inside input_tokens"
+        );
+        let window = routes
+            .shared
+            .factory
+            .agent_settings("default")
+            .unwrap()
+            .0
+            .context_window;
+        assert_eq!(
+            body["context_budget"],
+            wirken_agent::context::effective_budget(window)
+        );
+
+        for event in call("anthropic", "r2", 300, 100, 600) {
+            log.append(&handle, TrustLevel::System, event).unwrap();
+        }
+        let resp = routes.call(&request(&events(&session), "")).await;
+        let (_, body) = answered(&resp);
+        assert_eq!(
+            body["context_tokens"], 1_000,
+            "Anthropic counts cached tokens apart"
+        );
     }
 
     /// A scheduled run's approval is listed with its id, for the command
