@@ -31,6 +31,17 @@ tagged.
 - WebChat checks a chat request's origin before its rate limit, so a request
   from another origin spends none of the page's quota
   (`a_refused_origin_spends_no_rate_limit_token`).
+- A Telegram, Signal or Discord approval card posted in the approval chat for
+  a request raised in another conversation, such as a DM to the bot, carries
+  neither the triggering message nor the model's text. The gateway leaves both
+  out of the `ApprovalRequest` frame and sets `contextWithheld`, and the card
+  ends with `context: from another conversation; its text is not shown here`.
+  The request, action key, arguments, runs and runtime lines stay. A request
+  raised in the approval chat keeps the whole card; the terminal, WebChat, the
+  pending queue and the audit rows are unchanged
+  (`a_request_from_a_dm_posts_a_card_without_its_text`,
+  `a_request_from_the_approval_chat_keeps_the_whole_card`). Found in a live
+  Discord run by @olive-mm.
 
 ### Added
 

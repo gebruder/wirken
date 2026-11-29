@@ -50,6 +50,15 @@ pub const CLAIM_LABEL: &str = "model's claim (unverified)";
 /// destination, which the action key already names.
 pub const NO_ARGUMENTS: &str = "(none; the action key is the whole ask)";
 
+/// The line a card shows in place of the triggering message and the
+/// model's text when the gateway left them out: the request came from
+/// another conversation than the one the card is posted in. Its label
+/// is [`WITHHELD_LABEL`].
+pub const WITHHELD_CONTEXT: &str = "from another conversation; its text is not shown here";
+
+/// The label of the [`WITHHELD_CONTEXT`] line.
+pub const WITHHELD_LABEL: &str = "context";
+
 /// The lines whose value is shown as code where a style has it: the
 /// ask's id, the key the gate matched and the arguments that will run.
 pub const CODE_LABELS: [&str; 3] = ["request id", "action key", "arguments"];
@@ -91,6 +100,10 @@ pub struct ApprovalCard {
     pub trigger_message: Option<String>,
     /// What the model said in the same message as the call.
     pub assistant_text: Option<String>,
+    /// The gateway left out the triggering message and the model's
+    /// text because the request came from another conversation than
+    /// the card's. The card says so in their place.
+    pub context_withheld: bool,
 }
 
 /// One line of the card: its label, its cleaned value, and whether it
@@ -159,6 +172,11 @@ impl ApprovalCard {
         }
         if let Some(runtime) = present(&self.exec_runtime) {
             lines.push(line("runtime", one_line(&runtime_words(runtime))));
+        }
+        if self.context_withheld {
+            // In place of both texts, whatever the card was given.
+            lines.push(line(WITHHELD_LABEL, WITHHELD_CONTEXT.to_string()));
+            return lines;
         }
         if let Some(trigger) = present(&self.trigger_message) {
             lines.push(line("in reply to", one_line(trigger)));
@@ -369,7 +387,42 @@ mod tests {
             exec_runtime: Some("host".into()),
             trigger_message: Some("list the files".into()),
             assistant_text: Some("I'll list them.".into()),
+            context_withheld: false,
         }
+    }
+
+    /// A card whose context the gateway withheld shows one line in
+    /// place of the triggering message and the model's text, and
+    /// neither text even when it was given one.
+    #[test]
+    fn a_withheld_context_replaces_both_texts_with_one_line() {
+        let card = ApprovalCard {
+            context_withheld: true,
+            ..exec_card()
+        };
+        let lines = card.lines();
+        let labels: Vec<&str> = lines.iter().map(|l| l.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "request",
+                "request id",
+                "action key",
+                "arguments",
+                "runs",
+                "runtime",
+                WITHHELD_LABEL,
+            ]
+        );
+        assert_eq!(lines.last().unwrap().value, WITHHELD_CONTEXT);
+        assert!(!lines.last().unwrap().is_model_claim);
+        let text = card.render(CardStyle::Plain);
+        assert!(!text.contains("list the files"), "{text}");
+        assert!(!text.contains("I'll list them."), "{text}");
+        assert!(
+            text.ends_with(&format!("{WITHHELD_LABEL}: {WITHHELD_CONTEXT}")),
+            "{text}"
+        );
     }
 
     #[test]

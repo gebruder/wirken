@@ -110,6 +110,8 @@ fn card(ctx: &PermissionDenialContext) -> ApprovalCard {
             .map(|l| runtime_name(l.mode).to_string()),
         trigger_message: ctx.trigger_message.clone(),
         assistant_text: ctx.assistant_text.clone(),
+        // The operator's own screen: the whole card.
+        context_withheld: false,
     }
 }
 

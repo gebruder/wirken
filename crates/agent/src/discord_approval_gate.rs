@@ -15,7 +15,6 @@ use wirken_audit::ApprovalSource;
 use wirken_gateway::approver_registry::ApproverRegistry;
 use wirken_gateway::outbound_dispatcher::OutboundDispatcher;
 use wirken_gateway::pending_approvals::{PendingApprovalQueue, PendingDecision, PendingRequest};
-use wirken_ipc::wirken_capnp::frame;
 
 use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
 use crate::error::PermissionDenialContext;
@@ -113,24 +112,13 @@ impl ApprovalGate for DiscordApprovalGate {
             deadline,
         });
 
-        let mut message = capnp::message::Builder::new_default();
-        {
-            let mut card = message
-                .init_root::<frame::Builder<'_>>()
-                .init_approval_request();
-            card.set_request_id(&request_id);
-            card.set_tool_name(&ctx.tool_name);
-            card.set_action_key(ctx.action.approval_key());
-            card.set_requested_tier(ctx.requested_tier.label());
-            card.set_triggering_agent(&ctx.agent_id);
-            card.set_trigger_message(ctx.trigger_message.as_deref().unwrap_or(""));
-            card.set_target_conversation_id(&channel_id);
-            card.set_exec_location(ctx.exec_location.as_ref().map_or("", |l| l.text.as_str()));
-            card.set_exec_runtime(runtime.unwrap_or(""));
-            card.set_arguments(ctx.arguments.as_deref().unwrap_or(""));
-            card.set_assistant_text(ctx.assistant_text.as_deref().unwrap_or(""));
-            card.set_timeout_secs(u32::try_from(self.timeout.as_secs()).unwrap_or(u32::MAX));
-        }
+        let message = crate::approval_gate::channel_approval_request(
+            ctx,
+            &request_id,
+            DISCORD,
+            &channel_id,
+            self.timeout,
+        );
         if let Err(e) = writer.lock().await.write_message(&message).await {
             tracing::warn!(
                 request_id = %request_id,
@@ -174,6 +162,7 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
     use wirken_gateway::pending_approvals::DecisionActor;
     use wirken_gateway::permissions::{Action, PermissionTier};
+    use wirken_ipc::wirken_capnp::frame;
     use wirken_ipc::{IpcFrameReader, split_stream, test_pair};
 
     const CHANNEL_ID: &str = "11223344556677889";

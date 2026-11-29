@@ -22,7 +22,6 @@ use wirken_audit::ApprovalSource;
 use wirken_gateway::approver_registry::ApproverRegistry;
 use wirken_gateway::outbound_dispatcher::OutboundDispatcher;
 use wirken_gateway::pending_approvals::{PendingApprovalQueue, PendingDecision, PendingRequest};
-use wirken_ipc::wirken_capnp::frame;
 
 use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
 use crate::error::PermissionDenialContext;
@@ -142,33 +141,13 @@ impl ApprovalGate for SignalApprovalGate {
         };
         let (request_id, rx) = self.queue.register(request);
 
-        let mut message = capnp::message::Builder::new_default();
-        {
-            let frame_builder = message.init_root::<frame::Builder<'_>>();
-            let mut req = frame_builder.init_approval_request();
-            req.set_request_id(&request_id);
-            req.set_tool_name(&ctx.tool_name);
-            req.set_action_key(ctx.action.approval_key());
-            req.set_requested_tier(ctx.requested_tier.label());
-            req.set_triggering_agent(&ctx.agent_id);
-            req.set_trigger_message(ctx.trigger_message.as_deref().unwrap_or(""));
-            req.set_target_conversation_id(&target_conversation);
-            req.set_exec_location(
-                ctx.exec_location
-                    .as_ref()
-                    .map(|l| l.text.as_str())
-                    .unwrap_or(""),
-            );
-            req.set_arguments(ctx.arguments.as_deref().unwrap_or(""));
-            req.set_assistant_text(ctx.assistant_text.as_deref().unwrap_or(""));
-            req.set_timeout_secs(u32::try_from(self.timeout.as_secs()).unwrap_or(u32::MAX));
-            req.set_exec_runtime(
-                ctx.exec_location
-                    .as_ref()
-                    .map(|l| runtime_name(l.mode))
-                    .unwrap_or(""),
-            );
-        }
+        let message = crate::approval_gate::channel_approval_request(
+            ctx,
+            &request_id,
+            SIGNAL_CHANNEL,
+            &target_conversation,
+            self.timeout,
+        );
 
         {
             let mut w = writer.lock().await;
@@ -220,6 +199,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::sync::Mutex as AsyncMutex;
     use wirken_gateway::permissions::{Action, PermissionTier};
+    use wirken_ipc::wirken_capnp::frame;
     use wirken_ipc::{IpcFrameWriter, split_stream, test_pair};
 
     fn ctx(name: &str) -> PermissionDenialContext {
@@ -418,6 +398,8 @@ mod tests {
             outbound.register("signal", writer);
             let gate = SignalApprovalGate::new(queue.clone(), approvers, outbound);
             let mut asked = ctx("exec");
+            // Raised in the approval chat, so the card is whole.
+            asked.session_id = "default/signal/group-abc==".into();
             asked.exec_location = Some(wirken_audit::ExecLocation {
                 mode,
                 text: "runs somewhere".into(),

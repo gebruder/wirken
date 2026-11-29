@@ -45,6 +45,7 @@ impl ApprovalAsk {
             exec_runtime: present(&self.exec_runtime),
             trigger_message: present(&self.trigger),
             assistant_text: present(&self.assistant_text),
+            context_withheld: false,
         }
     }
 }

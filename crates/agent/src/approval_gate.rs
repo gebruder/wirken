@@ -90,9 +90,100 @@ pub trait ApprovalGate: Send + Sync {
     }
 }
 
+/// Whether a request raised on `session_id` came from `conversation`
+/// of `channel`: the session, or the session a sub-agent's descends
+/// from, is that conversation's. A session id that does not parse as
+/// one of `channel`'s is from somewhere else.
+pub fn raised_in(session_id: &str, channel: &str, conversation: &str) -> bool {
+    let root = crate::factory::root_session_id(session_id);
+    let mut parts = root.splitn(3, '/');
+    let (Some(agent), Some(session_channel)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    session_channel == channel
+        && root == crate::factory::session_id_for(agent, channel, conversation)
+}
+
+/// The `ApprovalRequest` frame a channel gate sends `channel`'s
+/// adapter, to render as a card in `target_conversation`.
+///
+/// The one place a channel gate decides what the card carries. A
+/// request raised in another conversation than the card's leaves out
+/// the message that triggered the turn and the model's text beside
+/// the call, and sets `contextWithheld` when either was there, so the
+/// approval chat is never sent a private conversation's words. The
+/// request, the action key, the arguments, where an `exec` runs and
+/// under which runtime, and the agent asking stay on the card. The
+/// queue entry and the audit rows keep the full context.
+pub(crate) fn channel_approval_request(
+    ctx: &PermissionDenialContext,
+    request_id: &str,
+    channel: &str,
+    target_conversation: &str,
+    timeout: std::time::Duration,
+) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+    let same_conversation = raised_in(&ctx.session_id, channel, target_conversation);
+    fn shown(text: &Option<String>, same_conversation: bool) -> &str {
+        match text.as_deref() {
+            Some(text) if same_conversation => text,
+            _ => "",
+        }
+    }
+    let has_text = |text: &Option<String>| text.as_deref().is_some_and(|t| !t.is_empty());
+    let withheld =
+        !same_conversation && (has_text(&ctx.trigger_message) || has_text(&ctx.assistant_text));
+    let runtime = ctx
+        .exec_location
+        .as_ref()
+        .map_or("", |l| crate::exec_location::runtime_name(l.mode));
+
+    let mut message = capnp::message::Builder::new_default();
+    {
+        let mut req = message
+            .init_root::<wirken_ipc::wirken_capnp::frame::Builder<'_>>()
+            .init_approval_request();
+        req.set_request_id(request_id);
+        req.set_tool_name(&ctx.tool_name);
+        req.set_action_key(ctx.action.approval_key());
+        req.set_requested_tier(ctx.requested_tier.label());
+        req.set_triggering_agent(&ctx.agent_id);
+        req.set_trigger_message(shown(&ctx.trigger_message, same_conversation));
+        req.set_target_conversation_id(target_conversation);
+        req.set_exec_location(ctx.exec_location.as_ref().map_or("", |l| l.text.as_str()));
+        req.set_exec_runtime(runtime);
+        req.set_arguments(ctx.arguments.as_deref().unwrap_or(""));
+        req.set_assistant_text(shown(&ctx.assistant_text, same_conversation));
+        req.set_context_withheld(withheld);
+        req.set_timeout_secs(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX));
+    }
+    message
+}
+
 // Allow `Arc<dyn ApprovalGate>` storage: async_trait already makes
 // the trait object-safe by boxing the future, but spelling out the
 // requirement is clearer than the inferred bound.
+
+#[cfg(test)]
+mod tests {
+    use super::raised_in;
+
+    #[test]
+    fn a_request_is_raised_in_its_sessions_conversation_only() {
+        assert!(raised_in("default/discord/111", "discord", "111"));
+        assert!(
+            raised_in("default/discord/111#sub-0#sub-1", "discord", "111"),
+            "a sub-agent's request is its root session's"
+        );
+        assert!(!raised_in("default/discord/222", "discord", "111"));
+        assert!(!raised_in("default/telegram/111", "discord", "111"));
+        assert!(!raised_in("default/discord/111x", "discord", "111"));
+        assert!(!raised_in("__system__", "discord", "111"));
+        assert!(!raised_in("default/cron/111", "discord", "111"));
+        // A conversation id holding the marker is written encoded in
+        // its session id, and still matches its own conversation.
+        assert!(raised_in("default/signal/g%23sub-1", "signal", "g#sub-1"));
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_support {

@@ -131,6 +131,14 @@ characters rather than the fifteen-plus with positional rules in MarkdownV2.
 Replies target the message the user replied to; root messages are not
 auto-replied-to.
 
+**Approvals.** Tool calls that need approval post a card with Approve and
+Deny buttons in the chat set with `wirken approvers set-chat telegram
+<chat_id>`, decided by the users added with `wirken approvers add telegram`.
+A card for a request raised in another chat carries no `in reply to` line and
+no model's text, and says that its text is not shown
+([permissions-and-identity.md](permissions-and-identity.md#what-an-approval-prompt-shows));
+the arguments stay on it.
+
 **After a restart.** Telegram counts a batch of updates as delivered only when
 the next `getUpdates` call passes an offset past it. An adapter killed between
 receiving a batch and that next call is sent the batch again after the
@@ -186,6 +194,12 @@ ephemeral reply that the request was decided, and nothing is forwarded. A
 press on a request that is no longer pending is told so. When the gateway
 does not answer a press within 10 seconds, the presser is told and the card
 stays live.
+
+A card for a request raised anywhere but the approval channel, a DM to the
+bot or another channel, carries no `in reply to` line and no model's text,
+and says that its text is not shown
+([permissions-and-identity.md](permissions-and-identity.md#what-an-approval-prompt-shows)).
+The arguments stay on it, visible to everyone in the approval channel.
 
 ## Slack
 
@@ -452,6 +466,13 @@ The prompt shows the request id and, under the card, the code to reply with:
 the id's first four hex characters. Reply in the approval chat with
 `!approve <code>` or `!deny <code> [reason]`. When two pending requests share
 a code, the reply says so and answers neither; type more of the request id.
+
+A prompt for a request raised in another conversation than the approval chat
+carries no `in reply to` line and no model's text, and says that its text is
+not shown
+([permissions-and-identity.md](permissions-and-identity.md#what-an-approval-prompt-shows)).
+The arguments stay on it. With the approval chat set to your own number,
+requests from Note to Self get the whole card.
 
 To talk to the agent from your own number, message yourself (Note to Self).
 signal-cli, linked to your number, sees those as sync messages from your phone

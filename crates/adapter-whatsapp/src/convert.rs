@@ -224,6 +224,9 @@ pub struct ApprovalRequestFields {
     /// the field.
     pub arguments: String,
     pub assistant_text: String,
+    /// The gateway left the triggering message and the model's text
+    /// out: the request came from another conversation.
+    pub context_withheld: bool,
     pub exec_location: String,
     pub exec_runtime: String,
     pub target_channel_id: String,
@@ -245,6 +248,7 @@ impl ApprovalRequestFields {
             exec_runtime: present(&self.exec_runtime),
             trigger_message: present(&self.trigger_message),
             assistant_text: present(&self.assistant_text),
+            context_withheld: self.context_withheld,
         }
     }
 }
@@ -316,6 +320,7 @@ pub fn parse_approval_request(
                     "whatsapp target_conversation_id must be a non-empty phone number".to_string(),
                 ));
             }
+            let context_withheld = r.get_context_withheld();
             Ok(ApprovalRequestFields {
                 request_id,
                 tool_name,
@@ -325,6 +330,7 @@ pub fn parse_approval_request(
                 trigger_message,
                 arguments,
                 assistant_text,
+                context_withheld,
                 exec_location,
                 exec_runtime,
                 target_channel_id,

@@ -336,6 +336,12 @@ struct ApprovalRequest {
   # (no container). Empty for other tools. Every gate fills it; the
   # card names it in words.
   execRuntime @12 :Text;
+  # True when the request came from another conversation than
+  # `targetConversationId` and had a triggering message or model text:
+  # the gateway left both out, and the card says they are not shown.
+  # False when nothing was left out. Set by the channel gates that post
+  # in an approval chat; the terminal never sets it.
+  contextWithheld @13 :Bool;
 }
 
 struct ApprovalDecisionKind {

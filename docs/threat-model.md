@@ -377,6 +377,13 @@ What each control leaves outside it, stated once. Other pages link here.
   timeout and a press by a non-approver. What a refused press does now is
   unit-tested only. The iMessage adapter has not been run against a
   BlueBubbles server.
+- A Telegram, Signal or Discord card for a request raised in another
+  conversation than the approval chat, such as a DM to the bot, carries
+  neither the message that triggered the turn nor the model's text; the
+  gateway leaves both out of what it sends the adapter. The arguments stay
+  on the card, so every member of the approval chat reads the command and
+  anything it quotes from that conversation. A request raised in the
+  approval chat gets the whole card.
 - A call whose arguments exceed 2000 characters on the approval card is
   refused without asking.
 

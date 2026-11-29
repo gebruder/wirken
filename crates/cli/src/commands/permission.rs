@@ -254,6 +254,8 @@ fn render_pending_detail(d: &wirken_ipc::permissions::PendingDetail) -> String {
         exec_runtime: d.exec_runtime.clone(),
         trigger_message: d.trigger_message.clone(),
         assistant_text: d.assistant_text.clone(),
+        // The operator's own screen: the whole card.
+        context_withheld: false,
     };
     let _ = writeln!(out, "{}", card.render(CardStyle::Plain));
     out

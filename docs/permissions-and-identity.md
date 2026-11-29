@@ -198,6 +198,24 @@ A line the ask does not have is left out: `runs` and `runtime` for a tool
 other than `exec`, `in reply to` for a system-driven turn, the claim for
 a model that sent calls and no text. Blank lines are never printed.
 
+A Telegram, Signal or Discord card posted in the channel's approval chat
+for a request raised in another conversation, such as a DM to the bot or
+another group, leaves out `in reply to` and the model's claim, and ends
+with one line in their place:
+
+```text
+context: from another conversation; its text is not shown here
+```
+
+The gateway leaves both texts out of the frame it sends the adapter, so the
+approval chat is never sent them. Everything else stays on the card,
+`arguments` included: every approver in the approval chat reads the
+command, and whatever an argument quotes from the conversation. A request
+raised in the approval chat itself, or in a sub-agent's session under one,
+gets the whole card. `wirken chat`, WebChat, `wirken ask` and `wirken
+permissions pending show` show the whole card, and the pending queue and
+the audit rows keep both texts as before.
+
 Everything on the card except the tier is model output or an inbound
 message, so every value is cleaned the same way before it is shown:
 escape sequences are stripped, line breaks are folded, and a value past
