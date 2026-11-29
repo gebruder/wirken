@@ -217,6 +217,8 @@ tagged.
 
 ### Fixed
 
+- A WebChat rail row stops saying "asking" as soon as the gateway acknowledges
+  the decision (`an_acknowledged_decision_refreshes_the_rail`).
 - An agent with skills loaded is offered `spawn_subagent` when it has an allowed
   child: the `wirken agents allow-subagent` entry is the grant, and the skills'
   profile no longer drops the tool. A skill phase that denies it still does

@@ -1797,6 +1797,7 @@ function ackApproval(requestId, result) {
       unlockComposer();
     }
   }
+  refreshApprovals();
 }
 
 // A turn that ends with a card still open never received an ack: the
@@ -3319,7 +3320,7 @@ async function loadStatus() {
   statusState = 'loaded';
   const key = currentKey;
   try {
-    const res = await fetch('/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)));
+    const res = await fetch(approvalsUrl(key));
     if (res.ok) approvals = await res.json();
   } catch (e) { /* the badge and the restore wait for the next poll */ }
   if (key !== currentKey) return;
@@ -3328,6 +3329,25 @@ async function loadStatus() {
   renderElsewhereLine();
   syncElsewhereTurn();
   restorePendingCards();
+}
+function approvalsUrl(key) {
+  return '/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key));
+}
+// The rail's asking marks come from the approvals snapshot. A decision
+// the gateway has acknowledged takes its mark away now, not at the
+// next status poll.
+async function refreshApprovals() {
+  const key = currentKey;
+  let next;
+  try {
+    const res = await fetch(approvalsUrl(key));
+    if (!res.ok) return;
+    next = await res.json();
+  } catch (e) { return; }
+  if (key !== currentKey) return;
+  approvals = next;
+  renderRail();
+  renderElsewhereLine();
 }
 // A pending decision outlives the stream that carried it: after a
 // reload the card is drawn again from the queue, aged from when the
@@ -11249,7 +11269,9 @@ mod tests {
     #[test]
     fn approvals_are_drawn_only_where_they_were_raised() {
         let script = page_script();
-        assert!(script.contains("fetch('/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)))"));
+        assert!(script.contains(
+            "return '/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key));"
+        ));
         assert!(script.contains("if (keyOf(req.agent_id) !== currentKey || agentOf(req.agent_id) !== currentAgent()) continue;"));
         assert!(script.contains(
             "const body = { decision, conversation: currentKey, agent: currentAgent() };"
@@ -13836,6 +13858,31 @@ mod tests {
         let script = page_script();
         assert!(script.contains("ev.summarised ? 'The model summarised the dropped messages'"));
         assert!(script.contains("(lc.summarised ? ' · summarised by the model' : '')"));
+    }
+
+    /// A decision the gateway acknowledged takes its chat's asking mark
+    /// off the rail at once: the approvals snapshot is fetched again on
+    /// the ack, not left for the next status poll.
+    #[test]
+    fn an_acknowledged_decision_refreshes_the_rail() {
+        let script = page_script();
+        let ack = script
+            .split_once("function ackApproval(requestId, result) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(ack.trim_end().ends_with("refreshApprovals();"), "{ack}");
+        let refresh = script
+            .split_once("async function refreshApprovals() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(refresh.contains("const res = await fetch(approvalsUrl(key));"));
+        assert!(refresh.contains("approvals = next;\n  renderRail();"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command
