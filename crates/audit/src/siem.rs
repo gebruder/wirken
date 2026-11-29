@@ -893,6 +893,7 @@ fn extract_identity_for_sentinel(
         // The refused child's id and the limit; the parent's identity
         // is on its own rows.
         SessionEvent::SubagentSpawnRefused { .. } => (None, None, None),
+        SessionEvent::SessionGrantRevoked { .. } => (None, None, None),
         // The child's id and status; the same.
         SessionEvent::SubagentResult { .. } => (None, None, None),
         SessionEvent::ReadSensitivityObserved { .. } => (None, None, None),
@@ -1130,6 +1131,11 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "subagent_spawn_refused child={child_agent_id} limit={limit} requested={requested}"
         ),
+        SessionEvent::SessionGrantRevoked {
+            session_id,
+            action_key,
+            revoked_by,
+        } => format!("session_grant_revoked session={session_id} key={action_key} by={revoked_by}"),
         SessionEvent::SubagentResult { status, .. } => format!("subagent_result status={status:?}"),
         SessionEvent::ReadSensitivityObserved { sensitivity, tool } => {
             format!("read_sensitivity_observed sensitivity={sensitivity} tool={tool}")

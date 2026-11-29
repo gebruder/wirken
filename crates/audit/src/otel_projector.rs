@@ -530,6 +530,7 @@ impl OtelProjector {
             SessionEvent::SubagentResult { .. } => Vec::new(),
             // No child run was opened for a refused spawn.
             SessionEvent::SubagentSpawnRefused { .. } => Vec::new(),
+            SessionEvent::SessionGrantRevoked { .. } => Vec::new(),
             SessionEvent::ReadSensitivityObserved { .. } => Vec::new(),
             SessionEvent::ReadSensitivityExempted { .. } => Vec::new(),
             // Adapter delivery, after the run closed.

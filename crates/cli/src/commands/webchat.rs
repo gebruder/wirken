@@ -513,6 +513,9 @@ const HTML: &str = r#"<!DOCTYPE html>
   #notice a, .link { color: var(--accent); text-decoration: none; cursor: pointer; background: none; border: none; font-size: inherit; padding: 0; }
   #notice a:hover, .link:hover { text-decoration: underline; }
 
+  #grants-bar { margin: 0 24px 8px; display: flex; flex-direction: column; gap: 4px; flex: none; }
+  .grant-line { font-size: 12.5px; color: var(--muted); padding: 6px 12px; border-radius: var(--radius-md); background: var(--accent-faint); box-shadow: inset 0 0 0 1px var(--accent-ring); display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+  .grant-line .verb { font-family: var(--mono); color: var(--fg); }
   #composer { display: flex; gap: 10px; padding: 0 24px 18px; flex: none; }
   #composer.busy { opacity: .6; }
   #input { flex: 1; height: 42px; min-height: 42px; max-height: 160px; line-height: 1.5; }
@@ -568,6 +571,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     .popover { position: fixed; top: auto; bottom: 0; left: 0; right: 0; width: auto; max-height: 80vh; border-radius: 10px 10px 0 0; }
     #conversation { padding: 16px 14px 12px; }
     #composer, #turnline, #notice { padding-left: 14px; padding-right: 14px; margin-left: 0; margin-right: 0; }
+    #grants-bar { margin-left: 14px; margin-right: 14px; }
   }
 </style>
 </head>
@@ -601,6 +605,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <section id="conversation" aria-live="polite" aria-label="Conversation"><div id="thread"></div></section>
     <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span></div>
     <div id="notice" role="status" hidden></div>
+    <div id="grants-bar" hidden></div>
     <form id="composer">
       <label for="input" class="sr-only">Message</label>
       <textarea id="input" class="input" rows="1" placeholder="Message your agent"></textarea>
@@ -638,6 +643,7 @@ const thread = document.getElementById('thread');
 const turnline = document.getElementById('turnline');
 const turntext = document.getElementById('turntext');
 const notice = document.getElementById('notice');
+const grantsBar = document.getElementById('grants-bar');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('send');
@@ -969,6 +975,49 @@ function askedWords(askedAt) {
   return 'asked ' + (s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's') + ' ago';
 }
 
+// --- Grants for this chat ---
+// What a grant covers, in a word: the verb of a shell key, else the key.
+function grantWords(key) {
+  const k = String(key || '');
+  return k.startsWith('shell:') ? k.slice('shell:'.length) : k;
+}
+function chatGrants() {
+  return recordSummary && Array.isArray(recordSummary.session_grants) ? recordSummary.session_grants : [];
+}
+async function turnOffGrant(actionKey, button) {
+  if (button) button.disabled = true;
+  try {
+    await fetch('/api/grants/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation: currentKey, action_key: actionKey }),
+    });
+  } catch (e) { /* the bar keeps the grant until the record says otherwise */ }
+  await pollEvents();
+  if (button) button.disabled = false;
+}
+// Above the message box: each grant this chat holds, with Turn off.
+function renderGrantsBar() {
+  clear(grantsBar);
+  const grants = chatGrants();
+  grantsBar.hidden = grants.length === 0 || composer.hidden;
+  const sandboxed = !!(status && status.sandbox && status.sandbox.mode && status.sandbox.mode !== 'off');
+  for (const g of grants) {
+    const line = el('div', 'grant-line');
+    line.appendChild(document.createTextNode('Allowed in this chat · '));
+    line.appendChild(el('span', 'verb', grantWords(g.action_key)));
+    if (String(g.action_key).startsWith('shell:')) {
+      line.appendChild(document.createTextNode(' · read-only' + (sandboxed ? ', in the sandbox' : '')));
+    }
+    line.appendChild(document.createTextNode(' · '));
+    const off = el('button', 'link', 'Turn off');
+    off.type = 'button';
+    off.addEventListener('click', () => turnOffGrant(g.action_key, off));
+    line.appendChild(off);
+    grantsBar.appendChild(line);
+  }
+}
+
 // --- Approval card ---
 // Sequential queue: tool dispatch is serial, so a second request should
 // not arrive while one is rendered; the queue keeps the UI right if it
@@ -1029,11 +1078,18 @@ function approvalWhat(ev) {
 // Facts the gateway established: read-only only for shell exec on the
 // inspection allowlist running in the sandbox, where it runs, and the
 // network it has as configured.
-function approvalFacts(ev) {
-  const facts = [];
+// A shell command on the inspection allowlist, running in the sandbox:
+// the one request that is read-only, and the one a card may allow for
+// the rest of the chat. The gateway checks again.
+function readOnlyInSandbox(ev) {
   const key = String(ev.action_key || '');
   const sandboxed = ev.exec_runtime === 'docker' || ev.exec_runtime === 'gvisor';
-  if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');
+  return key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed;
+}
+function approvalFacts(ev) {
+  const facts = [];
+  const sandboxed = ev.exec_runtime === 'docker' || ev.exec_runtime === 'gvisor';
+  if (readOnlyInSandbox(ev)) facts.push('Read-only');
   if (sandboxed) facts.push('in the sandbox');
   else if (ev.exec_runtime === 'host') facts.push('on this host, no container');
   // The network this call would get, as the gateway decided it for
@@ -1123,6 +1179,14 @@ function renderApproval(ev) {
   const denyBtn = el('button', 'btn btn-deny', 'Deny');
   denyBtn.type = 'button';
   actions.appendChild(approveBtn);
+  // Allowed for the rest of this chat: a grant the chat holds until it
+  // is turned off. Offered only where the card says read-only.
+  let chatBtn = null;
+  if (readOnlyInSandbox(ev)) {
+    chatBtn = el('button', 'btn', 'Allow ' + grantWords(ev.action_key) + ' in this chat');
+    chatBtn.type = 'button';
+    actions.appendChild(chatBtn);
+  }
   actions.appendChild(denyBtn);
   card.appendChild(actions);
   card.appendChild(el('div', 'approval-note', 'Nothing runs until you decide.'));
@@ -1183,10 +1247,12 @@ function renderApproval(ev) {
     setText(time, timeWords());
   }, 1000);
 
-  const submit = async (decision) => {
+  const submit = async (decision, scope) => {
     approveBtn.disabled = true;
     denyBtn.disabled = true;
+    if (chatBtn) chatBtn.disabled = true;
     const body = { decision, conversation: currentKey };
+    if (scope) body.scope = scope;
     const r = reason.value.trim();
     if (r) body.reason = r;
     card.dataset.decision = decision;
@@ -1197,12 +1263,16 @@ function renderApproval(ev) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (res.status === 403) {
-        // The gateway says this request was raised elsewhere. The card
-        // should not have been here; the link is the way to it.
+      if (res.status === 403 || res.status === 503) {
+        // The gateway refused the decision: the request was raised
+        // elsewhere, or it cannot be allowed for the chat. Nothing was
+        // decided; the card says why in the gateway's words.
+        let said = null;
+        try { said = (await res.json()).error; } catch (e2) { said = null; }
         approveBtn.disabled = false;
         denyBtn.disabled = false;
-        card.appendChild(el('div', 'approval-note', DECISION_ELSEWHERE));
+        if (chatBtn) chatBtn.disabled = false;
+        card.appendChild(el('div', 'approval-note', said || DECISION_ELSEWHERE));
         return;
       }
       if (!turnOpen) {
@@ -1220,6 +1290,7 @@ function renderApproval(ev) {
     }
   };
   approveBtn.addEventListener('click', () => submit('allow'));
+  if (chatBtn) chatBtn.addEventListener('click', () => submit('allow', 'chat'));
   denyBtn.addEventListener('click', () => submit('deny'));
 }
 
@@ -1454,6 +1525,7 @@ async function loadTranscript(id) {
   turns = [];
   lastSeq = -1;
   recordSummary = page;
+  renderGrantsBar();
   if (id === currentLogId()) {
     if (page.events.length === 0) {
       // A key with no record is a draft, not an error.
@@ -1484,6 +1556,7 @@ async function pollEvents() {
   if (key !== currentKey) return;
   if (!page || !Array.isArray(page.events)) return;
   recordSummary = page;
+  renderGrantsBar();
   for (const ev of page.events) {
     if (ev.seq <= lastSeq) continue;
     renderEvent(ev, true);
@@ -1635,7 +1708,8 @@ function renderEvent(ev, live) {
       break;
     }
     case 'permission_approved': {
-      const line = 'approved by ' + (ev.approved_by || 'unknown') + ' · ' + hhmm(new Date(ev.ts)) + ' · recorded';
+      const line = 'approved by ' + (ev.approved_by || 'unknown') + ' · ' + hhmm(new Date(ev.ts)) +
+        (ev.scope === 'session' ? ' · for this chat · ' + grantWords(ev.action_key) : '') + ' · recorded';
       settleDecision(ev.action_key, line, '✓', live);
       break;
     }
@@ -1664,6 +1738,9 @@ function renderEvent(ev, live) {
       settleDecision(ev.action_key, line, glyph, live);
       break;
     }
+    case 'session_grant_revoked':
+      addDecision('turned off for this chat · ' + grantWords(ev.action_key) + ' · by ' + (ev.revoked_by || 'unknown') + ' · recorded', '○');
+      break;
     case 'permission_renewed':
       if (!live) addDecision('grant renewed · ' + ev.action_key + ' · until ' + fmtDate(ev.expires_at) + ' · recorded', '✓');
       break;
@@ -1835,6 +1912,7 @@ function turnRowWords(ev) {
       if (ev.denied_via && ev.denied_via.kind === 'sse') return 'denied' + (ev.denial_reason ? ' · ' + ev.denial_reason : '');
       return 'refused by ' + (ev.denial_source || 'the gate') + ' · ' + (ev.action_key || ev.tool);
     case 'permission_renewed': return 'grant renewed · ' + ev.action_key;
+    case 'session_grant_revoked': return 'turned off for this chat · ' + ev.action_key;
     case 'permission_grant_expired': return 'grant expired · ' + ev.action_key;
     case 'permission_grant_pruned': return 'grant pruned · ' + ev.action_key;
     case 'sandbox_egress_verdict': return 'egress ' + (ev.allowed ? 'allowed' : 'refused') + ' · ' + ev.host + ':' + ev.port;
@@ -1959,6 +2037,21 @@ function renderRecord() {
     kvRow(grid, 'this session', unknownNode());
   }
   kvRow(grid, 'context now', unknownNode());
+  const grants = chatGrants();
+  if (grants.length) {
+    const list = el('span');
+    for (const g of grants) {
+      const row = el('span', 'row', grantWords(g.action_key) + ' · by ' + (g.approved_by || 'unknown') + ' · ');
+      const off = el('button', 'link', 'Turn off');
+      off.type = 'button';
+      off.addEventListener('click', (e) => { e.stopPropagation(); turnOffGrant(g.action_key, off).then(() => renderRecord()); });
+      row.appendChild(off);
+      list.appendChild(row);
+    }
+    kvRow(grid, 'allowed here', list);
+  } else {
+    kvRow(grid, 'allowed here', Array.isArray(r.session_grants) ? el('span', null, 'nothing beyond each call') : unknownNode());
+  }
   const lc = r.last_compaction;
   kvRow(grid, 'compaction', lc && isSet(lc.seq) ? el('span', null, 'row ' + lc.seq + ' · ' + (lc.dropped_messages ?? '?') + ' messages dropped') : el('span', null, 'none'));
   record.appendChild(grid);
@@ -3382,6 +3475,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("GET", "/api/sessions") => route_sessions(req, shared),
         ("POST", path) if path.starts_with("/api/chat") => route_chat(req, shared).await,
         ("POST", path) if path.starts_with("/api/verify") => route_verify(req, shared).await,
+        ("POST", "/api/grants/revoke") => route_revoke_grant(req, shared, &caller),
         ("POST", path) if path.starts_with("/api/approvals/") => {
             match parse_approval_path(req.first_line) {
                 Some(request_id) => route_decision(req, shared, request_id, &caller).await,
@@ -4056,6 +4150,18 @@ async fn route_decision(
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty());
 
+    // "chat": the decision also grants the key for the rest of this
+    // chat. Only with allow, and only where the gateway's own check
+    // below agrees.
+    let chat_scope = match json.get("scope").and_then(|v| v.as_str()) {
+        None => false,
+        Some("chat") if decision_str == "allow" => true,
+        Some(_) => {
+            return Response::Complete(json_bad_request(
+                r#"{"error":"scope must be chat, and only with allow"}"#,
+            ));
+        }
+    };
     let actor = caller.actor();
     let decision = match decision_str {
         "allow" => PendingDecision::Allow {
@@ -4121,6 +4227,56 @@ async fn route_decision(
         );
         return Response::Complete(json_forbidden(DECISION_WRONG_CONVERSATION));
     }
+    // A grant for the chat is recorded on the request's session before
+    // the gate wakes, so the session's next call with the key passes.
+    // The gateway checks the request again: a shell command on the
+    // inspection allowlist, running in the sandbox. Anything else is
+    // refused with a row and decided by nothing.
+    if chat_scope && let Some(detail) = shared.pending_approvals.show(&request_id) {
+        let sandboxed = matches!(detail.exec_runtime.as_deref(), Some("docker" | "gvisor"));
+        let store = shared.factory.permission_store();
+        if !(wirken_gateway::permissions::is_chat_grantable_key(&detail.action_key) && sandboxed)
+            || store.is_none()
+        {
+            wirken_gateway::permissions::emit_approval_refused(
+                shared.factory.session_log().as_ref(),
+                &shared.pending_approvals,
+                &request_id,
+                &actor,
+                wirken_audit::ApprovalRefusalReason::ScopeNotAllowed,
+                Some(wirken_gateway::permissions::RefusedVia::Surface {
+                    adapter_id: "webchat",
+                    channel: "webchat",
+                }),
+            );
+            return Response::Complete(json_forbidden(
+                "this request cannot be allowed for the chat: only a read-only shell command in the sandbox can",
+            ));
+        }
+        let Some(store) = store else {
+            unreachable!("refused above when there is no store")
+        };
+        let granted = match store.lock() {
+            Ok(store) => wirken_gateway::permissions::approve_for_session_from_surface(
+                &store,
+                &detail.action_key,
+                &detail.agent_id,
+                &detail.session_id,
+                &actor,
+                wirken_audit::ApprovalSource::Sse,
+                shared.factory.session_log().as_ref(),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+            Err(_) => Err("the permission store is unavailable".to_string()),
+        };
+        if let Err(e) = granted {
+            tracing::error!("webchat: chat grant for {request_id} not recorded: {e}");
+            return Response::Complete(json_unavailable(
+                r#"{"error":"the grant for the chat was not recorded; nothing was decided"}"#,
+            ));
+        }
+    }
     let resolve = shared.pending_approvals.resolve(&request_id, decision);
     let ack = match resolve {
         ResolveResult::Accepted => AckResult::Accepted,
@@ -4145,6 +4301,62 @@ async fn route_decision(
         AckResult::Expired => "expired",
     };
     Response::Complete(json_ok(&format!(r#"{{"result":"{ack_str}"}}"#)))
+}
+
+/// `POST /api/grants/revoke`: turn off one grant for one chat. The body
+/// names the conversation and the action key; the row is written on the
+/// chat's session, then the live store drops the key. A key the chat
+/// does not hold is `none`, with no row.
+fn route_revoke_grant(
+    req: &Request<'_>,
+    shared: &Shared,
+    caller: &super::webchat_auth::Caller,
+) -> Response {
+    if let Some(resp) = api_preflight(req.raw, shared.port, true) {
+        return Response::Complete(resp);
+    }
+    let json: serde_json::Value = serde_json::from_str(req.body()).unwrap_or_default();
+    let conversation = match conversation_key(json["conversation"].as_str()) {
+        Ok(conversation) => conversation,
+        Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
+    };
+    let Some(action_key) = json["action_key"].as_str().filter(|k| !k.is_empty()) else {
+        return Response::Complete(json_bad_request(r#"{"error":"name the action key"}"#));
+    };
+    let session = webchat_session_id(&conversation);
+    let log = shared.factory.session_log();
+    let held = wirken_gateway::permissions::list_active_session_scoped_grants_in_session(
+        log.as_ref(),
+        &session,
+    )
+    .map(|grants| grants.iter().any(|g| g.action_key == action_key))
+    .unwrap_or(false);
+    let Some(store) = shared.factory.permission_store() else {
+        return Response::Complete(json_unavailable(r#"{"error":"no permission store"}"#));
+    };
+    let Ok(store) = store.lock() else {
+        return Response::Complete(json_unavailable(
+            r#"{"error":"the permission store is unavailable"}"#,
+        ));
+    };
+    if !held && !store.revoke_session_key(&session, action_key) {
+        return Response::Complete(json_ok(r#"{"result":"none"}"#));
+    }
+    match wirken_gateway::permissions::revoke_session_grant(
+        &store,
+        &session,
+        action_key,
+        &caller.actor(),
+        log.as_ref(),
+    ) {
+        Ok(()) => Response::Complete(json_ok(r#"{"result":"revoked"}"#)),
+        Err(e) => {
+            tracing::error!("webchat: revoke of {action_key} in {session} not recorded: {e}");
+            Response::Complete(json_unavailable(
+                r#"{"error":"the revoke was not recorded; the grant stays"}"#,
+            ))
+        }
+    }
 }
 
 /// What the SIEM forwarder is pointed at, reduced to what a status
@@ -5068,6 +5280,15 @@ pub fn session_events(
                 "scope": serde_json::to_value(scope).unwrap_or(Value::Null),
                 "approved_via": serde_json::to_value(approved_via).unwrap_or(Value::Null),
             })),
+            SessionEvent::SessionGrantRevoked {
+                action_key,
+                revoked_by,
+                ..
+            } => Some(json!({
+                "kind": "session_grant_revoked",
+                "action_key": action_key,
+                "revoked_by": revoked_by,
+            })),
             SessionEvent::PermissionRenewed {
                 action_key,
                 approved_by,
@@ -5402,6 +5623,20 @@ pub fn session_events(
             "attestations": attestations,
         },
         "last_compaction": last_compaction,
+        // The grants this chat holds for the rest of the chat, made here
+        // or with `wirken permissions approve --session`, from the rows.
+        "session_grants": wirken_gateway::permissions::list_active_session_scoped_grants_in_session(&log, session_id)
+            .map(|grants| {
+                grants
+                    .into_iter()
+                    .map(|g| json!({
+                        "action_key": g.action_key,
+                        "approved_by": g.approved_by,
+                        "approved_at": g.approved_at.to_rfc3339(),
+                    }))
+                    .collect::<Vec<_>>()
+            })
+            .map_or(Value::Null, Value::from),
         "events": events,
     })
 }
@@ -7293,7 +7528,7 @@ mod tests {
             assert!(wants.contains(phrase), "{phrase}");
         }
         assert!(script.contains(
-            "if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');"
+            "return key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed;"
         ));
         let facts = script
             .split_once("function approvalFacts(ev) {")
@@ -9609,8 +9844,10 @@ mod tests {
         assert!(script.contains("if (keyOf(req.agent_id) !== currentKey) continue;"));
         assert!(script.contains("const body = { decision, conversation: currentKey };"));
         assert!(
-            script.contains("card.appendChild(el('div', 'approval-note', DECISION_ELSEWHERE));"),
-            "a refusal is shown in the fixed words"
+            script.contains(
+                "card.appendChild(el('div', 'approval-note', said || DECISION_ELSEWHERE));"
+            ),
+            "a refusal is shown in the gateway's words, the fixed ones when it sends none"
         );
         let line = script
             .split_once("function renderElsewhereLine() {")
@@ -11455,6 +11692,175 @@ mod tests {
                 "a decision line keeps its wording: {kept}"
             );
         }
+    }
+
+    /// A read-only shell request in the sandbox, raised in `conversation`.
+    fn inspection_request(
+        conversation: &str,
+        verb: &str,
+    ) -> wirken_gateway::pending_approvals::PendingRequest {
+        let mut r = pending(&webchat_session_id(conversation), "look around");
+        r.action_key = format!("shell:{verb}");
+        r.requested_tier = "tier2".into();
+        r.exec_runtime = Some("docker".into());
+        r
+    }
+
+    fn session_rows(routes: &Routes, session: &str) -> Vec<wirken_audit::SessionEvent> {
+        let log = routes.shared.factory.session_log();
+        log.get_since(&log.handle_for(SessionId::new(session.to_string())), 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect()
+    }
+
+    /// "Allow in this chat" records the grant on the request's session
+    /// in the live store, with a row naming the surface and the login,
+    /// before the gate wakes. The gateway checks the request again: a
+    /// key off the inspection allowlist, or an exec on the host, is
+    /// refused with a row and decided by nothing; a deny with a scope
+    /// is a bad request. Turn off drops the one key with a row.
+    #[tokio::test]
+    async fn a_chat_grant_is_checked_recorded_and_turned_off() {
+        let routes = Routes::open();
+        let conv = "c-0123456789ab";
+        let session = webchat_session_id(conv);
+        let store = routes.shared.factory.permission_store().unwrap();
+        let ls = wirken_gateway::permissions::Action::ShellExec {
+            pattern: "ls".into(),
+        };
+
+        let (id, rx) = routes
+            .shared
+            .pending_approvals
+            .register(inspection_request(conv, "ls"));
+        let resp = routes
+            .call(&request(
+                &format!("POST /api/approvals/{id}"),
+                &format!(r#"{{"decision":"allow","scope":"chat","conversation":"{conv}"}}"#),
+            ))
+            .await;
+        assert_eq!(answered(&resp).1["result"], "accepted");
+        assert!(matches!(
+            rx.await.unwrap(),
+            wirken_gateway::pending_approvals::PendingDecision::Allow { .. }
+        ));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .check(&ls, &session, Some("default"))
+                .unwrap(),
+            wirken_gateway::permissions::PermissionCheck::Allowed
+        );
+        assert!(session_rows(&routes, &session).iter().any(|e| matches!(e,
+            wirken_audit::SessionEvent::PermissionApproved {
+                action_key,
+                scope: wirken_audit::ApprovalScopeKind::Session,
+                approved_via: Some(wirken_audit::ApprovalSource::Sse),
+                approved_by,
+                ..
+            } if action_key == "shell:ls" && approved_by == "webchat:bearer")));
+
+        // Off the allowlist, a file key, or on the host: refused, still pending.
+        for (key, runtime) in [
+            ("shell:rm", "docker"),
+            ("file:/etc/hosts", "docker"),
+            ("shell:cat", "host"),
+        ] {
+            let mut r = inspection_request(conv, "x");
+            r.action_key = key.into();
+            r.exec_runtime = Some(runtime.into());
+            let (id, _rx) = routes.shared.pending_approvals.register(r);
+            let resp = routes
+                .call(&request(
+                    &format!("POST /api/approvals/{id}"),
+                    &format!(r#"{{"decision":"allow","scope":"chat","conversation":"{conv}"}}"#),
+                ))
+                .await;
+            let (head, _) = answered(&resp);
+            assert!(head.starts_with("HTTP/1.1 403"), "{key} {runtime}: {head}");
+            assert!(
+                routes.shared.pending_approvals.show(&id).is_some(),
+                "nothing was decided"
+            );
+        }
+        assert!(session_rows(&routes, &session).iter().any(|e| matches!(
+            e,
+            wirken_audit::SessionEvent::PermissionApprovalRefused {
+                reason: wirken_audit::ApprovalRefusalReason::ScopeNotAllowed,
+                ..
+            }
+        )));
+
+        let (id, _rx) = routes
+            .shared
+            .pending_approvals
+            .register(inspection_request(conv, "cat"));
+        let resp = routes
+            .call(&request(
+                &format!("POST /api/approvals/{id}"),
+                &format!(r#"{{"decision":"deny","scope":"chat","conversation":"{conv}"}}"#),
+            ))
+            .await;
+        assert!(answered(&resp).0.starts_with("HTTP/1.1 400"));
+
+        let resp = routes
+            .call(&request(
+                "POST /api/grants/revoke",
+                &format!(r#"{{"conversation":"{conv}","action_key":"shell:ls"}}"#),
+            ))
+            .await;
+        assert_eq!(answered(&resp).1["result"], "revoked");
+        assert!(matches!(
+            store
+                .lock()
+                .unwrap()
+                .check(&ls, &session, Some("default"))
+                .unwrap(),
+            wirken_gateway::permissions::PermissionCheck::NeedsApproval { .. }
+        ));
+        assert!(matches!(session_rows(&routes, &session).last(),
+            Some(wirken_audit::SessionEvent::SessionGrantRevoked { action_key, .. }) if action_key == "shell:ls"));
+        let resp = routes
+            .call(&request(
+                "POST /api/grants/revoke",
+                &format!(r#"{{"conversation":"{conv}","action_key":"shell:ls"}}"#),
+            ))
+            .await;
+        assert_eq!(
+            answered(&resp).1["result"],
+            "none",
+            "nothing left to turn off"
+        );
+        let page = session_events(&routes.shared.cfg, &session, None);
+        assert_eq!(page["session_grants"], serde_json::json!([]));
+    }
+
+    /// The card offers the chat grant where it says read-only, sends the
+    /// scope, and shows the gateway's refusal; the bar above the message
+    /// box and This chat list the chat's grants with Turn off.
+    #[test]
+    fn the_page_offers_and_lists_the_chat_grants() {
+        let script = page_script();
+        assert!(script.contains(
+            "chatBtn = el('button', 'btn', 'Allow ' + grantWords(ev.action_key) + ' in this chat');"
+        ));
+        assert!(script.contains("if (readOnlyInSandbox(ev)) {\n    chatBtn"));
+        assert!(script.contains(
+            "if (chatBtn) chatBtn.addEventListener('click', () => submit('allow', 'chat'));"
+        ));
+        assert!(script.contains("if (scope) body.scope = scope;"));
+        assert!(
+            script
+                .contains("line.appendChild(document.createTextNode('Allowed in this chat · '));")
+        );
+        assert!(script.contains("const off = el('button', 'link', 'Turn off');"));
+        assert!(script.contains("fetch('/api/grants/revoke', {"));
+        assert!(script.contains("kvRow(grid, 'allowed here', list);"));
+        assert!(script.contains("'turned off for this chat · ' + grantWords(ev.action_key)"));
+        assert!(HTML.contains(r#"<div id="grants-bar" hidden></div>"#));
     }
 
     #[tokio::test]

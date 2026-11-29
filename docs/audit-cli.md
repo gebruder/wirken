@@ -57,6 +57,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `exec_runtime_unavailable` | `agent_id`, `adapter_id`, `sender_id` | An `exec` refused because the runtime its mode names could not run a container. Carries `mode`, `runtime` and `reason`. The command ran nowhere. |
 | `subagent_spawned` / `subagent_session_bound` / `subagent_result` | `agent_id`, `child_agent_id` | Sub-agent lifecycle under capability-attenuated ceilings. |
 | `subagent_spawn_refused` | none | A `spawn_subagent` call past the agent's per-round limit (`agents set --max-spawns-per-round`, default 8). Carries `child_agent_id`, `limit` and `requested`, the number of spawn calls in the round. Nothing was spawned. Forwarded by default. |
+| `session_grant_revoked` | none | One session-scoped grant turned off, from WebChat's Turn off. Carries `session_id`, `action_key` and `revoked_by`. Replay drops that key and keeps the session's other grants. Forwarded by default. |
 | `read_sensitivity_exempted` | none | The agent's `exempt_exec_mcp_output` setting left `exempted` labels (`exec_output`, `mcp_output`) out of an `http_request` escalation decision, once per turn where it did. `still_escalated` is whether other labels sent the call to the operator anyway. See [egress](egress.md#the-http_request-gate). |
 | `read_sensitivity_observed` | none | The session read something of confidentiality label `sensitivity` for the first time, through `tool` (`spawn_subagent` for a child's labels). Every label but `aggregated_external` escalates the session's later `http_request` calls; a woken session takes its labels back from these rows. See [egress](egress.md#the-http_request-gate). |
 | `phase_entered` / `phase_exited` | `skill_id` | Skill-declared phase overlays. See [skills](skills.md#phase-boundaries). |
@@ -186,6 +187,10 @@ and `channel` is the channel the attempt came through, which
 ```json
 {"kind":"permission_approval_refused","request_id":"9b8f1c0a-1234-4abc-9def-0123456789ab","action_key":"shell:rm","caller":"webchat:3f2a9c1d","reason":"wrong_channel","adapter_id":"webchat","channel":"webchat"}
 ```
+
+A WebChat decision that asks to allow a request for the rest of the chat
+when the request is not a shell command on the inspection allowlist running
+in the sandbox is refused as `scope_not_allowed`, and nothing is decided.
 
 A press or command a channel adapter relayed also carries `actor_id`, the
 presser's platform user id, which is the actor column `--actor` filters on:

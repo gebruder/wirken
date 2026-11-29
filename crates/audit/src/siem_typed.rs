@@ -65,6 +65,7 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 /// - `SubagentSpawned`, `SubagentResult`: child-process fork
 ///   correlation.
 /// - `SubagentSpawnRefused`: a spawn over the per-round limit.
+/// - `SessionGrantRevoked`: one session-scoped grant turned off.
 /// - `ReadSensitivityObserved`: a session reading something that
 ///   escalates its later `http_request` calls.
 /// - `ReadSensitivityExempted`: an agent's setting leaving exec and
@@ -147,6 +148,7 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::SkillPermissionDenied { .. } => true,
         SessionEvent::SubagentSpawned { .. } => true,
         SessionEvent::SubagentSpawnRefused { .. } => true,
+        SessionEvent::SessionGrantRevoked { .. } => true,
         // Same reason as the spawn row: it records what a child was
         // granted, from the child's own side.
         SessionEvent::SubagentSessionBound { .. } => true,
@@ -366,6 +368,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Rewind { .. } => "rewind",
         SessionEvent::SubagentSpawned { .. } => "subagent_spawned",
         SessionEvent::SubagentSpawnRefused { .. } => "subagent_spawn_refused",
+        SessionEvent::SessionGrantRevoked { .. } => "session_grant_revoked",
         SessionEvent::SubagentSessionBound { .. } => "subagent_session_bound",
         SessionEvent::SubagentResult { .. } => "subagent_result",
         SessionEvent::ReadSensitivityObserved { .. } => "read_sensitivity_observed",

@@ -254,10 +254,11 @@ pub struct BudgetModelTime {
 
 /// Why an approval attempt was refused on authority grounds.
 ///
-/// Three distinct failures that a single "unauthorized" label would
-/// flatten. The first is a caller who is not an approver at all; the
-/// other two are approvers reaching outside what they may decide, and
-/// a run of those means something different from a run of the first.
+/// Distinct failures that a single "unauthorized" label would flatten.
+/// The first is a caller who is not an approver at all; the next two
+/// are approvers reaching outside what they may decide, and a run of
+/// those means something different from a run of the first. The last
+/// is a decision asking for more than the request allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalRefusalReason {
@@ -269,6 +270,10 @@ pub enum ApprovalRefusalReason {
     /// The request was raised in a different conversation on this
     /// channel.
     WrongConversation,
+    /// The decision asked for a scope the request does not allow: a
+    /// grant for the chat on anything but a shell command on the
+    /// inspection allowlist running in the sandbox.
+    ScopeNotAllowed,
 }
 
 /// Which surface mediated an operator's approve / deny decision.
@@ -1975,6 +1980,14 @@ pub enum SessionEvent {
         /// rather than treating absence as agreement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_permission_tier: Option<String>,
+    },
+    /// One session-scoped grant turned off: `action_key` no longer
+    /// passes without asking in `session_id`. Written on that session's
+    /// lane. Replay drops that key and keeps the session's others.
+    SessionGrantRevoked {
+        session_id: String,
+        action_key: String,
+        revoked_by: String,
     },
     /// A `spawn_subagent` call was refused because its round already
     /// held `limit` spawns. Nothing was spawned for it. Written on the

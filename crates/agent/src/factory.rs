@@ -412,6 +412,16 @@ impl AgentFactory {
     /// The gateway needs it for rows that belong to a conversation
     /// but are not produced by an agent turn, such as the delivery
     /// result an adapter returns after the turn has finished.
+    /// The live permission store the factory's agents check, when it
+    /// has one: a surface that records a session grant writes here, so
+    /// the session's next call sees it without a rebuild.
+    pub fn permission_store(&self) -> Option<Arc<StdMutex<PermissionStore>>> {
+        match &self.permissions {
+            ToolGate::Store(perms) => Some(perms.clone()),
+            ToolGate::ReplayOnly => None,
+        }
+    }
+
     pub fn session_log(&self) -> Arc<dyn SessionLog> {
         self.session_log.clone()
     }
@@ -1202,6 +1212,13 @@ fn replay_session_scoped_approvals(
             } => {
                 store.clear_session_scope(&sid);
             }
+            SessionEvent::SessionGrantRevoked {
+                session_id: sid,
+                action_key,
+                ..
+            } => {
+                store.revoke_session_key(&sid, &action_key);
+            }
             _ => {}
         }
     }
@@ -1532,6 +1549,55 @@ mod replay_tests {
             store.check(&shell_cat(), session, Some("default")).unwrap(),
             PermissionCheck::Allowed,
         );
+    }
+
+    #[test]
+    fn replay_drops_the_one_key_turned_off_and_keeps_the_others() {
+        // grant ls + grant cat + turn off ls: a rebuild finds cat and
+        // not ls. The turn-off row names its key; the session's other
+        // grants are untouched.
+        let perms = make_store();
+        let log = make_log();
+        let session = "default/webchat/conv-revoke";
+
+        append_session_grant(&log, session, "shell:ls", "default");
+        append_session_grant(&log, session, "shell:cat", "default");
+        let handle = log.handle_for(SessionId::new(session.to_string()));
+        log.append(
+            &handle,
+            TrustLevel::System,
+            SessionEvent::SessionGrantRevoked {
+                session_id: session.to_string(),
+                action_key: "shell:ls".to_string(),
+                revoked_by: "webchat:abcd1234".to_string(),
+            },
+        )
+        .unwrap();
+
+        replay_session_scoped_approvals(&perms, &log, session).unwrap();
+
+        let store = perms.lock().unwrap();
+        assert_eq!(
+            store.check(&shell_ls(), session, Some("default")).unwrap(),
+            PermissionCheck::NeedsApproval {
+                tier: PermissionTier::Tier2,
+                lapsed_at: None,
+            },
+        );
+        assert_eq!(
+            store.check(&shell_cat(), session, Some("default")).unwrap(),
+            PermissionCheck::Allowed,
+        );
+        let listed: Vec<String> =
+            wirken_gateway::permissions::list_active_session_scoped_grants_in_session(
+                log.as_ref(),
+                session,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|g| g.action_key)
+            .collect();
+        assert_eq!(listed, ["shell:cat"], "the listing replays the same way");
     }
 
     #[test]

@@ -102,6 +102,17 @@ tagged.
   from, the model's claim and the reason fold under one line. A second request
   waits as "1 more waiting"
   (`the_card_says_what_the_agent_wants_and_folds_the_rest`).
+- A WebChat approval card for a shell command on the inspection allowlist in
+  the sandbox offers "Allow <verb> in this chat". The gateway checks the
+  request again, refuses anything else with a `scope_not_allowed` refusal row,
+  and records the grant on the chat's session as the login that made it before
+  the gate wakes. "Allowed in this chat · <verb> · read-only, in the sandbox ·
+  Turn off" sits above the message box and in This chat, with grants made by
+  `wirken permissions approve --session`. Turn off drops one key with a
+  `session_grant_revoked` row that a rebuild honours
+  (`a_chat_grant_is_checked_recorded_and_turned_off`,
+  `replay_drops_the_one_key_turned_off_and_keeps_the_others`,
+  `a_surface_grant_and_its_turn_off_are_rows_on_the_session`).
 
 ### Fixed
 

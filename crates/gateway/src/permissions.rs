@@ -1075,7 +1075,7 @@ impl PermissionStore {
     /// pre-approval for an action whose whole definition is that it
     /// prompts on every use. Tier 1 is refused for the original
     /// reason, being allowed without a lookup either way.
-    fn approve_session_scoped_by_key(
+    pub(crate) fn approve_session_scoped_by_key(
         &self,
         action_key: &str,
         agent_id: &str,
@@ -1119,6 +1119,21 @@ impl PermissionStore {
     /// is the common no-op caller). The session-id row is removed
     /// from the cache so a subsequent re-use of the same id starts
     /// from an empty set.
+    /// Drop one session-scoped approval: `action_key` in `session_id`.
+    /// The session's other approvals stay. Returns whether the key was
+    /// there.
+    pub fn revoke_session_key(&self, session_id: &str, action_key: &str) -> bool {
+        let mut cache = self.session_cache.borrow_mut();
+        let Some(per_session) = cache.get_mut(session_id) else {
+            return false;
+        };
+        let removed = per_session.remove(action_key).is_some();
+        if per_session.is_empty() {
+            cache.remove(session_id);
+        }
+        removed
+    }
+
     pub fn clear_session_scope(&self, session_id: &str) -> u32 {
         match self.session_cache.borrow_mut().remove(session_id) {
             Some(per_session) => per_session.len() as u32,
@@ -1533,6 +1548,82 @@ pub const OPERATOR_PERMISSIONS_SESSION: &str = "gateway-permissions";
 /// observed; replay treats the tombstone as authoritative
 /// regardless of count, but SIEM consumers use it to size the
 /// blast radius of the clear.
+/// Whether an approval surface may grant `action_key` for the rest of a
+/// chat: a shell command on the inspection allowlist and nothing else.
+/// `file:` and `cross-conversation` are storable but never granted
+/// for a chat from a surface; where the command runs is the caller's
+/// check.
+pub fn is_chat_grantable_key(action_key: &str) -> bool {
+    action_key
+        .strip_prefix("shell:")
+        .is_some_and(|verb| TIER2_ALLOWLIST.contains(&verb))
+}
+
+/// A grant for the rest of `session_id`, recorded from an approval
+/// surface: written to the live store and as a `PermissionApproved`
+/// row on that session's lane naming the surface, so the session's
+/// next call with this key passes and a rebuild replays it.
+pub fn approve_for_session_from_surface(
+    store: &PermissionStore,
+    action_key: &str,
+    agent_id: &str,
+    session_id: &str,
+    approved_by: &str,
+    approved_via: wirken_audit::ApprovalSource,
+    log: &dyn wirken_audit::SessionLog,
+) -> Result<Approval, GatewayError> {
+    let approval = store.approve_session_scoped_by_key(
+        action_key,
+        agent_id,
+        approved_by,
+        session_id.to_string(),
+    )?;
+    let handle = log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+    log.append(
+        &handle,
+        wirken_audit::TrustLevel::System,
+        wirken_audit::SessionEvent::PermissionApproved {
+            action_key: approval.action_key.clone(),
+            agent_id: approval.agent_id.clone(),
+            channel: (!approval.channel.is_empty()).then(|| approval.channel.clone()),
+            approved_by: approval.approved_by.clone(),
+            scope: wirken_audit::ApprovalScopeKind::Session,
+            session_id: Some(session_id.to_string()),
+            approved_via: Some(approved_via),
+            adapter_id: None,
+            sender_id: None,
+            tier: tier_of_storable_key(&approval.action_key).map(|t| t.label().to_string()),
+            expires_at: None,
+            exec_location: None,
+            approver_display: None,
+        },
+    )?;
+    Ok(approval)
+}
+
+/// Turn off one session-scoped grant: the row first, then the live
+/// store, so a rebuild never finds a grant the store had dropped.
+pub fn revoke_session_grant(
+    store: &PermissionStore,
+    session_id: &str,
+    action_key: &str,
+    revoked_by: &str,
+    log: &dyn wirken_audit::SessionLog,
+) -> Result<(), GatewayError> {
+    let handle = log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+    log.append(
+        &handle,
+        wirken_audit::TrustLevel::System,
+        wirken_audit::SessionEvent::SessionGrantRevoked {
+            session_id: session_id.to_string(),
+            action_key: action_key.to_string(),
+            revoked_by: revoked_by.to_string(),
+        },
+    )?;
+    store.revoke_session_key(session_id, action_key);
+    Ok(())
+}
+
 pub fn emit_session_scoped_approvals_cleared(
     log: &dyn wirken_audit::SessionLog,
     session_id: &str,
@@ -1616,6 +1707,13 @@ pub fn list_active_session_scoped_grants_in_session(
                 session_id: sid, ..
             } if sid == session_id => {
                 active.clear();
+            }
+            wirken_audit::SessionEvent::SessionGrantRevoked {
+                session_id: sid,
+                action_key,
+                ..
+            } if sid == session_id => {
+                active.remove(&action_key);
             }
             _ => {}
         }
@@ -2104,6 +2202,92 @@ mod tier_tests {
         Action::ShellExec {
             pattern: pattern.into(),
         }
+    }
+
+    /// A surface may grant for a chat a shell command on the inspection
+    /// allowlist and nothing else: not a file key, not the
+    /// cross-conversation key, not a pipeline or a verb off the list.
+    #[test]
+    fn only_an_allowlisted_shell_verb_is_grantable_for_a_chat() {
+        assert!(is_chat_grantable_key("shell:ls"));
+        assert!(is_chat_grantable_key("shell:grep"));
+        assert!(!is_chat_grantable_key("shell:rm"));
+        assert!(!is_chat_grantable_key("shell::pipeline:"));
+        assert!(!is_chat_grantable_key("file:/etc/passwd"));
+        assert!(!is_chat_grantable_key("cross-conversation"));
+    }
+
+    /// A grant from a surface lands in the live store and as a session
+    /// row naming the surface; turning one key off drops that key, keeps
+    /// the session's others, and writes a row naming the key.
+    #[test]
+    fn a_surface_grant_and_its_turn_off_are_rows_on_the_session() {
+        use wirken_audit::SessionLog;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = PermissionStore::open(tmp.path()).unwrap();
+        let log = wirken_audit::SqliteSessionLog::open_in_memory().unwrap();
+        let session = "default/webchat/c-0123456789ab";
+        for key in ["shell:ls", "shell:cat"] {
+            approve_for_session_from_surface(
+                &store,
+                key,
+                "default",
+                session,
+                "webchat:abcd1234",
+                wirken_audit::ApprovalSource::Sse,
+                &log,
+            )
+            .unwrap();
+        }
+        let ls = Action::ShellExec {
+            pattern: "ls".into(),
+        };
+        let cat = Action::ShellExec {
+            pattern: "cat".into(),
+        };
+        assert_eq!(
+            store.check(&ls, session, Some("default")).unwrap(),
+            PermissionCheck::Allowed
+        );
+
+        revoke_session_grant(&store, session, "shell:ls", "webchat:abcd1234", &log).unwrap();
+        assert!(matches!(
+            store.check(&ls, session, Some("default")).unwrap(),
+            PermissionCheck::NeedsApproval { .. }
+        ));
+        assert_eq!(
+            store.check(&cat, session, Some("default")).unwrap(),
+            PermissionCheck::Allowed
+        );
+
+        let rows: Vec<wirken_audit::SessionEvent> = log
+            .get_since(
+                &log.handle_for(wirken_audit::SessionId::new(session.to_string())),
+                0,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        assert!(rows.iter().any(|e| matches!(e,
+            wirken_audit::SessionEvent::PermissionApproved {
+                action_key,
+                scope: wirken_audit::ApprovalScopeKind::Session,
+                approved_via: Some(wirken_audit::ApprovalSource::Sse),
+                approved_by,
+                ..
+            } if action_key == "shell:ls" && approved_by == "webchat:abcd1234")));
+        assert!(
+            matches!(rows.last(), Some(wirken_audit::SessionEvent::SessionGrantRevoked {
+            action_key, revoked_by, ..
+        }) if action_key == "shell:ls" && revoked_by == "webchat:abcd1234")
+        );
+        let listed: Vec<String> = list_active_session_scoped_grants_in_session(&log, session)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.action_key)
+            .collect();
+        assert_eq!(listed, ["shell:cat"]);
     }
 
     #[test]
