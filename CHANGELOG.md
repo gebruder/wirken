@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.3] - 2026-11-29
+
 ### Operator notes
 
 - An installed Zirkel preset loads again only after `wirken preset install
@@ -122,7 +124,7 @@ tagged.
   `/assets/inter-latin.woff2`, and follows the system's light or dark
   setting. Every colour on the page is a token from one dark set and one light
   set. A value the gateway does not hold is marked by a dotted underline, not a
-  colour; a solid underline opens a row, and the About foot says which is which
+  colour; a solid underline opens a row, and the Gateway page's foot says which is which
   (`every_colour_the_page_draws_is_a_token`,
   `the_typeface_is_served_from_the_binary`).
 - Every approval gate registers its deadline with the pending queue and waits
@@ -293,6 +295,15 @@ tagged.
   (`a_non_approvers_press_leaves_the_request_to_the_approvers`,
   `a_press_the_gateway_refuses_leaves_the_card_live_for_an_approver`). Found
   in a live Discord run by @olive-mm.
+
+### Deferred
+
+- Dependabot alerts #26, #27 and #28, all against rustls 0.22.4 under
+  serenity 0.12.5 in the Discord adapter, stay open as in 3.6.2. The fix for
+  all three is serenity on rustls 0.23, held until the migrated adapter passes
+  a live Discord round-trip.
+- #322 (slack-morphism 2.34.0) is held, as in 3.6.2, until the Slack adapter
+  passes a live round-trip.
 
 ## [3.6.2] - 2026-11-27
 
