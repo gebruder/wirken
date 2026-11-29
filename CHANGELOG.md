@@ -217,6 +217,9 @@ tagged.
 
 ### Fixed
 
+- A compaction the model summarises writes two rows; WebChat keeps the trim's
+  count of dropped messages and says the model summarised them, in This chat
+  and in the turn's steps (`a_summarised_compaction_keeps_the_trims_counts`).
 - WebChat's context figure counts a turn's model calls only: a compaction
   summary's call is not the chat's context
   (`the_events_route_reports_the_context_against_the_budget`).

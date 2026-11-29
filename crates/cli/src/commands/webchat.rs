@@ -2531,7 +2531,7 @@ function turnRowWords(ev) {
     case 'leak_refused': return 'Stored credential refused';
     case 'attestation': return 'Attested by ' + (ev.signer_pubkey_fingerprint || 'unknown');
     case 'chain_head': return 'Signed · covers rows ' + ev.sequence_range_start + ' to ' + ev.sequence_range_end;
-    case 'compaction': return 'Compacted · ' + (ev.dropped_messages ?? '?') + ' messages dropped';
+    case 'compaction': return ev.summarised ? 'The model summarised the dropped messages' : 'Compacted · ' + (ev.dropped_messages ?? '?') + ' messages dropped';
     case 'http_request': return (ev.method || '') + ' ' + (ev.host || '') + ' · ' + (ev.status ?? '');
     default: return ev.kind;
   }
@@ -2662,7 +2662,9 @@ function renderRecord() {
     kvRow(grid, 'allowed here', Array.isArray(r.session_grants) ? el('span', null, 'nothing beyond each call') : unknownNode());
   }
   const lc = r.last_compaction;
-  kvRow(grid, 'compaction', lc && isSet(lc.seq) ? el('span', null, 'row ' + lc.seq + ' · ' + (lc.dropped_messages ?? '?') + ' messages dropped') : el('span', null, 'none'));
+  kvRow(grid, 'compaction', lc && isSet(lc.seq)
+    ? el('span', null, 'row ' + lc.seq + ' · ' + (lc.dropped_messages ?? '?') + ' messages dropped' + (lc.summarised ? ' · summarised by the model' : ''))
+    : el('span', null, 'none'));
   record.appendChild(grid);
   record.appendChild(renderVerifyBox());
   // This chat's own chain, checked by the CLI.
@@ -6636,6 +6638,17 @@ pub fn session_events(
                     "sequence_range_start": sequence_range_start,
                     "sequence_range_end": sequence_range_end,
                 }))
+            }
+            // The model's summary of what the trim before it dropped: it
+            // carries no counts, and the trim's stand.
+            SessionEvent::Compaction {
+                via_model: true, ..
+            } => {
+                context_tokens = None;
+                if last_compaction.is_object() {
+                    last_compaction["summarised"] = Value::Bool(true);
+                }
+                Some(json!({ "kind": "compaction", "summarised": true }))
             }
             SessionEvent::Compaction { extracts, .. } => {
                 context_tokens = None;
@@ -13775,6 +13788,54 @@ mod tests {
             ),
             "the working line names a running call"
         );
+    }
+
+    /// A compaction that drops messages and then summarises them writes
+    /// two rows: the trim with its counts, and the model's summary with
+    /// none. The trim's counts stand, the summary is said as one, and
+    /// the steps line names it.
+    #[test]
+    fn a_summarised_compaction_keeps_the_trims_counts() {
+        use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog, TrustLevel};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = cfg_at(dir.path());
+        let log = SqliteSessionLog::open(&cfg.audit_db_path()).expect("log opens");
+        let id = "default/webchat/c-0123456789ab";
+        let handle = log.handle_for(SessionId::new(id.to_string()));
+        for (extracts, via_model) in [
+            (
+                serde_json::json!({ "dropped_messages": 4, "kept_messages": 14, "trimmed_bytes": 2048 }),
+                false,
+            ),
+            (
+                serde_json::json!({ "summary": "what the dropped turns said" }),
+                true,
+            ),
+        ] {
+            log.append(
+                &handle,
+                TrustLevel::System,
+                SessionEvent::Compaction {
+                    spans: vec![],
+                    extracts,
+                    via_model,
+                    agent_id: "default".into(),
+                    provider: None,
+                    model: None,
+                },
+            )
+            .unwrap();
+        }
+        drop(log);
+        let v = session_events(&cfg, id, None);
+        assert_eq!(v["last_compaction"]["dropped_messages"], 4);
+        assert_eq!(v["last_compaction"]["seq"], 0, "the trim's row");
+        assert_eq!(v["last_compaction"]["summarised"], true);
+        assert_eq!(v["events"][1]["summarised"], true);
+        assert!(!v.to_string().contains("what the dropped turns said"));
+        let script = page_script();
+        assert!(script.contains("ev.summarised ? 'The model summarised the dropped messages'"));
+        assert!(script.contains("(lc.summarised ? ' · summarised by the model' : '')"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command
