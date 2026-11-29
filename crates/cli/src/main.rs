@@ -798,6 +798,12 @@ enum AgentCommands {
         /// it. Takes effect at the next start of `wirken run`.
         #[arg(long, value_name = "BOOL")]
         exempt_exec_mcp_output: Option<bool>,
+        /// Most `spawn_subagent` calls one model round of this agent
+        /// may fan out; calls past it get an error result and are not
+        /// run. Default 8. Takes effect at the next start of
+        /// `wirken run`.
+        #[arg(long, value_name = "N")]
+        max_spawns_per_round: Option<u32>,
     },
     /// Grant or revoke sandbox egress for one of an agent's channels
     SetEgress {
@@ -2767,6 +2773,7 @@ async fn main() -> Result<()> {
                 base_url,
                 api_key,
                 exempt_exec_mcp_output,
+                max_spawns_per_round,
             } => {
                 commands::agents::set(
                     &id,
@@ -2775,6 +2782,7 @@ async fn main() -> Result<()> {
                     base_url.as_deref(),
                     api_key,
                     exempt_exec_mcp_output,
+                    max_spawns_per_round,
                 )
                 .await
             }

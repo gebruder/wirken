@@ -864,6 +864,7 @@ pub async fn set(
     base_url: Option<&str>,
     replace_api_key: bool,
     exempt_exec_mcp_output: Option<bool>,
+    max_spawns_per_round: Option<u32>,
 ) -> Result<()> {
     let cfg = config();
     let store = AgentConfigStore::open(&cfg.agent_config_db_path())
@@ -1027,10 +1028,20 @@ pub async fn set(
         changed = true;
     }
 
+    if let Some(limit) = max_spawns_per_round {
+        store
+            .set_max_spawns_per_round(id, limit)
+            .context("Failed to update max_spawns_per_round")?;
+        println!("  Agent '{id}': at most {limit} spawn_subagent calls per model round.");
+        details.push(format!("max_spawns_per_round {limit}"));
+        changed = true;
+    }
+
     if !changed {
         println!(
             "  No settings to change. Use --model, --base-url, --api-key, \
-             --tools-enabled <true|false|auto> or --exempt-exec-mcp-output <true|false>."
+             --tools-enabled <true|false|auto>, --exempt-exec-mcp-output <true|false> \
+             or --max-spawns-per-round <N>."
         );
     } else {
         super::note_operator_command("agents set", id, &details.join("; "));

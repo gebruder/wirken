@@ -4262,6 +4262,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ChildOpened { .. } => "ChildOpened",
         SessionEvent::Rewind { .. } => "Rewind",
         SessionEvent::SubagentSpawned { .. } => "SubagentSpawned",
+        SessionEvent::SubagentSpawnRefused { .. } => "SubagentSpawnRefused",
         SessionEvent::SubagentResult { .. } => "SubagentResult",
         SessionEvent::ReadSensitivityObserved { .. } => "ReadSensitivityObserved",
         SessionEvent::ReadSensitivityExempted { .. } => "ReadSensitivityExempted",

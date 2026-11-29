@@ -1161,6 +1161,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     let mut static_configs: HashMap<String, AgentStaticConfig> = HashMap::new();
     // Agents whose exec and MCP output does not escalate http_request.
     let mut exempt_agents: Vec<String> = Vec::new();
+    let mut spawn_limits: Vec<(String, u32)> = Vec::new();
     // One token source per plan sign-in entry, shared by every agent on
     // it, so this process has one refresher per entry.
     let mut plan_sources: HashMap<String, Arc<wirken_agent::plan_auth::PlanTokenSource>> =
@@ -1183,6 +1184,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         let vault = CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref()).ok();
 
         for agent_cfg in agent_store.list()? {
+            if let Ok(limit) = agent_store.max_spawns_per_round(&agent_cfg.id) {
+                spawn_limits.push((agent_cfg.id.clone(), limit));
+            }
             if agent_store
                 .exempt_exec_mcp_output(&agent_cfg.id)
                 .unwrap_or(false)
@@ -1971,6 +1975,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
 
     for agent_id in &exempt_agents {
         factory.exempt_exec_mcp_output(agent_id);
+    }
+    for (agent_id, limit) in &spawn_limits {
+        factory.set_max_spawns_per_round(agent_id, *limit);
     }
 
     // Every model key named by a vault entry is read from the vault on

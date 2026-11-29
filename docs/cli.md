@@ -354,7 +354,7 @@ wirken agents stop <ID> [--revoke-all]
 wirken agents resume <ID>
 wirken agents bind <AGENT> <CHANNEL>
 wirken agents set <ID> [--model M] [--base-url U] [--tools-enabled true|false|auto] [--api-key]
-                       [--exempt-exec-mcp-output true|false]
+                       [--exempt-exec-mcp-output true|false] [--max-spawns-per-round N]
 wirken agents set-egress <ID> --channel C --mode none|allowlist|open [--domains "a,b"]
 wirken agents allow-subagent <PARENT> <CHILD> [--tools T] [--max-tier tier1|tier2|tier3]
                                               [--max-rounds N] [--max-runtime S]
@@ -364,6 +364,10 @@ wirken agents deny-subagent <PARENT> <CHILD>
 `--exempt-exec-mcp-output true` stops `exec` and MCP output from sending the
 agent's `http_request` to the operator. It does not change sandbox egress
 ([egress.md](egress.md#after-a-restricting-read)).
+
+`--max-spawns-per-round N` sets the most `spawn_subagent` calls one model
+round of the agent may fan out (default 8). A call past it is not run: the
+model gets an error result and a `subagent_spawn_refused` row is written.
 
 An agent in plan mode (`--auth plan`) runs on a sign-in stored by `wirken
 credentials authorize`, named by `--credential` (default `openai-plan`). It

@@ -1976,6 +1976,16 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_permission_tier: Option<String>,
     },
+    /// A `spawn_subagent` call was refused because its round already
+    /// held `limit` spawns. Nothing was spawned for it. Written on the
+    /// parent's session before the model reads the error result.
+    /// `requested` is the number of `spawn_subagent` calls in the
+    /// round.
+    SubagentSpawnRefused {
+        child_agent_id: String,
+        limit: u32,
+        requested: u32,
+    },
     /// Sub-agent result. The parent harness writes this to its own
     /// session AFTER the child completes.
     SubagentResult {

@@ -63,6 +63,13 @@ tagged.
 - Each adapter in WebChat's `GET /api/status` carries `routes_to`, the agent
   its channel's messages go to: the channel's binding, else `default`
   (`an_adapter_row_names_the_agent_its_channel_routes_to`).
+- `wirken agents set <ID> --max-spawns-per-round N` limits the `spawn_subagent`
+  calls one model round may fan out, 8 by default. A call past the limit gets an
+  error result, spawns nothing and writes a `subagent_spawn_refused` row
+  on every dispatch path, streamed turns included
+  (`spawns_past_the_per_round_limit_are_refused_with_a_row`,
+  `the_spawn_limit_holds_on_the_streaming_path`,
+  `the_spawn_limit_per_round_reads_the_default_until_set`).
 
 ### Changed
 

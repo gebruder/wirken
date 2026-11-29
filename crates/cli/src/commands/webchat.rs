@@ -4994,6 +4994,7 @@ pub fn session_events(
             // tool calls that read it are on the page already.
             SessionEvent::ReadSensitivityObserved { .. } => None,
             SessionEvent::ReadSensitivityExempted { .. } => None,
+            SessionEvent::SubagentSpawnRefused { .. } => None,
             SessionEvent::CredentialDestinationRefused { .. }
             | SessionEvent::CredentialDestinationGranted { .. }
             | SessionEvent::CredentialDestinationRevoked { .. }

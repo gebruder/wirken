@@ -345,6 +345,9 @@ pub struct AgentFactory {
     /// Agents whose `exec` and MCP tool output does not count toward the
     /// `http_request` escalation.
     exempt_exec_mcp_output: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// Per-agent limit on `spawn_subagent` calls in one model round.
+    /// An agent with no entry uses the default.
+    max_spawns_per_round: std::sync::RwLock<HashMap<String, u32>>,
     /// The stored secrets every waked Agent refuses to let model-authored
     /// content carry. Empty (the default) refuses nothing; the CLI
     /// attaches one seeded from the vault.
@@ -511,6 +514,7 @@ impl AgentFactory {
             credential_resolver: std::sync::RwLock::new(None),
             provider_keys: Default::default(),
             exempt_exec_mcp_output: Default::default(),
+            max_spawns_per_round: Default::default(),
             leak_matcher: std::sync::RwLock::new(
                 Arc::new(wirken_gateway::leak::LeakMatcher::new()),
             ),
@@ -701,6 +705,15 @@ impl AgentFactory {
             .write()
             .unwrap()
             .insert(agent_id.to_string());
+    }
+
+    /// Limit the `spawn_subagent` calls one model round of `agent_id`
+    /// may fan out.
+    pub fn set_max_spawns_per_round(&self, agent_id: &str, limit: u32) {
+        self.max_spawns_per_round
+            .write()
+            .unwrap()
+            .insert(agent_id.to_string(), limit);
     }
 
     pub fn attach_credential_resolver(
@@ -989,6 +1002,9 @@ impl AgentFactory {
             && let Some(source) = &cfg.plan_token_source
         {
             agent.set_plan_token_source(source.clone());
+        }
+        if let Some(limit) = self.max_spawns_per_round.read().unwrap().get(agent_id) {
+            agent.set_max_spawns_per_round(*limit);
         }
         if self
             .exempt_exec_mcp_output

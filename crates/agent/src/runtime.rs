@@ -16,7 +16,7 @@ use crate::llm_stream::StreamEvent;
 use crate::mcp::McpProxyClient;
 use crate::skill::{Skill, SkillLoader};
 use crate::tool::{ToolConfig, ToolRegistry, tool_to_action};
-use wirken_gateway::agent_config::SubagentCeiling;
+use wirken_gateway::agent_config::{DEFAULT_MAX_SPAWNS_PER_ROUND, SubagentCeiling};
 use wirken_gateway::budget::{AgentBudget, BudgetMode, BudgetStore, BudgetWindow, now_unix_secs};
 use wirken_gateway::permissions::{PermissionCheck, PermissionStore, PermissionTier};
 
@@ -412,6 +412,16 @@ pub struct Agent {
     exempt_exec_mcp_output: bool,
     /// Whether this turn has recorded the exemption taking effect.
     exemption_recorded: bool,
+    /// Most `spawn_subagent` calls one model round may fan out. A call
+    /// past it is refused with an error result and a
+    /// `SubagentSpawnRefused` row.
+    max_spawns_per_round: u32,
+    /// Spawns this round has started, and how many it asked for. Reset
+    /// where each round's calls begin, on every dispatch path, and
+    /// counted wherever a spawn starts, so the limit holds on the
+    /// streaming path, the fan-out path and a lone call alike.
+    round_spawns: u32,
+    round_spawns_requested: u32,
     /// Cross-channel memory store. `None` leaves the memory
     /// tools unconfigured, which is the posture for any agent the
     /// gateway has not wired a store into.
@@ -896,6 +906,9 @@ impl Agent {
             observed_sensitivity: Default::default(),
             exempt_exec_mcp_output: false,
             exemption_recorded: false,
+            max_spawns_per_round: DEFAULT_MAX_SPAWNS_PER_ROUND,
+            round_spawns: 0,
+            round_spawns_requested: 0,
             subagent_depth: 0,
             agent_id: None,
             subagent_binding_missing: false,
@@ -1017,6 +1030,9 @@ impl Agent {
             observed_sensitivity,
             exempt_exec_mcp_output: false,
             exemption_recorded: false,
+            max_spawns_per_round: DEFAULT_MAX_SPAWNS_PER_ROUND,
+            round_spawns: 0,
+            round_spawns_requested: 0,
             subagent_depth: 0,
             agent_id: None,
             subagent_binding_missing: false,
@@ -1345,6 +1361,7 @@ impl Agent {
                 step: self.call_step.clone(),
             },
         )?;
+        self.begin_spawn_round(std::slice::from_ref(&call));
         let mut denials = Vec::new();
         let result = self.execute_and_record_tool(&call, &mut denials).await?;
         self.record_tool_result(&call.id, &call.name, &result)?;
@@ -1423,6 +1440,7 @@ impl Agent {
         let result = match refused.get(&call.id) {
             Some(credential) => refused_tool_result(credential),
             None => {
+                self.begin_spawn_round(std::slice::from_ref(&call));
                 let mut denials = Vec::new();
                 self.execute_and_record_tool(&call, &mut denials).await?
             }
@@ -1932,6 +1950,55 @@ impl Agent {
     /// is recorded.
     pub fn set_exempt_exec_mcp_output(&mut self, exempt: bool) {
         self.exempt_exec_mcp_output = exempt;
+    }
+
+    /// Set the most `spawn_subagent` calls one model round may fan out.
+    pub fn set_max_spawns_per_round(&mut self, limit: u32) {
+        self.max_spawns_per_round = limit;
+    }
+
+    /// Start counting a round's spawns: `calls` are the calls the model
+    /// made in it.
+    fn begin_spawn_round(&mut self, calls: &[crate::conversation::ToolCallRequest]) {
+        self.round_spawns = 0;
+        let asked = calls
+            .iter()
+            .filter(|c| c.name == SPAWN_SUBAGENT_TOOL)
+            .count();
+        self.round_spawns_requested = u32::try_from(asked).unwrap_or(u32::MAX);
+    }
+
+    /// Take one of the round's spawn slots, or refuse the call: past the
+    /// limit nothing is spawned, the row is written first, then the
+    /// model reads the error.
+    fn take_spawn_slot(
+        &mut self,
+        arguments: &str,
+    ) -> Result<Option<crate::tool::ToolResult>, AgentError> {
+        let limit = self.max_spawns_per_round;
+        if self.round_spawns < limit {
+            self.round_spawns += 1;
+            return Ok(None);
+        }
+        let child_agent_id = serde_json::from_str::<SpawnSubagentArgs>(arguments)
+            .map(|a| a.agent_id)
+            .unwrap_or_default();
+        self.log_event(
+            TrustLevel::System,
+            SessionEvent::SubagentSpawnRefused {
+                child_agent_id,
+                limit,
+                requested: self.round_spawns_requested.max(1),
+            },
+        )?;
+        Ok(Some(envelope_result(
+            "",
+            "error",
+            &format!(
+                "spawn_subagent limit of {limit} per round reached; \
+                 this call was not run. Issue it in a later round."
+            ),
+        )))
     }
 
     /// Every label this session has observed. A poisoned lock reads as
@@ -3871,6 +3938,7 @@ impl Agent {
                         self.record_tool_result(&call.id, &call.name, &result)?;
                     }
 
+                    self.begin_spawn_round(&calls);
                     // Partition into regular and spawn calls.
                     // Regular calls execute sequentially first
                     // (they may have ordering-dependent side effects).
@@ -4292,6 +4360,7 @@ impl Agent {
                             .await;
                     }
 
+                    self.begin_spawn_round(&calls);
                     for call in &calls {
                         // Both dispatch paths (streaming and
                         // non-streaming) route tool calls through
@@ -5682,6 +5751,12 @@ impl Agent {
         let mut early_results: Vec<Option<crate::tool::ToolResult>> = vec![None; calls.len()];
 
         for (i, call) in calls.iter().enumerate() {
+            if let Some(refused) = self.take_spawn_slot(&call.arguments)? {
+                early_results[i] = Some(refused);
+                batch.push(None);
+                continue;
+            }
+
             let parsed: SpawnSubagentArgs = match serde_json::from_str(&call.arguments) {
                 Ok(v) => v,
                 Err(e) => {
@@ -6104,6 +6179,9 @@ impl Agent {
         &mut self,
         arguments: &str,
     ) -> Result<crate::tool::ToolResult, AgentError> {
+        if let Some(refused) = self.take_spawn_slot(arguments)? {
+            return Ok(refused);
+        }
         let parsed: SpawnSubagentArgs = match serde_json::from_str(arguments) {
             Ok(v) => v,
             Err(e) => {

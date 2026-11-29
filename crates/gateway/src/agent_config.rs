@@ -32,6 +32,11 @@ pub struct SubagentCeiling {
     pub max_runtime_secs: u64,
 }
 
+/// Most `spawn_subagent` calls one model round may fan out when the
+/// operator has not set a limit. Eight covers ordinary parallel
+/// delegation; a round past it is a runaway fan-out.
+pub const DEFAULT_MAX_SPAWNS_PER_ROUND: u32 = 8;
+
 /// Operator-configured egress posture for one channel's sandboxed
 /// `exec`, stored per channel on [`AgentConfig::channel_egress`].
 ///
@@ -243,6 +248,16 @@ impl AgentConfigStore {
         // reads for this agent's http_request. Default 0: they count.
         if let Err(e) = conn.execute(
             "ALTER TABLE agents ADD COLUMN exempt_exec_mcp_output INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+
+        // Most `spawn_subagent` calls one model round may fan out.
+        // NULL: the default, `DEFAULT_MAX_SPAWNS_PER_ROUND`.
+        if let Err(e) = conn.execute(
+            "ALTER TABLE agents ADD COLUMN max_spawns_per_round INTEGER",
             [],
         ) && !e.to_string().contains("duplicate column")
         {
@@ -461,6 +476,33 @@ impl AgentConfigStore {
         let changes = self.conn.execute(
             "UPDATE agents SET exempt_exec_mcp_output = ?1 WHERE id = ?2",
             params![i64::from(exempt), agent_id],
+        )?;
+        if changes == 0 {
+            return Err(GatewayError::Config(format!(
+                "agent '{agent_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The most `spawn_subagent` calls one model round of this agent
+    /// may fan out. [`DEFAULT_MAX_SPAWNS_PER_ROUND`] unless set.
+    pub fn max_spawns_per_round(&self, agent_id: &str) -> Result<u32, GatewayError> {
+        let value: Option<i64> = self.conn.query_row(
+            "SELECT max_spawns_per_round FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        Ok(value
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(DEFAULT_MAX_SPAWNS_PER_ROUND))
+    }
+
+    /// Set [`Self::max_spawns_per_round`] for an existing agent.
+    pub fn set_max_spawns_per_round(&self, agent_id: &str, limit: u32) -> Result<(), GatewayError> {
+        let changes = self.conn.execute(
+            "UPDATE agents SET max_spawns_per_round = ?1 WHERE id = ?2",
+            params![i64::from(limit), agent_id],
         )?;
         if changes == 0 {
             return Err(GatewayError::Config(format!(
@@ -726,6 +768,39 @@ mod tests {
         store.set_exempt_exec_mcp_output("ops", false).unwrap();
         assert!(!store.exempt_exec_mcp_output("ops").unwrap());
         assert!(store.set_exempt_exec_mcp_output("nobody", true).is_err());
+    }
+
+    /// The per-round spawn limit reads as the default until the
+    /// operator sets it, then as the set value, and survives an update
+    /// of the rest of the row.
+    #[test]
+    fn the_spawn_limit_per_round_reads_the_default_until_set() {
+        let tmp = TempDir::new().unwrap();
+        let store = AgentConfigStore::open(&tmp.path().join("agents.db")).unwrap();
+        let config = AgentConfig {
+            id: "ops".into(),
+            name: "Ops".into(),
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_credential: String::new(),
+            channels: vec![],
+            allowed_subagents: Default::default(),
+            tools_enabled: None,
+            preset: None,
+            channel_egress: Default::default(),
+            auth: Default::default(),
+        };
+        store.register(&config).unwrap();
+        assert_eq!(
+            store.max_spawns_per_round("ops").unwrap(),
+            DEFAULT_MAX_SPAWNS_PER_ROUND
+        );
+        store.set_max_spawns_per_round("ops", 3).unwrap();
+        assert_eq!(store.max_spawns_per_round("ops").unwrap(), 3);
+        store.update(&config).unwrap();
+        assert_eq!(store.max_spawns_per_round("ops").unwrap(), 3);
+        assert!(store.set_max_spawns_per_round("nobody", 3).is_err());
     }
 
     /// Changing an agent's model keeps everything else about it.

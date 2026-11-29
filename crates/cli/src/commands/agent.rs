@@ -328,6 +328,11 @@ async fn send_with_agent_config(
     {
         agent.set_exempt_exec_mcp_output(true);
     }
+    if let Ok(limit) = AgentConfigStore::open(&cfg.agent_config_db_path())
+        .and_then(|store| store.max_spawns_per_round(&agent_cfg.id))
+    {
+        agent.set_max_spawns_per_round(limit);
+    }
 
     if super::oauth_scope::stdin_is_tty() {
         agent.set_approval_gate(std::sync::Arc::new(

@@ -4804,6 +4804,116 @@ mod subagent_bound_at_wake {
         );
     }
 
+    /// A round with more `spawn_subagent` calls than the limit spawns
+    /// only up to the limit. Each call past it gets an error result and
+    /// a `SubagentSpawnRefused` row on the parent's lane, written
+    /// before that result.
+    #[tokio::test]
+    async fn spawns_past_the_per_round_limit_are_refused_with_a_row() {
+        let tmp = TempDir::new().unwrap();
+        let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+        let (base_url, server, _) =
+            stub(vec![two_spawns(), text("child done"), text("parent done")]).await;
+        let factory = live_factory(&tmp, &llm(&base_url), log.clone());
+        factory.set_max_spawns_per_round("parent", 1);
+        let parent = factory.wake("parent", PARENT).unwrap();
+
+        let result = parent
+            .lock()
+            .await
+            .process_message("ask two children", "m1".into())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.response, "parent done");
+
+        let lane = rows(&*log, PARENT);
+        let spawned = lane
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::SubagentSpawned { .. }))
+            .count();
+        assert_eq!(spawned, 1, "{lane:?}");
+        assert_eq!(results(&*log).len(), 1);
+
+        let refused_at: Vec<usize> = lane
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                SessionEvent::SubagentSpawnRefused {
+                    child_agent_id,
+                    limit,
+                    requested,
+                } => {
+                    assert_eq!(child_agent_id, "child");
+                    assert_eq!((*limit, *requested), (1, 2));
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused_at.len(), 1, "{lane:?}");
+        let refused_result_at = lane
+            .iter()
+            .position(
+                |e| matches!(e, SessionEvent::ToolResult { call_id, .. } if call_id == "call_b"),
+            )
+            .expect("the refused call has a result row");
+        assert!(refused_at[0] < refused_result_at, "{lane:?}");
+        let output = lane
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolResult {
+                    call_id, output, ..
+                } if call_id == "call_b" => Some(output.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(output.contains("limit of 1"), "{output}");
+        assert_eq!(parse(&output)["status"], "error", "{output}");
+    }
+
+    /// The streaming path, which WebChat and the terminal use, runs each
+    /// spawn on its own, and the same limit holds there.
+    #[tokio::test]
+    async fn the_spawn_limit_holds_on_the_streaming_path() {
+        let tmp = TempDir::new().unwrap();
+        let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+        let (base_url, server, _) =
+            stub(vec![two_spawns(), text("child done"), text("parent done")]).await;
+        let factory = live_factory(&tmp, &llm(&base_url), log.clone());
+        factory.set_max_spawns_per_round("parent", 1);
+        let parent = factory.wake("parent", PARENT).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = parent
+            .lock()
+            .await
+            .process_message_stream("ask two children", "m1".into(), tx)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        drain.await.unwrap();
+        assert_eq!(result.response, "parent done");
+
+        let lane = rows(&*log, PARENT);
+        let spawned = lane
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::SubagentSpawned { .. }))
+            .count();
+        assert_eq!(spawned, 1, "{lane:?}");
+        let refused: Vec<(u32, u32)> = lane
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::SubagentSpawnRefused {
+                    limit, requested, ..
+                } => Some((*limit, *requested)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, [(1, 2)], "{lane:?}");
+    }
+
     fn binding() -> SubagentBinding {
         SubagentBinding {
             depth: 1,

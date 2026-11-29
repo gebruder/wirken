@@ -125,6 +125,13 @@ wirken agents allow-subagent parent child \
     --tools "read_file,web_search" --max-tier tier1 --max-rounds 5 --max-runtime 30
 ```
 
+The number of `spawn_subagent` calls one model round may fan out is limited
+per parent, 8 by default. It is set with `wirken agents set <PARENT>
+--max-spawns-per-round N` and takes effect at the next start of `wirken run`.
+Calls beyond the limit are not spawned; each returns an error result naming the
+limit and writes a `subagent_spawn_refused` row on the parent's session before
+the model reads it.
+
 The LLM cannot widen these. The parent's harness intersects, clamps and
 enforces; the ceiling is stored as JSON in `agents.allowed_subagents`. There
 is a hard depth cap of 4 to prevent nesting cycles, and the parent's LLM sees

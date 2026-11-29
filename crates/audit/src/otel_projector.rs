@@ -528,6 +528,8 @@ impl OtelProjector {
             SessionEvent::Rewind { .. } => Vec::new(),
             // The child's own run closes the child's own span.
             SessionEvent::SubagentResult { .. } => Vec::new(),
+            // No child run was opened for a refused spawn.
+            SessionEvent::SubagentSpawnRefused { .. } => Vec::new(),
             SessionEvent::ReadSensitivityObserved { .. } => Vec::new(),
             SessionEvent::ReadSensitivityExempted { .. } => Vec::new(),
             // Adapter delivery, after the run closed.
