@@ -82,6 +82,18 @@ tagged.
   each channel naming the agent it routes to. Escape leaves it, and the chat
   underneath, a turn in flight included, comes back unchanged
   (`the_gateway_page_is_the_about_panel_at_its_own_hash`).
+- WebChat's header names the agent and its model, the plan line, budget left
+  and approvals waiting on another channel, with a chip reading "Recording ·
+  <mode> sandbox (configured) · <egress>", or "Audit writer halted" alone. A
+  details pane holds This turn, the turn's rows in plain words with each row's
+  kind and whether a chain head covers it, and This chat, the Record panel
+  with `wirken sessions verify <id>` to copy. Under an answer a line says how
+  many commands ran, who allowed them, how long the turn took, and opens its
+  steps; sub-agents fold into one line. `GET /api/status` names the login
+  asking as `viewer.actor`
+  (`the_header_carries_the_chip_and_opens_the_details`,
+  `a_turn_is_summed_up_under_its_answer_and_opened_in_its_steps`,
+  `the_status_names_the_login_that_asks`).
 
 ### Fixed
 

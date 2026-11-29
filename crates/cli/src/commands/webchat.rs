@@ -291,16 +291,20 @@ const HTML: &str = r#"<!DOCTYPE html>
   /* Status line: the wordmark, then values from the status route once
      they arrive. Nothing is drawn for a value the gateway does not
      hold; unknowns are named in the About panel instead. */
-  #status { position: relative; padding: 11px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; min-height: 42px; flex: none; }
-  #wordmark { font-size: 15px; font-weight: 500; letter-spacing: -0.01em; padding: 2px 4px; margin-left: -4px; border-radius: var(--radius-sm); }
+  #status { position: relative; padding: 11px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; min-height: 48px; flex: none; }
+  #wordmark { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; padding: 2px 4px; margin-right: auto; border-radius: var(--radius-sm); }
   #wordmark:hover { background: var(--accent-faint); }
-  #status-values { margin-left: auto; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; font-size: 12px; color: var(--muted); }
+  #status-values { flex: 1; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  #status-values .head-agent { font-size: 14px; font-weight: 600; color: var(--fg); }
+  #status-values .head-model { font-weight: 400; font-size: 12px; color: var(--muted); }
+  #status-values .head-gap { flex: 1; }
+  .chip-record { border: 1px solid var(--line); color: var(--muted); }
+  .chip-record.halted { border-color: var(--danger); color: var(--danger); }
+  .head-details { font-size: 12px; }
   #status-values .item { display: inline-flex; gap: 10px; align-items: center; }
   #status-values .sep { color: var(--fg-5); }
   #status-values .hedge { color: var(--fg-4); }
   #status-values .alarm { color: var(--danger); }
-  .writer-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 7px var(--accent); display: inline-block; flex: none; padding: 0; border: none; }
-  .writer-dot.halted { background: var(--danger); box-shadow: none; }
   .unknown { text-decoration: underline dotted; text-underline-offset: 3px; }
   .banner-hatch { background: var(--accent-soft); border-bottom: 1px solid var(--accent-ring); }
   .popover { position: absolute; top: calc(100% + 6px); left: 12px; width: min(380px, calc(100vw - 24px)); max-height: calc(100vh - 70px); overflow-y: auto; background: var(--card); border-radius: 10px; box-shadow: 0 0 0 1px var(--line), 0 16px 40px var(--shadow); padding: 14px 16px; z-index: 10; font-size: 12.5px; line-height: 1.5; }
@@ -412,7 +416,29 @@ const HTML: &str = r#"<!DOCTYPE html>
   .tool-details .link { font-size: 12px; }
   .decision .glyph.neutral { color: var(--accent); }
   .decision .glyph.failed { color: var(--danger); }
-  #record { left: auto; right: 12px; }
+  /* Details: This turn and This chat, beside the chat. */
+  .details-pane { width: 360px; flex: none; border-left: 1px solid var(--line); background: var(--panel); overflow-y: auto; padding: 12px 16px 18px; font-size: 12.5px; line-height: 1.5; }
+  .details-tabs { display: flex; gap: 6px; align-items: center; margin-bottom: 12px; }
+  .details-tabs [role="tab"] { padding: 4px 10px; border-radius: 7px; color: var(--muted); }
+  .details-tabs [role="tab"][aria-selected="true"] { background: var(--accent-soft); color: var(--fg); }
+  .details-tabs .link { margin-left: auto; font-size: 12px; }
+  .details-pane h2 { font-size: 14px; font-weight: 500; margin-bottom: 10px; display: flex; gap: 8px; align-items: baseline; }
+  .details-pane h2 .meta { font-size: 12px; font-weight: 400; color: var(--muted); }
+  .details-pane .foot { margin-top: 12px; font-size: 11px; color: var(--fg-4); }
+  .details-pane .code { margin-top: 10px; }
+  .details-pane .code pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .turn-rows { display: flex; flex-direction: column; gap: 8px; }
+  .turn-row { display: flex; gap: 10px; align-items: baseline; }
+  .turn-seq { width: 30px; flex: none; text-align: right; font-family: var(--mono); font-size: 11px; color: var(--fg-4); }
+  .turn-body { flex: 1; min-width: 0; }
+  .turn-kind { font-family: var(--mono); font-size: 11px; color: var(--fg-4); }
+  .turn-call { display: block; text-align: left; font-family: var(--mono); font-size: 11.5px; margin-top: 2px; overflow-wrap: anywhere; }
+  .turn-body .tool-details { margin: 4px 0 4px 0; }
+  .turn-sign { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); }
+  .turn-summary { align-self: flex-start; font-size: 12.5px; color: var(--muted); margin-top: -8px; }
+  .decision.subagents { cursor: pointer; text-align: left; }
+  .verify-scope { font-size: 12px; color: var(--muted); }
+  .block-voice { margin-left: auto; font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--fg-4); font-weight: 400; }
   .verify-box { margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); display: flex; flex-direction: column; gap: 8px; }
   .verify-head { font-weight: 500; display: flex; gap: 8px; align-items: baseline; }
   .verify-head .meta { font-weight: 400; color: var(--muted); font-size: 12px; margin-left: auto; }
@@ -524,6 +550,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     .rail-divider { display: none; }
     .gateway-page { padding: 16px 14px 20px; }
     .gateway-page .kv { grid-template-columns: 96px 1fr; }
+    .details-pane { position: fixed; left: 0; right: 0; bottom: 0; width: auto; max-height: 80vh; border-left: none; border-top: 1px solid var(--line); border-radius: 10px 10px 0 0; z-index: 10; }
     .msg-user, .msg-assistant, .approval, .block { max-width: 92%; }
     #thread { max-width: none; }
     #status { flex-wrap: wrap; }
@@ -545,14 +572,12 @@ const HTML: &str = r#"<!DOCTYPE html>
 </div>
 <div id="banners"></div>
 <header id="status">
-  <button id="wordmark" type="button" aria-expanded="false" aria-controls="about">wirken</button>
   <div id="status-values" hidden></div>
-  <div id="record" class="popover" role="dialog" aria-label="Record of this session" hidden></div>
   <div id="alarms" class="popover" role="dialog" aria-label="Audit alarms" hidden></div>
 </header>
 <div id="shell">
   <nav id="rail" aria-label="Chats, archives and the gateway">
-    <div class="rail-top"><button id="rail-new" class="rail-new" type="button" title="Start a new conversation">+ new</button></div>
+    <div class="rail-top"><button id="wordmark" type="button" aria-expanded="false" aria-controls="about">wirken</button><button id="rail-new" class="rail-new" type="button" title="Start a new conversation">+ new</button></div>
     <div class="rail-section"><div class="rail-label">Chats</div><div id="rail-conversations"></div><div id="rail-foot" class="rail-foot"></div></div>
     <div id="rail-archives-section" class="rail-section" hidden><div class="rail-label">Archives</div><div id="rail-archives"></div></div>
     <div class="rail-nav">
@@ -578,6 +603,15 @@ const HTML: &str = r#"<!DOCTYPE html>
     </div>
     <section id="about" class="gateway-page" aria-label="Gateway" hidden></section>
   </main>
+  <aside id="details" class="details-pane" aria-label="Details" hidden>
+    <div class="details-tabs" role="tablist">
+      <button id="tab-turn" role="tab" type="button" aria-selected="false">This turn</button>
+      <button id="tab-chat" role="tab" type="button" aria-selected="false">This chat</button>
+      <button id="details-close" class="link" type="button">close</button>
+    </div>
+    <div id="turn-pane" role="tabpanel" hidden></div>
+    <div id="record" role="tabpanel" aria-label="This chat" hidden></div>
+  </aside>
 </div>
 <script>
 'use strict';
@@ -615,6 +649,11 @@ const statusValues = document.getElementById('status-values');
 const wordmark = document.getElementById('wordmark');
 const about = document.getElementById('about');
 const record = document.getElementById('record');
+const details = document.getElementById('details');
+const turnPane = document.getElementById('turn-pane');
+const tabTurn = document.getElementById('tab-turn');
+const tabChat = document.getElementById('tab-chat');
+const detailsClose = document.getElementById('details-close');
 const alarmsPanel = document.getElementById('alarms');
 
 // One conversation per browser today. POST /api/chat always wakes agent
@@ -780,6 +819,8 @@ function addBlock(kind, label, glyph, body, foot) {
   const head = el('div', 'block-head');
   head.appendChild(el('span', 'glyph', glyph));
   head.appendChild(el('span', null, label));
+  // Said by the gateway, not by the model.
+  head.appendChild(el('span', 'block-voice', 'gateway'));
   box.appendChild(head);
   if (body) box.appendChild(el('div', 'block-body', body));
   if (foot) box.appendChild(el('div', 'block-foot', foot));
@@ -1332,6 +1373,7 @@ async function loadTranscript(id) {
   clear(thread);
   toolRows.clear();
   decisionLines.clear();
+  turns = [];
   lastSeq = -1;
   recordSummary = page;
   if (id === currentLogId()) {
@@ -1368,7 +1410,7 @@ async function pollEvents() {
     if (ev.seq <= lastSeq) continue;
     renderEvent(ev, true);
   }
-  if (!record.hidden) renderRecord();
+  if (!details.hidden && !record.hidden) renderRecord();
 }
 function startEventPolling() {
   if (eventsTimer) return;
@@ -1438,8 +1480,8 @@ function toolRow(block, call, seq) {
   toolRows.set(call.id, entry);
   return entry;
 }
-function renderToolDetails(entry) {
-  const d = entry.details;
+function renderToolDetails(entry, target) {
+  const d = target || entry.details;
   clear(d);
   const kv = (k, v) => { d.appendChild(el('span', 'k', k)); const vv = el('span', 'v'); vv.appendChild(typeof v === 'string' ? document.createTextNode(v) : v); d.appendChild(vv); };
   kv('tier', entry.call.computed_tier
@@ -1473,13 +1515,18 @@ function renderToolDetails(entry) {
 
 function renderEvent(ev, live) {
   if (typeof ev.seq === 'number') lastSeq = Math.max(lastSeq, ev.seq);
+  const turn = turnFor(ev);
   switch (ev.kind) {
     case 'user_message':
       if (!live) addUser(ev.content);
       break;
-    case 'assistant_message':
-      if (!live) addAssistant(ev.content);
+    case 'assistant_message': {
+      // The answer a turn's summary sits under: this row's bubble, or
+      // the one the stream drew.
+      const node = live ? (liveAssistant || thread.querySelector('.msg-assistant:last-of-type')) : addAssistant(ev.content);
+      if (node) turn.answerNode = node;
       break;
+    }
     case 'assistant_tool_calls': {
       // Rows land before the tool runs; text after the round is a new
       // paragraph below them.
@@ -1576,12 +1623,10 @@ function renderEvent(ev, live) {
         'From the budget row on the record.');
       break;
     case 'subagent_spawned':
-      addDecision('sub-agent ' + ev.child_agent_id + ' spawned · tools ' + ((ev.tools_granted || []).join(', ') || 'none') +
-        (ev.max_permission_tier ? ' · cap ' + ev.max_permission_tier : '') + ' · recorded', '○');
+      foldSubagent(turn, false);
       break;
     case 'subagent_result':
-      addDecision('sub-agent finished · ' + (typeof ev.status === 'string' ? ev.status : JSON.stringify(ev.status)) + ' · recorded',
-        ev.status === 'ok' ? '✓' : '✕');
+      foldSubagent(turn, true);
       break;
     case 'llm_request':
     case 'llm_response':
@@ -1594,6 +1639,8 @@ function renderEvent(ev, live) {
     default:
       break;
   }
+  renderTurnSummary(turn);
+  if (!details.hidden && detailsTab === 'turn') renderTurnPane();
 }
 // A decision row settles whatever stood for it: the open card, the
 // line the ack drew, or nothing yet. The row is what makes it recorded.
@@ -1614,13 +1661,203 @@ function settleDecision(actionKey, line, glyph, live) {
   addDecision(line, glyph);
 }
 
-// --- Record panel: head, totals, what has and has not been verified ---
+// --- Turns: one user_message to the next ---
+// Every projected row of this conversation, grouped into turns as it
+// is drawn. A turn runs from one user_message to the next.
+let turns = [];
+function turnFor(ev) {
+  if (ev.kind === 'user_message' || turns.length === 0) {
+    turns.push({ start: ev.seq, rows: [], answerNode: null, summaryNode: null, sub: null });
+  }
+  const turn = turns[turns.length - 1];
+  turn.rows.push(ev);
+  return turn;
+}
+function viewerActor() {
+  return status && status.viewer ? status.viewer.actor : null;
+}
+// The time a turn took, from its first row to its last.
+function turnTime(turn) {
+  const first = Date.parse(turn.rows[0].ts);
+  const last = Date.parse(turn.rows[turn.rows.length - 1].ts);
+  if (isNaN(first) || isNaN(last)) return null;
+  const s = Math.max(0, Math.round((last - first) / 1000));
+  return s < 60 ? s + 's' : ageWords(s);
+}
+// Under a turn's answer: what ran, who allowed it, how long it took,
+// and the way to its steps. "you" only when the approver is this
+// browser's login; any other approver is named.
+function renderTurnSummary(turn) {
+  if (!turn.answerNode) return;
+  const calls = [];
+  for (const r of turn.rows) if (r.kind === 'assistant_tool_calls') calls.push(...(r.calls || []));
+  const ran = turn.rows.filter((r) => r.kind === 'tool_result').length;
+  if (!ran) {
+    if (turn.summaryNode) { turn.summaryNode.remove(); turn.summaryNode = null; }
+    return;
+  }
+  const commands = calls.length > 0 && calls.every((c) => c.name === 'exec');
+  const noun = commands ? (ran === 1 ? 'command' : 'commands') : (ran === 1 ? 'tool call' : 'tool calls');
+  const me = viewerActor();
+  const approvers = [];
+  for (const r of turn.rows) {
+    if (r.kind !== 'permission_approved') continue;
+    const who = r.approved_by === me && me ? 'you' : (r.approved_by || 'unknown');
+    if (!approvers.includes(who)) approvers.push(who);
+  }
+  const line = el('div', 'turn-summary');
+  line.appendChild(document.createTextNode('Ran ' + ran + ' ' + noun + (approvers.length ? ', which ' + approvers.join(' and ') + ' allowed' : '')));
+  const took = turnTime(turn);
+  if (took) line.appendChild(document.createTextNode(' · ' + took));
+  line.appendChild(document.createTextNode(' · '));
+  const steps = el('button', 'link steps-link', 'Steps');
+  steps.type = 'button';
+  steps.addEventListener('click', () => setDetailsOpen('turn', turn.start));
+  line.appendChild(steps);
+  if (turn.summaryNode) turn.summaryNode.replaceWith(line);
+  else turn.answerNode.after(line);
+  turn.summaryNode = line;
+}
+// A turn's sub-agents fold into one line that updates as they spawn
+// and finish; it opens the turn's steps, where each child has its line.
+function foldSubagent(turn, finished) {
+  if (!turn.sub) {
+    const node = el('button', 'decision subagents');
+    node.type = 'button';
+    node.appendChild(el('span', 'glyph neutral', '○'));
+    const text = el('span', 'decision-text');
+    node.appendChild(text);
+    node.addEventListener('click', () => setDetailsOpen('turn', turn.start));
+    thread.appendChild(node);
+    turn.sub = { spawned: 0, finished: 0, node, text };
+  }
+  if (finished) turn.sub.finished += 1;
+  else turn.sub.spawned += 1;
+  const n = turn.sub.spawned;
+  setText(turn.sub.text, ' ' + n + (n === 1 ? ' sub-agent' : ' sub-agents') + ' · ' + turn.sub.finished + ' finished · ' + Math.max(0, n - turn.sub.finished) + ' running');
+  scrollToEnd();
+}
+
+// --- This turn: the turn's rows in plain words ---
+function turnRowWords(ev) {
+  switch (ev.kind) {
+    case 'user_message': return 'You asked';
+    case 'assistant_message': return 'The model answered';
+    case 'llm_request': return 'The model was called' + (ev.model ? ' · ' + ev.model : '');
+    case 'llm_response': return 'The model replied' + (isSet(ev.input_tokens) ? ' · ' + ev.input_tokens + ' in, ' + ev.output_tokens + ' out' : '');
+    case 'llm_request_failed': return 'Model request failed';
+    case 'assistant_tool_calls': {
+      const n = (ev.calls || []).length;
+      return 'It proposed ' + n + (n === 1 ? ' call' : ' calls');
+    }
+    case 'tool_result': return (ev.tool_name || 'The call') + ' ran · ' + (ev.success ? 'ok' : 'failed');
+    case 'permission_approved': return 'approved by ' + (ev.approved_by || 'unknown');
+    case 'permission_denied':
+      if (ev.timed_out) return 'expired · treated as denied';
+      if (ev.denied_via && ev.denied_via.kind === 'sse') return 'denied' + (ev.denial_reason ? ' · ' + ev.denial_reason : '');
+      return 'refused by ' + (ev.denial_source || 'the gate') + ' · ' + (ev.action_key || ev.tool);
+    case 'permission_renewed': return 'grant renewed · ' + ev.action_key;
+    case 'permission_grant_expired': return 'grant expired · ' + ev.action_key;
+    case 'permission_grant_pruned': return 'grant pruned · ' + ev.action_key;
+    case 'sandbox_egress_verdict': return 'egress ' + (ev.allowed ? 'allowed' : 'refused') + ' · ' + ev.host + ':' + ev.port;
+    case 'subagent_spawned':
+      return 'sub-agent ' + ev.child_agent_id + ' spawned · tools ' + ((ev.tools_granted || []).join(', ') || 'none') +
+        (ev.max_permission_tier ? ' · cap ' + ev.max_permission_tier : '') + ' · recorded';
+    case 'subagent_result':
+      return 'sub-agent finished · ' + (typeof ev.status === 'string' ? ev.status : JSON.stringify(ev.status)) + ' · recorded';
+    case 'budget_exceeded': return ev.model_time ? 'Model-time limit reached' : 'Spending limit reached';
+    case 'leak_refused': return 'Stored credential refused';
+    case 'attestation': return 'Attested by ' + (ev.signer_pubkey_fingerprint || 'unknown');
+    case 'chain_head': return 'Signed · covers rows ' + ev.sequence_range_start + ' to ' + ev.sequence_range_end;
+    case 'compaction': return 'Compacted · ' + (ev.dropped_messages ?? '?') + ' messages dropped';
+    case 'http_request': return (ev.method || '') + ' ' + (ev.host || '') + ' · ' + (ev.status ?? '');
+    default: return ev.kind;
+  }
+}
+// The chain head whose range holds a whole turn, if one has been
+// written. Heads come on a cadence, not per turn.
+function headCovering(first, last) {
+  for (const t of turns) {
+    for (const r of t.rows) {
+      if (r.kind === 'chain_head' && r.sequence_range_start <= first && r.sequence_range_end >= last) return r;
+    }
+  }
+  return null;
+}
+let detailsTurnStart = null;
+function renderTurnPane() {
+  clear(turnPane);
+  const turn = turns.find((t) => t.start === detailsTurnStart) || turns[turns.length - 1];
+  if (!turn) { turnPane.appendChild(el('div', 'hedge', 'No turn on the record yet.')); return; }
+  const list = el('div', 'turn-rows');
+  for (const ev of turn.rows) {
+    const row = el('div', 'turn-row');
+    row.appendChild(el('span', 'turn-seq', String(ev.seq)));
+    const body = el('div', 'turn-body');
+    body.appendChild(el('div', 'turn-words', turnRowWords(ev)));
+    body.appendChild(el('div', 'turn-kind', ev.kind));
+    if (ev.kind === 'assistant_tool_calls') {
+      for (const call of ev.calls || []) {
+        const entry = toolRows.get(call.id);
+        if (!entry) continue;
+        const open = el('button', 'link turn-call', call.name + ' ' + compactArgs(call));
+        open.type = 'button';
+        const shown = el('div', 'tool-details');
+        shown.hidden = true;
+        open.addEventListener('click', () => {
+          shown.hidden = !shown.hidden;
+          if (!shown.hidden) renderToolDetails(entry, shown);
+        });
+        body.appendChild(open);
+        body.appendChild(shown);
+      }
+    }
+    row.appendChild(body);
+    list.appendChild(row);
+  }
+  turnPane.appendChild(list);
+  const first = turn.start;
+  const last = turn.rows[turn.rows.length - 1].seq;
+  const head = headCovering(first, last);
+  const sign = el('div', 'turn-sign');
+  if (head) {
+    sign.appendChild(document.createTextNode('signed · covers rows ' + head.sequence_range_start + ' to ' + head.sequence_range_end));
+  } else {
+    const tail = recordSummary && recordSummary.head ? recordSummary.head.unsigned_tail_len : null;
+    sign.appendChild(document.createTextNode('not yet signed · '));
+    sign.appendChild(isSet(tail) ? document.createTextNode(String(tail)) : unknownNode());
+    sign.appendChild(document.createTextNode(' rows in the unsigned tail'));
+  }
+  turnPane.appendChild(sign);
+  turnPane.appendChild(el('div', 'foot', 'Counts are from the record. Nothing here is verified until a verify pass says so.'));
+}
+
+// --- Details: This turn and This chat ---
+let detailsTab = null;
+function setDetailsOpen(tab, turnStart) {
+  detailsTab = tab;
+  details.hidden = tab === null;
+  turnPane.hidden = tab !== 'turn';
+  record.hidden = tab !== 'chat';
+  tabTurn.setAttribute('aria-selected', tab === 'turn' ? 'true' : 'false');
+  tabChat.setAttribute('aria-selected', tab === 'chat' ? 'true' : 'false');
+  if (tab === 'turn') {
+    if (turnStart !== undefined) detailsTurnStart = turnStart;
+    renderTurnPane();
+  }
+  if (tab === 'chat') { alarmsPanel.hidden = true; renderRecord(); }
+}
+tabTurn.addEventListener('click', () => setDetailsOpen('turn'));
+tabChat.addEventListener('click', () => setDetailsOpen('chat'));
+detailsClose.addEventListener('click', () => setDetailsOpen(null));
+
+// --- This chat: head, totals, what has and has not been verified ---
 function renderRecord() {
   clear(record);
   const r = recordSummary || {};
   const head = r.head || {};
   const t = r.totals || {};
-  const h2 = el('h2', null, 'Record');
+  const h2 = el('h2', null, 'This chat');
   h2.appendChild(el('span', 'meta', 'this session' + (isSet(head.seq) ? ' · ' + (head.seq + 1) + ' rows' : '')));
   record.appendChild(h2);
   const grid = el('div', 'kv');
@@ -1648,6 +1885,8 @@ function renderRecord() {
   kvRow(grid, 'compaction', lc && isSet(lc.seq) ? el('span', null, 'row ' + lc.seq + ' · ' + (lc.dropped_messages ?? '?') + ' messages dropped') : el('span', null, 'none'));
   record.appendChild(grid);
   record.appendChild(renderVerifyBox());
+  // This chat's own chain, checked by the CLI.
+  record.appendChild(codeBlock(null, 'wirken sessions verify ' + currentLogId()));
   record.appendChild(el('div', 'foot', 'Counts are from the record. Nothing here is verified until a verify pass says so.'));
 }
 // The writer's state, its alarms on disk, and a break the last verify
@@ -1717,6 +1956,7 @@ function renderVerifyBox() {
   bh.appendChild(el('span', 'meta', meta));
   box.appendChild(bh);
   if (st.status === 'done' && st.body) box.appendChild(el('div', 'verify-line', verifyLine(st.body)));
+  box.appendChild(el('div', 'verify-scope', 'Checks the whole record: every session on this gateway, not one chat.'));
   // The caveat is on screen in every state, idle included.
   box.appendChild(el('div', 'verify-caveat',
     'Report-only: no operator trust anchor was consulted, so a same-UID rewrite is not detected. ' +
@@ -1730,7 +1970,7 @@ function renderVerifyBox() {
   return box;
 }
 function refreshVerifyBox() {
-  if (!record.hidden) renderRecord();
+  if (!details.hidden && !record.hidden) renderRecord();
   if (!about.hidden) renderAbout();
 }
 async function runVerify() {
@@ -1761,9 +2001,9 @@ async function runVerify() {
   }
   refreshVerifyBox();
 }
+// The Record panel is This chat in the details pane.
 function setRecordOpen(open) {
-  record.hidden = !open;
-  if (open) { alarmsPanel.hidden = true; renderRecord(); }
+  setDetailsOpen(open ? 'chat' : null);
 }
 
 // --- Audit alarms ---
@@ -1827,8 +2067,9 @@ function renderAlarms() {
 function setAlarmsOpen(open) {
   if (open && !status) return;
   alarmsPanel.hidden = !open;
-  // A popover over whatever page is open; the Gateway page stays.
-  if (open) { record.hidden = true; renderAlarms(); }
+  // A popover over whatever page is open; the Gateway page and the
+  // details pane stay.
+  if (open) renderAlarms();
 }
 
 // --- Composer ownership ---
@@ -2333,6 +2574,10 @@ function renderBanners() {
       'Set in sandbox.json; clears when the file changes and the gateway restarts.'));
   }
 }
+// The chat header: the agent and its model, the plan line, the
+// recording chip, budget left, approvals waiting on another channel,
+// the alarm chip and the details pane. A value the gateway does not
+// hold is left out here and named on the Gateway page.
 function renderStatusValues() {
   clear(statusValues);
   const audit = status.audit || {};
@@ -2341,8 +2586,8 @@ function renderStatusValues() {
   // width takes its separator with it.
   const items = [];
   const agent = status.agent || {};
-  const ag = el('span', null, agent.id || 'default');
-  if (agent.model) ag.appendChild(el('span', 'yield-3', ' · ' + agent.model));
+  const ag = el('span', 'head-agent', agent.id || 'default');
+  if (agent.model) ag.appendChild(el('span', 'head-model yield-3', ' · ' + agent.model));
   items.push({ node: ag, yield: 0 });
   // Where the model is named: requests are on the operator's plan.
   if (agent.plan) {
@@ -2350,14 +2595,20 @@ function renderStatusValues() {
     p.appendChild(manageUsageLink());
     items.push({ node: p, yield: 0 });
   }
-  const sandbox = status.sandbox || {};
-  if (sandbox.mode) {
-    const sb = el('span', null, sandbox.mode + ' ');
-    sb.appendChild(el('span', 'hedge', '(configured)'));
-    items.push({ node: sb, yield: 2 });
+  items.push({ node: null, gap: true });
+  // Recording, where exec runs, and the network it has, as configured.
+  // While the writer is halted the chip says that and nothing else.
+  const chip = el('span', 'chip chip-record' + (audit.writer_halted ? ' halted' : ''));
+  if (audit.writer_halted) {
+    chip.appendChild(document.createTextNode('Audit writer halted'));
+  } else {
+    chip.appendChild(document.createTextNode('Recording'));
+    const sandbox = status.sandbox || {};
+    if (sandbox.mode) chip.appendChild(el('span', 'yield-2', ' · ' + sandbox.mode + ' sandbox (configured)'));
+    const egress = status.egress || {};
+    if (egress.mode) chip.appendChild(el('span', 'yield-1', ' · ' + (egress.mode === 'none' ? 'no egress' : 'egress: ' + egress.mode)));
   }
-  const egress = status.egress || {};
-  if (egress.mode) items.push({ node: el('span', null, egress.mode === 'none' ? 'no egress' : 'egress: ' + egress.mode), yield: 1 });
+  items.push({ node: chip, yield: 0 });
   const budget = status.budget || {};
   if (budget.mode && budget.mode !== 'off' && isSet(budget.remaining_usd_micros)) {
     const b = el('span', 'mono', usd(budget.remaining_usd_micros) + ' left ' +
@@ -2365,49 +2616,40 @@ function renderStatusValues() {
     b.title = 'agent budget · all channels';
     items.push({ node: b, yield: 0 });
   }
+  const others = approvals && approvals.other_channels ? approvals.other_channels : { count: 0, by_channel: {} };
+  if (others.count > 0) {
+    const channels = Object.keys(others.by_channel || {});
+    const where = channels.length === 1 ? channels[0] : 'other channels';
+    const badge = el('span', 'chip chip-neutral', others.count + ' on ' + where + ' · decide there');
+    badge.title = 'pending approvals on other channels · decide there';
+    items.push({ node: badge, yield: 0 });
+  }
   // Alarm records on disk. A chip that opens the panel; it stays until
   // the record is acknowledged from the CLI, which the page cannot do.
   // Absent at zero. What each record is, the panel says from the
   // record's own class, never from the word "tamper" alone.
   if (alarms.length) {
-    const chip = el('button', 'chip chip-danger alarm-chip', alarms.length + (alarms.length === 1 ? ' audit alarm' : ' audit alarms'));
-    chip.type = 'button';
-    chip.title = 'Audit alarms on disk · open';
-    chip.setAttribute('aria-haspopup', 'dialog');
-    chip.addEventListener('click', () => setAlarmsOpen(alarmsPanel.hidden));
-    items.push({ node: chip, yield: 0 });
+    const alarmChip = el('button', 'chip chip-danger alarm-chip', alarms.length + (alarms.length === 1 ? ' audit alarm' : ' audit alarms'));
+    alarmChip.type = 'button';
+    alarmChip.title = 'Audit alarms on disk · open';
+    alarmChip.setAttribute('aria-haspopup', 'dialog');
+    alarmChip.addEventListener('click', () => setAlarmsOpen(alarmsPanel.hidden));
+    items.push({ node: alarmChip, yield: 0 });
   }
-  // An approval waiting in another conversation of this page's own.
-  // Absent at zero; never "0 awaiting you elsewhere".
-  const elsewhere = approvals && Array.isArray(approvals.elsewhere) ? approvals.elsewhere : [];
-  if (elsewhere.length > 0) {
-    const chip = el('button', 'chip chip-outline', elsewhere.length + ' awaiting you elsewhere');
-    chip.type = 'button';
-    chip.title = 'Open the conversation holding the approval';
-    chip.addEventListener('click', () => openConversation(elsewhere[0].conversation));
-    items.push({ node: chip, yield: 0 });
-  }
-  const others = approvals && approvals.other_channels ? approvals.other_channels : { count: 0, by_channel: {} };
-  if (others.count > 0) {
-    const channels = Object.keys(others.by_channel || {});
-    const where = channels.length === 1 ? channels[0] : 'other channels';
-    const badge = el('span', 'chip chip-neutral', others.count + ' on ' + where);
-    badge.title = 'pending approvals on other channels · decide there';
-    items.push({ node: badge, yield: 0 });
-  }
-  const dot = el('button', 'writer-dot' + (audit.writer_halted ? ' halted' : ''));
-  dot.type = 'button';
-  dot.title = (audit.writer_halted ? 'Audit writer halted' : 'Audit writer live') + ' · open Record';
-  dot.setAttribute('aria-label', dot.title);
-  dot.setAttribute('aria-haspopup', 'dialog');
-  dot.addEventListener('click', () => setRecordOpen(record.hidden));
-  items.push({ node: dot, yield: 0 });
-  items.forEach((item, i) => {
+  const open = el('button', 'link head-details', 'Details');
+  open.type = 'button';
+  open.setAttribute('aria-controls', 'details');
+  open.addEventListener('click', () => setDetailsOpen(details.hidden ? 'turn' : null));
+  items.push({ node: open, yield: 0 });
+  let first = true;
+  for (const item of items) {
+    if (item.gap) { statusValues.appendChild(el('span', 'head-gap')); first = true; continue; }
     const wrap = el('span', 'item' + (item.yield ? ' yield-' + item.yield : ''));
-    if (i) wrap.appendChild(el('span', 'sep', '· '));
+    if (!first) wrap.appendChild(el('span', 'sep', '· '));
     wrap.appendChild(item.node);
     statusValues.appendChild(wrap);
-  });
+    first = false;
+  }
   statusValues.hidden = false;
   fixSeparators();
 }
@@ -2772,14 +3014,14 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   // Escape leaves the Gateway page, as it closed the About panel.
   if (!about.hidden) { leaveGateway(); wordmark.focus(); }
-  if (!record.hidden) setRecordOpen(false);
+  if (!details.hidden) setDetailsOpen(null);
   if (!alarmsPanel.hidden) setAlarmsOpen(false);
 });
 document.addEventListener('click', (e) => {
   // A click whose target was re-rendered away mid-click (the verify
   // button replaces its box) is not a click outside.
   if (!e.target.isConnected) return;
-  if (!record.hidden && !record.contains(e.target) && !(e.target.closest && e.target.closest('.writer-dot, #rail-recording'))) setRecordOpen(false);
+  if (!details.hidden && !details.contains(e.target) && !(e.target.closest && e.target.closest('.head-details, #rail-recording, .steps-link, .subagents'))) setDetailsOpen(null);
   if (!alarmsPanel.hidden && !alarmsPanel.contains(e.target) && !(e.target.closest && e.target.closest('.alarm-chip'))) setAlarmsOpen(false);
 });
 
@@ -3058,7 +3300,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("GET", "/api/approvals") => route_approvals(req, shared),
         ("GET", "/api/capabilities") => route_capabilities(req, shared).await,
         ("GET", "/api/credentials") => route_credentials(req, shared),
-        ("GET", "/api/status") => route_status(req, shared).await,
+        ("GET", "/api/status") => route_status(req, shared, &caller).await,
         ("GET", "/api/sessions") => route_sessions(req, shared),
         ("POST", path) if path.starts_with("/api/chat") => route_chat(req, shared).await,
         ("POST", path) if path.starts_with("/api/verify") => route_verify(req, shared).await,
@@ -3269,11 +3511,15 @@ fn route_credentials(req: &Request<'_>, shared: &Shared) -> Response {
 /// `GET /api/status` — one snapshot of the gateway's posture for the
 /// status line, the banners and the About panel. Safe read: Host
 /// checked, Origin validated only when present.
-async fn route_status(req: &Request<'_>, shared: &Shared) -> Response {
+async fn route_status(
+    req: &Request<'_>,
+    shared: &Shared,
+    caller: &super::webchat_auth::Caller,
+) -> Response {
     if let Some(resp) = api_preflight(req.raw, shared.port, false) {
         return Response::Complete(resp);
     }
-    let snapshot = status_snapshot(
+    let mut snapshot = status_snapshot(
         &shared.cfg,
         shared.port,
         &shared.status_inputs,
@@ -3281,6 +3527,14 @@ async fn route_status(req: &Request<'_>, shared: &Shared) -> Response {
         shared.factory.stopped_state("default"),
     )
     .await;
+    // The login asking, as a decision it posts is recorded, so the page
+    // can say "you" of its own approvals and name anyone else's.
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert(
+            "viewer".into(),
+            serde_json::json!({ "actor": caller.actor() }),
+        );
+    }
     let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -9055,7 +9309,7 @@ mod tests {
         let script = page_script();
         assert!(HTML.contains(r#"<nav id="rail" aria-label="Chats, archives and the gateway">"#));
         assert!(!script.contains("rail.hidden ="), "nothing hides the rail");
-        assert!(HTML.contains(r#"<div class="rail-top"><button id="rail-new""#));
+        assert!(HTML.contains(r#"<div class="rail-top"><button id="wordmark" type="button" aria-expanded="false" aria-controls="about">wirken</button><button id="rail-new""#));
         assert!(HTML.contains(r#"<div class="rail-label">Chats</div>"#));
         assert!(HTML.contains(r#"<button id="rail-gateway" class="rail-row rail-link" type="button"><div class="rail-title">Gateway</div></button>"#));
         assert!(script.contains("railArchivesSection.hidden = railSources.length === 0;"));
@@ -9218,20 +9472,15 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
+        // An approval in another chat of this page's own is the rail's
+        // "asking" row and the linking line; the header decides nothing
+        // and draws no chip for it.
+        assert!(!strip.contains("awaiting you elsewhere"));
+        assert!(!strip.contains("/api/approvals/"));
         assert!(
-            strip.contains("if (elsewhere.length > 0) {"),
-            "the chip is absent at zero"
-        );
-        assert!(strip.contains("elsewhere.length + ' awaiting you elsewhere'"));
-        assert!(strip.contains("chip.title = 'Open the conversation holding the approval';"));
-        assert!(
-            strip.contains("openConversation(elsewhere[0].conversation)"),
-            "the chip navigates"
-        );
-        assert!(
-            strip.contains("yield: 1 })")
-                && strip.contains("yield: 2 })")
-                && strip.contains("'yield-3'"),
+            strip.contains("el('span', 'yield-1', ' · ' + (egress.mode === 'none' ? 'no egress' : 'egress: ' + egress.mode))")
+                && strip.contains("el('span', 'yield-2', ' · ' + sandbox.mode + ' sandbox (configured)')")
+                && strip.contains("'head-model yield-3'"),
             "egress yields first, then the sandbox, then the model"
         );
         let rail = script
@@ -10881,6 +11130,156 @@ mod tests {
             ))
             .await;
         assert!(complete(&resp).starts_with("HTTP/1.1 403"));
+    }
+
+    /// The status route names the login asking, as its decisions are
+    /// recorded, so the page can say "you" of its own approvals.
+    #[tokio::test]
+    async fn the_status_names_the_login_that_asks() {
+        let routes = Routes::open();
+        let (cookie, _) = log_in(&routes).await;
+        let label = match routes.shared.auth.authenticate(&format!(
+            "GET / HTTP/1.1\r\nCookie: wirken_webchat={cookie}\r\n\r\n"
+        )) {
+            Some(super::super::webchat_auth::Caller::Session { label }) => label,
+            other => panic!("{other:?}"),
+        };
+        let resp = routes
+            .call(&request_with_credential(
+                "GET /api/status",
+                &format!("{}\r\nCookie: wirken_webchat={cookie}", page_headers()),
+                "",
+            ))
+            .await;
+        let (_, body) = answered(&resp);
+        assert_eq!(body["viewer"]["actor"], format!("webchat:{label}"));
+        let resp = routes.call(&request("GET /api/status", "")).await;
+        assert_eq!(answered(&resp).1["viewer"]["actor"], "webchat:bearer");
+    }
+
+    /// The header: the agent and model, the plan line, the recording
+    /// chip in the page's own egress words or the halted words alone,
+    /// budget left, other channels' approvals to decide there, the alarm
+    /// chip and the details pane. The Record popover is the pane's This
+    /// chat tab and the writer dot is the rail's "recording".
+    #[test]
+    fn the_header_carries_the_chip_and_opens_the_details() {
+        let script = page_script();
+        let head = script
+            .split_once("function renderStatusValues() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(head.contains("chip.appendChild(document.createTextNode('Audit writer halted'));"));
+        assert!(head.contains("chip.appendChild(document.createTextNode('Recording'));"));
+        assert!(head.contains("others.count + ' on ' + where + ' · decide there'"));
+        assert!(head.contains("p.appendChild(manageUsageLink());"));
+        assert!(head.contains("setDetailsOpen(details.hidden ? 'turn' : null)"));
+        assert!(
+            !head.contains("writer-dot"),
+            "the writer's state is the rail's"
+        );
+        assert!(
+            !HTML.contains(r#"class="popover" role="dialog" aria-label="Record of this session""#)
+        );
+        assert!(
+            HTML.contains(
+                r#"<aside id="details" class="details-pane" aria-label="Details" hidden>"#
+            )
+        );
+        assert!(
+            HTML.contains(
+                r#"<div id="record" role="tabpanel" aria-label="This chat" hidden></div>"#
+            )
+        );
+        assert!(script.contains(
+            "function setRecordOpen(open) {\n  setDetailsOpen(open ? 'chat' : null);\n}"
+        ));
+        assert!(
+            script.contains("if (!details.hidden) setDetailsOpen(null);"),
+            "Escape closes the pane"
+        );
+    }
+
+    /// Under an answer: what ran, who allowed it and how long it took,
+    /// "you" only for this login's approvals; sub-agents fold into one
+    /// line; This turn says signed only when a head's range holds the
+    /// turn; This chat says what verify checks and gives the per-chat
+    /// command; the agent's blocks speak as the gateway.
+    #[test]
+    fn a_turn_is_summed_up_under_its_answer_and_opened_in_its_steps() {
+        let script = page_script();
+        let summary = script
+            .split_once("function renderTurnSummary(turn) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(summary.contains(
+            "const who = r.approved_by === me && me ? 'you' : (r.approved_by || 'unknown');"
+        ));
+        assert!(summary.contains("'Ran ' + ran + ' ' + noun + (approvers.length ? ', which ' + approvers.join(' and ') + ' allowed' : '')"));
+        assert!(summary.contains(
+            "steps.addEventListener('click', () => setDetailsOpen('turn', turn.start));"
+        ));
+        assert!(
+            script.contains("if (ev.kind === 'user_message' || turns.length === 0) {"),
+            "a turn starts at a user_message"
+        );
+        assert!(
+            script.contains("' finished · ' + Math.max(0, n - turn.sub.finished) + ' running'")
+        );
+        let pane = script
+            .split_once("function renderTurnPane() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(pane.contains("const head = headCovering(first, last);"));
+        assert!(pane.contains(
+            "'signed · covers rows ' + head.sequence_range_start + ' to ' + head.sequence_range_end"
+        ));
+        assert!(
+            pane.contains(
+                "sign.appendChild(document.createTextNode(' rows in the unsigned tail'));"
+            )
+        );
+        assert!(
+            pane.contains("renderToolDetails(entry, shown)"),
+            "a tool row opens to its details here too"
+        );
+        assert!(script.contains("r.kind === 'chain_head' && r.sequence_range_start <= first && r.sequence_range_end >= last"));
+        assert!(script.contains(
+            "record.appendChild(codeBlock(null, 'wirken sessions verify ' + currentLogId()));"
+        ));
+        assert!(
+            script.contains(
+                "'Checks the whole record: every session on this gateway, not one chat.'"
+            )
+        );
+        assert!(
+            script.contains("kvRow(grid, 'context now', unknownNode());"),
+            "context stays unknown"
+        );
+        assert!(script.contains("head.appendChild(el('span', 'block-voice', 'gateway'));"));
+        for kept in [
+            "'expired — treated as denied · '",
+            "'refused by ' + (ev.denial_source || 'the gate')",
+            "'grant renewed · '",
+            "'grant pruned · '",
+            "'egress ' + (ev.allowed ? 'allowed' : 'refused')",
+            "'no longer pending · '",
+            "'turn ended · no decision was sent from here'",
+        ] {
+            assert!(
+                script.contains(kept),
+                "a decision line keeps its wording: {kept}"
+            );
+        }
     }
 
     #[tokio::test]
