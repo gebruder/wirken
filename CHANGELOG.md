@@ -217,6 +217,8 @@ tagged.
 
 ### Fixed
 
+- WebChat marks an archive's rail row only while the archive is on screen, as
+  it does a chat's (`the_archive_row_is_marked_only_while_its_archive_is_on_screen`).
 - A WebChat decision line says "you" when this browser's login decided, as
   the line under the answer does, and names any other actor; a reloaded chat
   says it too (`a_decision_line_says_you_for_this_browsers_login`).

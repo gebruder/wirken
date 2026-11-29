@@ -3008,7 +3008,8 @@ function renderRail() {
   clear(railArchives);
   railArchivesSection.hidden = railSources.length === 0;
   for (const source of railSources) {
-    const row = el('button', 'rail-row' + (activeArchive === source.id ? ' active' : ''));
+    // Marked only while the archive is on screen, as a chat row is.
+    const row = el('button', 'rail-row' + (activeArchive === source.id && openPage === null ? ' active' : ''));
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', source.source_account));
     row.appendChild(el('div', 'rail-meta',
@@ -13946,6 +13947,20 @@ mod tests {
         assert!(script.contains(
             "return Promise.all([loadRail(), loadViewer()]); }).then(() => loadTranscript(currentLogId()))"
         ));
+    }
+
+    /// The archive row is marked only while its archive is on screen: a
+    /// page opened over it takes the mark, as it does a chat row's.
+    #[test]
+    fn the_archive_row_is_marked_only_while_its_archive_is_on_screen() {
+        let script = page_script();
+        assert!(script.contains(
+            "el('button', 'rail-row' + (activeArchive === source.id && openPage === null ? ' active' : ''))"
+        ));
+        assert!(
+            script
+                .contains("const here = onScreen && activeArchive === null && openPage === null;")
+        );
     }
 
     /// A scheduled run's approval is listed with its id, for the command
