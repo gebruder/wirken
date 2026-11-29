@@ -132,6 +132,10 @@ Calls beyond the limit are not spawned; each returns an error result naming the
 limit and writes a `subagent_spawn_refused` row on the parent's session before
 the model reads it.
 
+Each agent may carry a one-sentence role set with `wirken agents set <ID> --role
+"SENTENCE"`; the gateway reads it without starting the agent, falling back to the
+agent's preset description when none is set.
+
 The LLM cannot widen these. The parent's harness intersects, clamps and
 enforces; the ceiling is stored as JSON in `agents.allowed_subagents`. There
 is a hard depth cap of 4 to prevent nesting cycles, and the parent's LLM sees

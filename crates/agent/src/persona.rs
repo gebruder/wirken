@@ -36,9 +36,9 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use wirken_gateway::agent_config::AgentConfig;
+use wirken_gateway::agent_config::{AgentConfig, AgentConfigStore};
 
-use crate::preset::{LoadedPreset, PresetError, PresetLoader};
+use crate::preset::{LoadedPreset, PresetError, PresetLoader, PresetManifest};
 
 /// Read-only materialised bundle of an [`AgentConfig`] with its
 /// optionally resolved preset. Constructed by [`Self::materialize`];
@@ -139,6 +139,33 @@ impl Persona {
     }
 }
 
+/// The agent's one-line role for the gateway to show without waking
+/// the agent: the operator-set role, else the description in its
+/// preset's `preset.toml`, else `None`.
+///
+/// Reads only the preset manifest. It does not go through
+/// [`PresetLoader::load_dir`], so no skill is loaded or checked.
+/// A missing, unreadable or malformed preset, or a blank description,
+/// yields `None`.
+pub fn role_or_preset_description(
+    store: &AgentConfigStore,
+    agent_cfg: &AgentConfig,
+    presets_dir: &Path,
+) -> Option<String> {
+    if let Ok(Some(role)) = store.role(&agent_cfg.id) {
+        return Some(role);
+    }
+    let preset = agent_cfg.preset.as_deref()?;
+    // A preset name is a directory name under `presets_dir`.
+    if preset.is_empty() || preset.contains(['/', '\\']) || preset == "." || preset == ".." {
+        return None;
+    }
+    let raw = std::fs::read_to_string(presets_dir.join(preset).join("preset.toml")).ok()?;
+    let manifest: PresetManifest = toml::from_str(&raw).ok()?;
+    let description = manifest.preset.description.trim();
+    (!description.is_empty()).then(|| description.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +231,68 @@ skills = ["{skill_dir_name}"]
         )
         .unwrap();
         sign_skill_for_test(&skills_dir);
+    }
+
+    fn store_with(cfg: &AgentConfig, dir: &Path) -> AgentConfigStore {
+        let store = AgentConfigStore::open(&dir.join("agents.db")).unwrap();
+        store.register(cfg).unwrap();
+        store
+    }
+
+    #[test]
+    fn role_or_preset_description_prefers_the_stored_role() {
+        let tmp = TempDir::new().unwrap();
+        let presets = tmp.path().join("presets");
+        crate::bundled_presets::install_bundled_preset("zirkel", &presets.join("zirkel")).unwrap();
+        let cfg = agent_config_with_preset("alice", "zirkel");
+        let store = store_with(&cfg, tmp.path());
+        store
+            .set_role("alice", Some("Reviews pull requests."))
+            .unwrap();
+        assert_eq!(
+            role_or_preset_description(&store, &cfg, &presets).as_deref(),
+            Some("Reviews pull requests.")
+        );
+    }
+
+    #[test]
+    fn role_or_preset_description_falls_back_to_the_preset_description() {
+        let tmp = TempDir::new().unwrap();
+        let presets = tmp.path().join("presets");
+        crate::bundled_presets::install_bundled_preset("zirkel", &presets.join("zirkel")).unwrap();
+        let expected = PresetLoader::load_dir(&presets.join("zirkel"))
+            .unwrap()
+            .metadata
+            .description;
+        assert!(!expected.trim().is_empty());
+        let cfg = agent_config_with_preset("alice", "zirkel");
+        let store = store_with(&cfg, tmp.path());
+        assert_eq!(
+            role_or_preset_description(&store, &cfg, &presets),
+            Some(expected.trim().to_string())
+        );
+    }
+
+    #[test]
+    fn role_or_preset_description_is_none_without_either() {
+        let tmp = TempDir::new().unwrap();
+        let presets = tmp.path().join("presets");
+        let plain = agent_config_without_preset("alice");
+        let store = store_with(&plain, tmp.path());
+        assert_eq!(role_or_preset_description(&store, &plain, &presets), None);
+
+        let dangling = agent_config_with_preset("bob", "missing");
+        store.register(&dangling).unwrap();
+        assert_eq!(
+            role_or_preset_description(&store, &dangling, &presets),
+            None
+        );
+        let escaping = agent_config_with_preset("eve", "../x");
+        store.register(&escaping).unwrap();
+        assert_eq!(
+            role_or_preset_description(&store, &escaping, &presets),
+            None
+        );
     }
 
     #[test]

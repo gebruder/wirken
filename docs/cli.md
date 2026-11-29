@@ -355,6 +355,7 @@ wirken agents resume <ID>
 wirken agents bind <AGENT> <CHANNEL>
 wirken agents set <ID> [--model M] [--base-url U] [--tools-enabled true|false|auto] [--api-key]
                        [--exempt-exec-mcp-output true|false] [--max-spawns-per-round N]
+                       [--role "SENTENCE" | --clear-role]
 wirken agents set-egress <ID> --channel C --mode none|allowlist|open [--domains "a,b"]
 wirken agents allow-subagent <PARENT> <CHILD> [--tools T] [--max-tier tier1|tier2|tier3]
                                               [--max-rounds N] [--max-runtime S]
@@ -368,6 +369,10 @@ agent's `http_request` to the operator. It does not change sandbox egress
 `--max-spawns-per-round N` sets the most `spawn_subagent` calls one model
 round of the agent may fan out (default 8). A call past it is not run: the
 model gets an error result and a `subagent_spawn_refused` row is written.
+
+`--role "SENTENCE"` sets a one-line role for the agent, at most 200
+characters, shown by `wirken agents list`; `--clear-role` removes it. Without a
+role the agent's preset description stands in.
 
 An agent in plan mode (`--auth plan`) runs on a sign-in stored by `wirken
 credentials authorize`, named by `--credential` (default `openai-plan`). It

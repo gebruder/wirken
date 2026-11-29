@@ -264,6 +264,14 @@ impl AgentConfigStore {
             return Err(e.into());
         }
 
+        // One-sentence role the operator set for the agent. NULL: none
+        // set; readers fall back to the preset description.
+        if let Err(e) = conn.execute("ALTER TABLE agents ADD COLUMN role TEXT", [])
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+
         Ok(Self { conn })
     }
 
@@ -512,6 +520,33 @@ impl AgentConfigStore {
         Ok(())
     }
 
+    /// The operator-set role of this agent, `None` when unset.
+    pub fn role(&self, agent_id: &str) -> Result<Option<String>, GatewayError> {
+        Ok(self.conn.query_row(
+            "SELECT role FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Set or clear (`None`) [`Self::role`] for an existing agent.
+    /// The role is stored trimmed. A role that is empty after trimming,
+    /// longer than [`MAX_ROLE_CHARS`] characters, or that contains a
+    /// newline or other control character is refused.
+    pub fn set_role(&self, agent_id: &str, role: Option<&str>) -> Result<(), GatewayError> {
+        let role = role.map(validate_role).transpose()?;
+        let changes = self.conn.execute(
+            "UPDATE agents SET role = ?1 WHERE id = ?2",
+            params![role, agent_id],
+        )?;
+        if changes == 0 {
+            return Err(GatewayError::Config(format!(
+                "agent '{agent_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// Replace the per-channel egress policy for an existing agent.
     pub fn set_channel_egress(
         &self,
@@ -704,6 +739,29 @@ fn parse_allowed_subagents(raw: &str) -> Result<BTreeMap<String, SubagentCeiling
         .map_err(|e| GatewayError::Config(format!("decode allowed_subagents: {e}")))
 }
 
+/// Longest role, in characters.
+pub const MAX_ROLE_CHARS: usize = 200;
+
+fn validate_role(role: &str) -> Result<&str, GatewayError> {
+    let role = role.trim();
+    if role.is_empty() {
+        return Err(GatewayError::Config(
+            "role is empty; use --clear-role to remove it".into(),
+        ));
+    }
+    if role.chars().count() > MAX_ROLE_CHARS {
+        return Err(GatewayError::Config(format!(
+            "role is longer than {MAX_ROLE_CHARS} characters"
+        )));
+    }
+    if role.chars().any(char::is_control) {
+        return Err(GatewayError::Config(
+            "role must be one line: it contains a newline or control character".into(),
+        ));
+    }
+    Ok(role)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,6 +859,85 @@ mod tests {
         store.update(&config).unwrap();
         assert_eq!(store.max_spawns_per_round("ops").unwrap(), 3);
         assert!(store.set_max_spawns_per_round("nobody", 3).is_err());
+    }
+
+    #[test]
+    fn role_sets_reads_survives_update_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentConfigStore::open(&dir.path().join("agents.db")).unwrap();
+        let config = AgentConfig {
+            id: "ops".into(),
+            name: "Ops".into(),
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_credential: String::new(),
+            channels: vec![],
+            allowed_subagents: Default::default(),
+            tools_enabled: None,
+            preset: None,
+            channel_egress: Default::default(),
+            auth: Default::default(),
+        };
+        store.register(&config).unwrap();
+        assert_eq!(store.role("ops").unwrap(), None);
+        store
+            .set_role("ops", Some("  Triages the on-call queue.  "))
+            .unwrap();
+        assert_eq!(
+            store.role("ops").unwrap().as_deref(),
+            Some("Triages the on-call queue.")
+        );
+        store.update(&config).unwrap();
+        assert_eq!(
+            store.role("ops").unwrap().as_deref(),
+            Some("Triages the on-call queue.")
+        );
+        store.set_role("ops", None).unwrap();
+        assert_eq!(store.role("ops").unwrap(), None);
+        assert!(store.set_role("nobody", Some("x")).is_err());
+        assert!(store.role("nobody").is_err());
+    }
+
+    #[test]
+    fn role_refuses_empty_long_and_multiline_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentConfigStore::open(&dir.path().join("agents.db")).unwrap();
+        store
+            .register(&AgentConfig {
+                id: "ops".into(),
+                name: "Ops".into(),
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key_credential: String::new(),
+                channels: vec![],
+                allowed_subagents: Default::default(),
+                tools_enabled: None,
+                preset: None,
+                channel_egress: Default::default(),
+                auth: Default::default(),
+            })
+            .unwrap();
+        let at_limit = "a".repeat(MAX_ROLE_CHARS);
+        store.set_role("ops", Some(&at_limit)).unwrap();
+        let over = "a".repeat(MAX_ROLE_CHARS + 1);
+        for (bad, why) in [
+            ("", "empty"),
+            ("   ", "empty"),
+            (over.as_str(), "longer"),
+            ("one\ntwo", "one line"),
+            ("one\rtwo", "one line"),
+            ("tab\there", "one line"),
+            ("bell\u{7}", "one line"),
+        ] {
+            let err = store.set_role("ops", Some(bad)).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad:?}: {err}");
+            assert_eq!(
+                store.role("ops").unwrap().as_deref(),
+                Some(at_limit.as_str())
+            );
+        }
     }
 
     /// Changing an agent's model keeps everything else about it.

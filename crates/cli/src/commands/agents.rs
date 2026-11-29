@@ -466,6 +466,9 @@ pub async fn list() -> Result<()> {
             "  {:12}  {:16}  {:model_w$}  {}",
             agent.id, agent.name, label, channels,
         );
+        if let Ok(Some(role)) = store.role(&agent.id) {
+            println!("  {:12}  └─ role: {role}", "");
+        }
         // Only channels with a granted egress policy are listed. A
         // channel with no entry has no sandbox egress, which is the
         // default and not worth a line each.
@@ -857,6 +860,7 @@ pub async fn deny_subagent(parent: &str, child: &str) -> Result<()> {
 /// A running `wirken run` keeps the agent config it started with.
 const RESTART_HINT: &str = "  A running `wirken run` keeps the agent config it started with; this takes effect at its next start.";
 
+#[allow(clippy::too_many_arguments)]
 pub async fn set(
     id: &str,
     tools_enabled: Option<&str>,
@@ -865,6 +869,8 @@ pub async fn set(
     replace_api_key: bool,
     exempt_exec_mcp_output: Option<bool>,
     max_spawns_per_round: Option<u32>,
+    role: Option<&str>,
+    clear_role: bool,
 ) -> Result<()> {
     let cfg = config();
     let store = AgentConfigStore::open(&cfg.agent_config_db_path())
@@ -1037,11 +1043,25 @@ pub async fn set(
         changed = true;
     }
 
+    if let Some(role) = role {
+        store
+            .set_role(id, Some(role))
+            .context("Failed to update role")?;
+        println!("  Agent '{id}': role set.");
+        details.push("role set".to_string());
+        changed = true;
+    } else if clear_role {
+        store.set_role(id, None).context("Failed to clear role")?;
+        println!("  Agent '{id}': role cleared.");
+        details.push("role cleared".to_string());
+        changed = true;
+    }
+
     if !changed {
         println!(
             "  No settings to change. Use --model, --base-url, --api-key, \
-             --tools-enabled <true|false|auto>, --exempt-exec-mcp-output <true|false> \
-             or --max-spawns-per-round <N>."
+             --tools-enabled <true|false|auto>, --exempt-exec-mcp-output <true|false>, \
+             --max-spawns-per-round <N>, --role <SENTENCE> or --clear-role."
         );
     } else {
         super::note_operator_command("agents set", id, &details.join("; "));

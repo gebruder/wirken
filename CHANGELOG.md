@@ -10,6 +10,16 @@ tagged.
 
 ## [Unreleased]
 
+- `wirken agents set <ID> --role "SENTENCE"` stores a one-line role for an agent
+  and `--clear-role` removes it; `agents list` shows it. The gateway reads the
+  role, else the agent's preset description, without starting the agent
+  (`role_sets_reads_survives_update_and_clears`,
+  `role_refuses_empty_long_and_multiline_values`,
+  `agents_set_parses_role_and_clear_role`,
+  `role_or_preset_description_prefers_the_stored_role`,
+  `role_or_preset_description_falls_back_to_the_preset_description`,
+  `role_or_preset_description_is_none_without_either`).
+
 ### Operator notes
 
 - An installed Zirkel preset loads again only after `wirken preset install

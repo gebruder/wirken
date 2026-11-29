@@ -804,6 +804,15 @@ enum AgentCommands {
         /// `wirken run`.
         #[arg(long, value_name = "N")]
         max_spawns_per_round: Option<u32>,
+        /// One-sentence role for the agent, shown by `agents list` and
+        /// read by the gateway without starting the agent. Without one,
+        /// the agent's preset description stands in. At most 200
+        /// characters, one line.
+        #[arg(long, value_name = "SENTENCE", conflicts_with = "clear_role")]
+        role: Option<String>,
+        /// Remove the agent's role.
+        #[arg(long)]
+        clear_role: bool,
     },
     /// Grant or revoke sandbox egress for one of an agent's channels
     SetEgress {
@@ -2774,6 +2783,8 @@ async fn main() -> Result<()> {
                 api_key,
                 exempt_exec_mcp_output,
                 max_spawns_per_round,
+                role,
+                clear_role,
             } => {
                 commands::agents::set(
                     &id,
@@ -2783,6 +2794,8 @@ async fn main() -> Result<()> {
                     api_key,
                     exempt_exec_mcp_output,
                     max_spawns_per_round,
+                    role.as_deref(),
+                    clear_role,
                 )
                 .await
             }
@@ -3018,6 +3031,53 @@ mod tests {
                 "c",
                 "--api-key-env",
                 "K",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn agents_set_parses_role_and_clear_role() {
+        match parse(&[
+            "wirken",
+            "agents",
+            "set",
+            "ops",
+            "--role",
+            "Triages alerts.",
+        ])
+        .command
+        {
+            Commands::Agents(AgentCommands::Set {
+                id,
+                role,
+                clear_role,
+                ..
+            }) => {
+                assert_eq!(id, "ops");
+                assert_eq!(role.as_deref(), Some("Triages alerts."));
+                assert!(!clear_role);
+            }
+            _ => panic!("parsed into another command"),
+        }
+        match parse(&["wirken", "agents", "set", "ops", "--clear-role"]).command {
+            Commands::Agents(AgentCommands::Set {
+                role, clear_role, ..
+            }) => {
+                assert!(role.is_none());
+                assert!(clear_role);
+            }
+            _ => panic!("parsed into another command"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "wirken",
+                "agents",
+                "set",
+                "ops",
+                "--role",
+                "x",
+                "--clear-role"
             ])
             .is_err()
         );
