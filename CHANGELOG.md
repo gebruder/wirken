@@ -21,15 +21,12 @@ tagged.
 
 ### Security
 
-- `curve25519-dalek`, under the signing keys through `ed25519-dalek` 3, moves to
-  5.1.0, past RUSTSEC-2026-0620: scalar multiplication on the AVX-512 backend.
-  No Wirken build selects that backend; a source build with
-  `-C target-cpu=native` on an AVX-512 CPU would have.
-- An agent built from the Zirkel preset attaches the librarian only, so the
-  preset gives it `sqlite_query` and no other tool. The aggregator is marked
-  `orchestrator-only` and agent construction skips such skills; `wirken zirkel
-  run` still applies its policy. A preset whose skills are all
-  orchestrator-only is refused at construction
+- An agent built from the Zirkel preset gets the librarian's `sqlite_query` and
+  no other tool; `wirken preset install zirkel` puts the fixed preset in place,
+  and until then the agent refuses to start. It attaches the librarian only:
+  the aggregator is marked `orchestrator-only`, and agent construction skips
+  such skills. `wirken zirkel run` still applies its policy. A preset whose
+  skills are all orchestrator-only is refused at construction
   (`an_agent_built_from_the_zirkel_preset_attaches_librarian_and_sqlite_query_alone`).
 - WebChat drops `GET /api/sessions/{id}`, a transcript route that took any
   channel's session id. The page reads a session through
@@ -48,6 +45,10 @@ tagged.
   (`a_request_from_a_dm_posts_a_card_without_its_text`,
   `a_request_from_the_approval_chat_keeps_the_whole_card`). Found in a live
   Discord run by @olive-mm.
+- `curve25519-dalek`, under the signing keys through `ed25519-dalek` 3, moves to
+  5.1.0, past RUSTSEC-2026-0620: scalar multiplication on the AVX-512 backend.
+  No Wirken build selects that backend; a source build with
+  `-C target-cpu=native` on an AVX-512 CPU would have.
 
 ### Added
 
