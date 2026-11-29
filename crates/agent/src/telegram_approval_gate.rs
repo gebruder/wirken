@@ -163,6 +163,7 @@ impl ApprovalGate for TelegramApprovalGate {
                 .map(|l| runtime_name(l.mode).to_string()),
             prompt_conversation: Some(target_conversation.clone()),
             deadline,
+            exec_network: ctx.exec_network.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -247,6 +248,7 @@ mod tests {
             assistant_text: Some("Clearing the old logs.".into()),
             exec_location: None,
             session_id: String::new(),
+            exec_network: None,
         }
     }
 

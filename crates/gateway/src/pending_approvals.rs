@@ -97,6 +97,8 @@ pub struct PendingRequest {
     /// `host`). `None` for other tools.
     pub exec_location: Option<String>,
     pub exec_runtime: Option<String>,
+    /// What the `exec` would reach on the network, for this call.
+    pub exec_network: Option<String>,
     /// Conversation the prompt was posted in. An adapter decision must
     /// come from it; `None` accepts no adapter decision.
     pub prompt_conversation: Option<String>,
@@ -176,6 +178,7 @@ pub struct PendingDetail {
     pub assistant_text: Option<String>,
     pub exec_location: Option<String>,
     pub exec_runtime: Option<String>,
+    pub exec_network: Option<String>,
     /// Where the prompt was posted; see [`PendingRequest::prompt_conversation`].
     pub prompt_conversation: Option<String>,
     pub requested_at: Timestamp,
@@ -345,6 +348,7 @@ impl PendingApprovalQueue {
             assistant_text: e.request.assistant_text.clone(),
             exec_location: e.request.exec_location.clone(),
             exec_runtime: e.request.exec_runtime.clone(),
+            exec_network: e.request.exec_network.clone(),
             prompt_conversation: e.request.prompt_conversation.clone(),
             requested_at: e.requested_at,
             age_seconds: now.saturating_duration_since(e.requested_instant).as_secs(),
@@ -397,6 +401,7 @@ mod tests {
             session_id: String::new(),
             prompt_conversation: None,
             deadline: Instant::now() + Duration::from_secs(300),
+            exec_network: None,
         }
     }
 

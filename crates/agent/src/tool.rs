@@ -569,6 +569,17 @@ impl ToolRegistry {
         )
     }
 
+    /// What an `exec` dispatched now would reach on the network, in the
+    /// words of [`Self::exec_location`]: the same two inputs.
+    pub fn exec_network(&self) -> String {
+        let egress = self
+            .sandbox_egress
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|ctx| ctx.policy.clone()));
+        crate::exec_location::network_words(&self.sandbox_config, egress.as_ref())
+    }
+
     /// The sandbox egress context the last turn installed.
     #[cfg(all(test, unix))]
     pub(crate) fn sandbox_egress_for_test(

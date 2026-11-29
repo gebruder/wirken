@@ -110,6 +110,7 @@ impl ApprovalGate for DiscordApprovalGate {
             exec_runtime: runtime.map(str::to_string),
             prompt_conversation: Some(channel_id.clone()),
             deadline,
+            exec_network: ctx.exec_network.clone(),
         });
 
         let message = crate::approval_gate::channel_approval_request(
@@ -181,6 +182,7 @@ mod tests {
             arguments: Some(r#"{"command":"pwd"}"#.into()),
             assistant_text: None,
             exec_location: None,
+            exec_network: None,
         }
     }
 
@@ -368,6 +370,7 @@ mod tests {
             exec_runtime: None,
             prompt_conversation: Some(CHANNEL_ID.into()),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+            exec_network: None,
         });
         for decision in [Decision::Allow, Decision::Deny] {
             let custom_id = wirken_adapter_core::approval::encode(&ApprovalPayload {

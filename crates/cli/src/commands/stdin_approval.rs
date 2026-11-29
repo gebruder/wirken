@@ -861,6 +861,7 @@ mod tests {
             assistant_text: said.map(str::to_string),
             exec_location: None,
             session_id: String::new(),
+            exec_network: None,
         }
     }
 

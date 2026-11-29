@@ -129,6 +129,7 @@ impl ApprovalGate for TerminalApprovalGate {
                 .map(|l| runtime_name(l.mode).to_string()),
             prompt_conversation: None,
             deadline,
+            exec_network: ctx.exec_network.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -231,6 +232,7 @@ mod tests {
             assistant_text: Some("I'll list them.".into()),
             exec_location: None,
             session_id: session_id.into(),
+            exec_network: None,
         }
     }
 

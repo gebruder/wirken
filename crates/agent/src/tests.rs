@@ -6949,6 +6949,7 @@ fn denial_context_display() {
         assistant_text: None,
         exec_location: None,
         session_id: String::new(),
+        exec_network: None,
     };
 
     let display = format!("{ctx}");
@@ -16482,6 +16483,9 @@ mod exec_location_reaches_the_gate {
             location.text,
             "runs in sandbox container (exec_only, read-only root, workspace at /workspace, no network)"
         );
+        // The network this call would get travels with the request, so
+        // a surface need not take it from the configured mode.
+        assert_eq!(asked[0].exec_network.as_deref(), Some("no network"));
 
         // The operator's refusal is on the chain with what they were told.
         let rows = log_for_rows

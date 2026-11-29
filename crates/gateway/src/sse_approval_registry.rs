@@ -99,6 +99,10 @@ pub enum SseEvent {
         exec_location: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exec_runtime: Option<String>,
+        /// What the `exec` would reach on the network, as the gateway
+        /// decides it for this call. Absent for other tools.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_network: Option<String>,
         /// Whole seconds left of the gate's wait when this event is
         /// sent, from the deadline the gate registered with the queue.
         /// The browser counts down from receipt; at zero the request
@@ -315,6 +319,7 @@ mod tests {
             assistant_text: None,
             exec_location: None,
             exec_runtime: None,
+            exec_network: None,
             arguments: None,
             timeout_secs: 300,
         };

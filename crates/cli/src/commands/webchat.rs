@@ -1036,10 +1036,9 @@ function approvalFacts(ev) {
   if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');
   if (sandboxed) facts.push('in the sandbox');
   else if (ev.exec_runtime === 'host') facts.push('on this host, no container');
-  if (ev.exec_runtime) {
-    const egress = status && status.egress ? status.egress.mode : null;
-    if (egress) facts.push(egress === 'none' ? 'no network' : 'egress: ' + egress);
-  }
+  // The network this call would get, as the gateway decided it for
+  // the request: not the status poll's configured mode.
+  if (ev.exec_network) facts.push(ev.exec_network);
   return facts;
 }
 // The runtime the gateway named, in words. The gateway decides it from
@@ -4824,6 +4823,7 @@ fn approvals_snapshot_for(
             let args = detail.as_ref().and_then(|d| d.arguments.clone());
             let said = detail.as_ref().and_then(|d| d.assistant_text.clone());
             let location = detail.as_ref().and_then(|d| d.exec_location.clone());
+            let network = detail.as_ref().and_then(|d| d.exec_network.clone());
             let runtime = detail.and_then(|d| d.exec_runtime);
             mine.push(json!({
                 "request_id": entry.request_id,
@@ -4848,6 +4848,7 @@ fn approvals_snapshot_for(
                 "assistant_text": said,
                 "exec_location": location,
                 "exec_runtime": runtime,
+                "exec_network": network,
             }));
         } else {
             let channel = session_channel(&entry.session_id)
@@ -7294,6 +7295,18 @@ mod tests {
         assert!(script.contains(
             "if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');"
         ));
+        let facts = script
+            .split_once("function approvalFacts(ev) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(facts.contains("if (ev.exec_network) facts.push(ev.exec_network);"));
+        assert!(
+            !facts.contains("status.egress"),
+            "the network is the request's, not the status poll's"
+        );
         let card = script
             .split_once("function renderApproval(ev) {")
             .unwrap()
@@ -8039,6 +8052,7 @@ mod tests {
             session_id: session_id.into(),
             prompt_conversation: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+            exec_network: None,
         }
     }
 
@@ -8053,6 +8067,7 @@ mod tests {
         request.assistant_text = Some("Listing.".into());
         request.exec_location = Some("runs in sandbox container".into());
         request.exec_runtime = Some("gvisor".into());
+        request.exec_network = Some("no network".into());
         let (_id, _rx) = queue.register(request);
         let v = approvals_snapshot_for(&queue, None);
         let mine = &v["mine"][0];
@@ -8061,6 +8076,7 @@ mod tests {
         assert_eq!(mine["assistant_text"], "Listing.");
         assert_eq!(mine["exec_location"], "runs in sandbox container");
         assert_eq!(mine["exec_runtime"], "gvisor");
+        assert_eq!(mine["exec_network"], "no network");
     }
 
     /// The page draws the one card every surface renders: the same

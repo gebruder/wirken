@@ -97,6 +97,7 @@ fn asked(session_id: String) -> PermissionDenialContext {
         arguments: Some(ARGUMENTS.into()),
         assistant_text: Some(MODEL_SAID.into()),
         exec_location: None,
+        exec_network: None,
     }
 }
 

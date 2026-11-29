@@ -112,6 +112,10 @@ tagged.
   UUID. A reply that carries the UUID alone matches a UUID entry only
   (`a_signal_approver_added_by_number_is_found_by_the_number_beside_the_uuid`,
   `a_signal_approver_added_by_uuid_decides_with_or_without_the_number`).
+- A WebChat approval card's network fact is the one the gateway decided for
+  that exec: approval requests carry `exec_network`, on the stream and in
+  `GET /api/approvals`, as they carry `exec_runtime`
+  (`the_network_words_follow_the_mode_and_the_policy`).
 - `wirken approvers set-chat signal <number> --uuid <aci>` names the same
   account's UUID beside a DM approval chat. A request from that account that
   signal-cli reports by UUID gets the whole approval card, and its `!approve`

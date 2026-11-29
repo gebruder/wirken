@@ -79,6 +79,7 @@ impl ApprovalGate for CliApprovalGate {
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
             prompt_conversation: None,
             deadline,
+            exec_network: ctx.exec_network.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
         tracing::info!(
@@ -141,6 +142,7 @@ mod tests {
             assistant_text: Some("Listing.".into()),
             exec_location: None,
             session_id: String::new(),
+            exec_network: None,
         }
     }
 

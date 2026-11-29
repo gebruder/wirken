@@ -43,6 +43,9 @@ pub struct PermissionDenialContext {
     /// deciding whether the command reaches a container or this host.
     /// `None` for every other tool.
     pub exec_location: Option<wirken_audit::ExecLocation>,
+    /// What an `exec` approved now would reach on the network, as the
+    /// gateway decides it for this call. `None` for every other tool.
+    pub exec_network: Option<String>,
 }
 
 impl std::fmt::Display for PermissionDenialContext {

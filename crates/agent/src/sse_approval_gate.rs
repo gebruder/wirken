@@ -132,6 +132,7 @@ impl ApprovalGate for SseApprovalGate {
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
             prompt_conversation: None,
             deadline,
+            exec_network: ctx.exec_network.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -149,6 +150,7 @@ impl ApprovalGate for SseApprovalGate {
                 .exec_location
                 .as_ref()
                 .map(|l| crate::exec_location::runtime_name(l.mode).to_string()),
+            exec_network: ctx.exec_network.clone(),
             timeout_secs: u32::try_from(
                 deadline
                     .saturating_duration_since(std::time::Instant::now())
@@ -231,6 +233,7 @@ mod tests {
             arguments: None,
             assistant_text: None,
             exec_location: None,
+            exec_network: None,
         }
     }
 

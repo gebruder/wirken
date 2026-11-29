@@ -68,6 +68,16 @@ pub fn describe(
     ExecLocation { mode, text }
 }
 
+/// What an `exec` approved now would reach on the network: the network
+/// part of [`describe`]'s line, or the host's own network when exec
+/// runs on this host.
+pub fn network_words(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy>) -> String {
+    match config.mode {
+        SandboxMode::Off => "the host's own network".to_string(),
+        SandboxMode::ExecOnly | SandboxMode::GVisor => network(config, egress),
+    }
+}
+
 fn network(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy>) -> String {
     let Some(policy) = egress else {
         return if config.network {
@@ -147,6 +157,27 @@ mod tests {
         SandboxEgressPolicy::allowlist(AllowSet::Set(
             hosts.iter().map(|h| h.to_string()).collect::<BTreeSet<_>>(),
         ))
+    }
+
+    #[test]
+    fn the_network_words_follow_the_mode_and_the_policy() {
+        assert_eq!(
+            network_words(&config(SandboxMode::ExecOnly, false), None),
+            "no network"
+        );
+        assert_eq!(
+            network_words(&config(SandboxMode::GVisor, true), None),
+            "unrestricted network"
+        );
+        assert_eq!(
+            network_words(&config(SandboxMode::Off, false), None),
+            "the host's own network"
+        );
+        let words = network_words(
+            &config(SandboxMode::ExecOnly, false),
+            Some(&allowlist(&["example.com"])),
+        );
+        assert!(words.contains(ALLOWLIST_ASKS), "{words}");
     }
 
     #[test]
