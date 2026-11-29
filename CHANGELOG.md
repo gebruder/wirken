@@ -105,6 +105,13 @@ tagged.
 
 ### Fixed
 
+- A Signal approver added by number decides with a reply whose envelope
+  carries the number beside the ACI UUID. The adapter sends both on the
+  `ApprovalDecision` frame (`actorOtherUserId`), the gateway takes the decision
+  when either is on the Signal approver list, and `approved_by` stays the
+  UUID. A reply that carries the UUID alone matches a UUID entry only
+  (`a_signal_approver_added_by_number_is_found_by_the_number_beside_the_uuid`,
+  `a_signal_approver_added_by_uuid_decides_with_or_without_the_number`).
 - `wirken approvers set-chat signal <number> --uuid <aci>` names the same
   account's UUID beside a DM approval chat. A request from that account that
   signal-cli reports by UUID gets the whole approval card, and its `!approve`

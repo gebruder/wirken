@@ -389,6 +389,12 @@ struct ApprovalDecision {
   # Unique per press: Discord sends the interaction id. Empty asks for
   # no answer.
   pressId @5 :Text;
+  # The same actor's other id, on a platform that names an account two
+  # ways: Signal sends the E.164 number here beside the ACI UUID in
+  # `actorUserId` when the envelope carries both. Empty otherwise. On
+  # Signal the gateway takes the decision when either is on the
+  # approver list; `actorUserId` stays the actor recorded.
+  actorOtherUserId @6 :Text;
 }
 
 struct ApprovalDecisionResult {

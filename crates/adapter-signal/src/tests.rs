@@ -1775,6 +1775,65 @@ fn allowlist_digit_only_uuid_does_not_collide_with_normalize_phone() {
 // Approval-frame conversions (slice: signal approval gate)
 // ---------------------------------------------------------------------------
 
+/// A decision names its actor by UUID when the envelope has one, with
+/// the number beside it when the envelope carried both; a UUID alone
+/// or a number alone is the only id sent.
+#[test]
+fn a_decision_carries_the_number_beside_the_uuid_when_the_envelope_has_both() {
+    let inbound = |sender: &str, uuid: Option<&str>| convert::SignalInbound {
+        message_id: "m".into(),
+        sender: sender.into(),
+        sender_name: String::new(),
+        text: "!approve abcd".into(),
+        timestamp: 0,
+        sender_uuid: uuid.map(str::to_string),
+        group_id: None,
+    };
+    const UUID: &str = "d48512b4-2571-404a-ac0c-500722870238";
+    assert_eq!(
+        convert::decision_actor(&inbound("+15559876543", Some(UUID))),
+        (UUID.to_string(), "+15559876543".to_string())
+    );
+    assert_eq!(
+        convert::decision_actor(&inbound(UUID, Some(UUID))),
+        (UUID.to_string(), String::new())
+    );
+    assert_eq!(
+        convert::decision_actor(&inbound("+15559876543", None)),
+        ("+15559876543".to_string(), String::new())
+    );
+}
+
+/// The envelope a reply arrives in decides which ids it carries.
+#[test]
+fn a_reply_envelope_with_number_and_uuid_gives_both_ids() {
+    const UUID: &str = "d48512b4-2571-404a-ac0c-500722870238";
+    let both = serde_json::json!({
+        "source": "+15559876543",
+        "sourceNumber": "+15559876543",
+        "sourceUuid": UUID,
+        "timestamp": 1,
+        "dataMessage": {"message": "!approve abcd"}
+    });
+    let (msg, _) = convert::extract_inbound(&both).unwrap();
+    assert_eq!(
+        convert::decision_actor(&msg),
+        (UUID.to_string(), "+15559876543".to_string())
+    );
+    let uuid_only = serde_json::json!({
+        "source": UUID,
+        "sourceNumber": null,
+        "sourceUuid": UUID,
+        "timestamp": 1,
+        "dataMessage": {"message": "!approve abcd"}
+    });
+    let (msg, _) = convert::extract_inbound(&uuid_only).unwrap();
+    assert_eq!(
+        convert::decision_actor(&msg),
+        (UUID.to_string(), String::new())
+    );
+}
+
 #[test]
 fn approval_decision_allow_round_trips_with_empty_deny_reason() {
     let mut msg = capnp::message::Builder::new_default();
@@ -1784,6 +1843,7 @@ fn approval_decision_allow_round_trips_with_empty_deny_reason() {
         true,
         "",
         "00000000-0000-4000-8000-000000000001",
+        "+15559876543",
         "Alice",
         "conv-1",
     );
@@ -1796,6 +1856,11 @@ fn approval_decision_allow_round_trips_with_empty_deny_reason() {
             assert_eq!(
                 d.get_actor_user_id().unwrap().to_str().unwrap(),
                 "00000000-0000-4000-8000-000000000001"
+            );
+            assert_eq!(
+                d.get_actor_other_user_id().unwrap().to_str().unwrap(),
+                "+15559876543",
+                "the number beside the UUID"
             );
             assert_eq!(d.get_actor_display().unwrap().to_str().unwrap(), "Alice");
             assert_eq!(d.get_conversation_id().unwrap().to_str().unwrap(), "conv-1");
@@ -1817,6 +1882,7 @@ fn approval_decision_deny_round_trips_with_reason_text() {
         false,
         "rm is too risky",
         "+15559876543",
+        "",
         "",
         "conv-1",
     );

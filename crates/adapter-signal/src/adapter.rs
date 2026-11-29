@@ -714,14 +714,11 @@ impl SignalAdapter {
             }
         };
 
-        // Actor identity: prefer ACI UUID (stable across phone
-        // number privacy changes), fall back to E.164 phone.
-        // Empty when neither is present (the allowlist already
-        // gated this so an empty fallback would be surprising).
-        let actor_user_id = inbound
-            .sender_uuid
-            .clone()
-            .unwrap_or_else(|| inbound.sender.clone());
+        // Actor identity: the ACI UUID (stable across phone number
+        // privacy changes) when the envelope has one, else the E.164
+        // number, and the number beside a UUID when it has both, so an
+        // approver added by number is found.
+        let (actor_user_id, actor_number) = convert::decision_actor(inbound);
         let actor_display = inbound.sender_name.clone();
 
         let Some(writer) = self.gateway_writer.lock().await.clone() else {
@@ -739,6 +736,7 @@ impl SignalAdapter {
             is_allow,
             &deny_reason_wire,
             &actor_user_id,
+            &actor_number,
             &actor_display,
             // Group id, else sender.
             inbound.group_id.as_deref().unwrap_or(&inbound.sender),

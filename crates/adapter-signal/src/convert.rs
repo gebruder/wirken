@@ -580,21 +580,34 @@ pub fn parse_approval_request(
     }
 }
 
+/// The ids a decision from `inbound` carries: the actor, the ACI UUID
+/// when the envelope has one and else the E.164 number, and beside it
+/// the number when the envelope carried both, else empty. An envelope
+/// with only a UUID names the actor by that UUID alone.
+pub fn decision_actor(inbound: &SignalInbound) -> (String, String) {
+    match inbound.sender_uuid.as_deref() {
+        Some(uuid) if inbound.sender.starts_with('+') => (uuid.to_string(), inbound.sender.clone()),
+        Some(uuid) => (uuid.to_string(), String::new()),
+        None => (inbound.sender.clone(), String::new()),
+    }
+}
+
 /// Build an `ApprovalDecision` frame to send back to the gateway
 /// when an operator's `!approve` / `!deny` text command lands
-/// from an allowlisted sender. `actor_user_id` carries the
-/// Signal ACI UUID when available (preferred) or the E.164 phone
-/// number as fallback; the gateway authorizes against
-/// `approver_registry::verify("signal", &actor_user_id)`.
-/// `actor_display` is the sender's display name when the Signal
-/// envelope provided one, or empty when not (the gateway falls
-/// back to the registry-stored display, then to the user id).
+/// from an allowlisted sender. `actor_user_id` and `actor_number` are
+/// [`decision_actor`]'s pair; the gateway takes the decision when
+/// either is on the Signal approver list, and records
+/// `actor_user_id`. `actor_display` is the sender's display name when
+/// the Signal envelope provided one, or empty when not (the gateway
+/// falls back to the registry-stored display, then to the user id).
+#[allow(clippy::too_many_arguments)]
 pub fn build_approval_decision(
     builder: &mut capnp::message::Builder<capnp::message::HeapAllocator>,
     request_id: &str,
     is_allow: bool,
     deny_reason: &str,
     actor_user_id: &str,
+    actor_number: &str,
     actor_display: &str,
     conversation_id: &str,
 ) {
@@ -602,6 +615,7 @@ pub fn build_approval_decision(
     let mut decision = frame_builder.init_approval_decision();
     decision.set_request_id(request_id);
     decision.set_actor_user_id(actor_user_id);
+    decision.set_actor_other_user_id(actor_number);
     decision.set_actor_display(actor_display);
     decision.set_conversation_id(conversation_id);
     let mut kind = decision.init_decision();

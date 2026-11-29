@@ -5713,6 +5713,11 @@ fn parse_frame(
                     .to_str()
                     .map_err(|e| anyhow::anyhow!("press_id not utf8: {e}"))?
                     .to_string();
+                let other_user_id = d
+                    .get_actor_other_user_id()?
+                    .to_str()
+                    .map_err(|e| anyhow::anyhow!("actor_other_user_id not utf8: {e}"))?
+                    .to_string();
                 InboundAction::ApprovalDecision {
                     request_id,
                     decision,
@@ -5720,6 +5725,7 @@ fn parse_frame(
                     user_display,
                     conversation_id,
                     press_id,
+                    other_user_id,
                 }
             }
             frame::ApprovalRequestFailed(f) => {
@@ -6282,6 +6288,7 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
             user_display,
             conversation_id,
             press_id,
+            other_user_id,
         } => {
             use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
             // A terminal is not on the approver list; it decides as the
@@ -6305,7 +6312,20 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
             // an authorized action arrives, so the attempt
             // changes nothing; the row is what lets a detection
             // count attempts, which is the interesting number.
-            if terminal_actor.is_none() && !approver_registry.verify(adapter_id, &user_id) {
+            // On Signal the number beside the UUID counts too, so an
+            // approver added by number is found when the reply's envelope
+            // carried it.
+            let listed_as = if approver_registry.verify(adapter_id, &user_id) {
+                Some(user_id.as_str())
+            } else if authenticated_channel.as_str() == "signal"
+                && !other_user_id.is_empty()
+                && approver_registry.verify(adapter_id, &other_user_id)
+            {
+                Some(other_user_id.as_str())
+            } else {
+                None
+            };
+            if terminal_actor.is_none() && listed_as.is_none() {
                 tracing::warn!(
                     adapter_id = adapter_id,
                     user_id = %user_id,
@@ -6366,7 +6386,7 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
             } else {
                 let display = if user_display.is_empty() {
                     approver_registry
-                        .display_name(adapter_id, &user_id)
+                        .display_name(adapter_id, listed_as.unwrap_or(&user_id))
                         .unwrap_or_default()
                 } else {
                     wirken_agent::ansi::strip_control_sequences(&user_display)
@@ -6704,6 +6724,9 @@ enum InboundAction {
         /// Set when the adapter wants the outcome back; see
         /// [`answer_press`].
         press_id: String,
+        /// The actor's other id, the number beside a Signal UUID; may be
+        /// empty.
+        other_user_id: String,
     },
     /// Adapter could not deliver the outbound approval message.
     /// Gateway resolves the queue with `Timeout` and the audit row
@@ -10528,6 +10551,23 @@ mod approver_removed_mid_run_tests {
             self.press(user, request_id, conversation, "").await;
         }
 
+        /// `user`, with `other` beside it, allows `request_id` from the
+        /// Signal approval chat `group-1`.
+        async fn decide_by(&mut self, user: &str, other: &str, request_id: &str) {
+            let mut decision = capnp::message::Builder::new_default();
+            {
+                let mut d = decision
+                    .init_root::<frame::Builder<'_>>()
+                    .init_approval_decision();
+                d.set_request_id(request_id);
+                d.set_actor_user_id(user);
+                d.set_actor_other_user_id(other);
+                d.set_conversation_id("group-1");
+                d.init_decision().set_allow(());
+            }
+            self.writer.write_message(&decision).await.unwrap();
+        }
+
         /// The same, asking for the gateway's answer under `press_id`
         /// unless it is empty.
         async fn press(
@@ -10676,6 +10716,73 @@ mod approver_removed_mid_run_tests {
                 .unwrap(),
             wirken_gateway::pending_approvals::PendingDecision::Allow { .. }
         ));
+        h.finish().await;
+    }
+
+    const SIGNAL_NUMBER: &str = "+15550003333";
+    const SIGNAL_UUID: &str = "d48512b4-2571-404a-ac0c-500722870238";
+
+    /// The actor a Signal decision for a fresh request resolves it with,
+    /// or `None` when the gateway refuses it.
+    async fn signal_decision(h: &mut Harness, other: &str) -> Option<String> {
+        let (id, rx) = h
+            .queue
+            .register(pending("default/signal/dm-1", Some("group-1")));
+        h.decide_by(SIGNAL_UUID, other, &id).await;
+        match tokio::time::timeout(Duration::from_secs(2), rx).await {
+            Ok(Ok(wirken_gateway::pending_approvals::PendingDecision::Allow { actor })) => {
+                actor.map(|a| a.id)
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => {
+                assert!(
+                    h.queue.show(&id).is_some(),
+                    "a refused decision leaves it open"
+                );
+                None
+            }
+        }
+    }
+
+    /// An approver added by number decides with a reply whose envelope
+    /// carried the number beside the UUID, recorded by the UUID, and not
+    /// with one that carried the UUID alone.
+    #[tokio::test]
+    async fn a_signal_approver_added_by_number_is_found_by_the_number_beside_the_uuid() {
+        let mut h = Harness::start(Vec::new()).await;
+        wirken_gateway::approver_registry::ApproverRegistry::open(&h.approvers_db)
+            .unwrap()
+            .register("signal", SIGNAL_NUMBER, "davi")
+            .unwrap();
+        assert_eq!(
+            signal_decision(&mut h, SIGNAL_NUMBER).await.as_deref(),
+            Some(SIGNAL_UUID),
+            "approved_by stays the UUID"
+        );
+        assert_eq!(signal_decision(&mut h, "").await, None);
+        assert_eq!(
+            h.refusals(1).await,
+            vec![(s(SIGNAL_UUID), s("unauthorized_actor"))]
+        );
+        h.finish().await;
+    }
+
+    /// An approver added by UUID decides either way.
+    #[tokio::test]
+    async fn a_signal_approver_added_by_uuid_decides_with_or_without_the_number() {
+        let mut h = Harness::start(Vec::new()).await;
+        wirken_gateway::approver_registry::ApproverRegistry::open(&h.approvers_db)
+            .unwrap()
+            .register("signal", SIGNAL_UUID, "davi")
+            .unwrap();
+        assert_eq!(
+            signal_decision(&mut h, SIGNAL_NUMBER).await.as_deref(),
+            Some(SIGNAL_UUID)
+        );
+        assert_eq!(
+            signal_decision(&mut h, "").await.as_deref(),
+            Some(SIGNAL_UUID)
+        );
         h.finish().await;
     }
 

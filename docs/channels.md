@@ -418,6 +418,9 @@ it in Note to Self. Replace `+15551234567` with your number throughout.
    wirken approvers add signal +15551234567 --display "Me"
    ```
 
+   Add each approver by E.164 number, or by ACI UUID for an account that
+   hides its number ([Approvals](#approvals-2)).
+
 7. **Start `wirken run`** and write to yourself in Note to Self.
 
 If nothing arrives:
@@ -456,7 +459,11 @@ wirken approvers add signal +15551234567 --display "Name"   # who may approve
 
 `set-chat` takes your E.164 number for a 1:1 DM, or a base64 group ID for a
 group. `approvers add` takes the E.164 number of each operator allowed to
-approve or deny. A reply from anyone else is logged as an unauthorized actor
+approve or deny, or the ACI UUID of an account that hides its number. A reply
+whose envelope carries both the number and the UUID is taken when either is on
+the list; one that signal-cli reports by UUID alone matches a UUID entry only.
+The approval row's `approved_by` is the UUID when the reply carried one, else
+the number. A reply from anyone else is logged as an unauthorized actor
 and dropped, and so is a reply from an approver anywhere but the approval chat
 the prompt was posted in (`wrong_conversation`). The gateway reads both settings on every request and decision,
 so a change applies to the next one without a restart: an approver removed
@@ -483,9 +490,9 @@ wirken approvers set-chat signal +15551234567 --uuid 5f1c0a3e-1111-4222-8333-444
 ```
 
 A request from that account arriving by its UUID then gets the whole card,
-and an `!approve` or `!deny` from it counts as from the approval chat. The
-reply's actor is the UUID, so the account is on the approver list under it
-too (`wirken approvers add signal <uuid>`). A UUID
+and an `!approve` or `!deny` from it counts as from the approval chat. A reply
+that arrives by UUID alone matches a UUID entry only, so add that account to
+the approver list by its UUID (`wirken approvers add signal <uuid>`). A UUID
 that is not the one set is another conversation: its card is withheld and its
 reply refused as `wrong_conversation`. `--uuid` takes a UUID for a number
 only, and a later `set-chat` without it clears it. `wirken approvers
