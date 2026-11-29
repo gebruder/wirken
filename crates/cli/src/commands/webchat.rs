@@ -611,6 +611,7 @@ const HTML: &str = r#"<!DOCTYPE html>
   .queued-failed { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--muted); white-space: normal; }
   .queue-note { font-size: 11.5px; color: var(--fg-4); }
   #composer { display: flex; gap: 10px; padding: 0 24px 18px; flex: none; }
+  #context-use { align-self: center; font-size: 12px; color: var(--muted); flex: none; white-space: nowrap; }
   #composer.busy { opacity: .6; }
   #input { flex: 1; height: 42px; min-height: 42px; max-height: 160px; line-height: 1.5; }
   #send { height: 42px; padding: 0 16px; border-radius: var(--radius-md); border: 1px solid var(--accent); color: var(--accent); font-size: 13px; flex: none; }
@@ -708,6 +709,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <form id="composer">
       <label for="input" class="sr-only">Message</label>
       <textarea id="input" class="input" rows="1" placeholder="Message your agent"></textarea>
+      <span id="context-use"></span>
       <button id="send" type="submit">Send</button>
     </form>
     <div id="readonly-bar" hidden>
@@ -745,6 +747,7 @@ const turnline = document.getElementById('turnline');
 const turntext = document.getElementById('turntext');
 const turnmark = document.getElementById('turnmark');
 const turnage = document.getElementById('turnage');
+const contextUseNode = document.getElementById('context-use');
 const stopTurn = document.getElementById('stop-turn');
 const notice = document.getElementById('notice');
 const grantsBar = document.getElementById('grants-bar');
@@ -2043,6 +2046,20 @@ let liveAssistant = null;
 let liveReceived = '';
 let lastSeq = -1;
 let recordSummary = null;
+// The share of its window the chat holds now, as the gateway reports
+// it: the prompt of the newest model reply against the agent's budget.
+// null where either is not reported.
+function contextUse() {
+  const r = recordSummary;
+  if (!r || !isSet(r.context_tokens) || !isSet(r.context_budget) || !(r.context_budget > 0)) return null;
+  return { percent: Math.round((100 * r.context_tokens) / r.context_budget) };
+}
+function renderContextUse() {
+  const use = contextUse();
+  clear(contextUseNode);
+  if (use) setText(contextUseNode, use.percent + '% of context');
+  else contextUseNode.appendChild(unknownNode('context unknown'));
+}
 let eventsTimer = null;
 const EVENTS_POLL_MS = 1000;
 const toolRows = new Map();      // call id -> entry
@@ -2068,6 +2085,7 @@ async function loadTranscript(id) {
   lastSeq = -1;
   recordSummary = page;
   renderGrantsBar();
+  renderContextUse();
   if (id === currentLogId()) {
     if (page.events.length === 0) {
       // A key with no record is a draft, not an error.
@@ -2099,6 +2117,7 @@ async function pollEvents() {
   if (!page || !Array.isArray(page.events)) return;
   recordSummary = page;
   renderGrantsBar();
+  renderContextUse();
   for (const ev of page.events) {
     if (ev.seq <= lastSeq) continue;
     renderEvent(ev, true);
@@ -2588,7 +2607,9 @@ function renderRecord() {
   } else {
     kvRow(grid, 'this session', unknownNode());
   }
-  kvRow(grid, 'context now', unknownNode());
+  kvRow(grid, 'context now', contextUse()
+    ? el('span', null, contextUse().percent + '% · ' + (r.context_tokens / 1000).toFixed(1) + 'k of ' + (r.context_budget / 1000).toFixed(1) + 'k')
+    : unknownNode());
   const grants = chatGrants();
   if (grants.length) {
     const list = el('span');
@@ -9353,7 +9374,7 @@ mod tests {
         // The verify box is on screen with its caveat in every state, and
         // the panel names context as unknown.
         let record_panel = body("function renderRecord() {");
-        assert!(record_panel.contains("kvRow(grid, 'context now', unknownNode())"));
+        assert!(record_panel.contains("kvRow(grid, 'context now', contextUse()"));
         let verify_box = body("function renderVerifyBox() {");
         assert!(verify_box.contains("'Verify chain'") && verify_box.contains("'not run yet'"));
         assert!(verify_box.contains("Report-only: no operator trust anchor was consulted"));
@@ -13135,8 +13156,8 @@ mod tests {
             )
         );
         assert!(
-            script.contains("kvRow(grid, 'context now', unknownNode());"),
-            "context stays unknown"
+            script.contains("else contextUseNode.appendChild(unknownNode('context unknown'));"),
+            "context the gateway does not report stays unknown"
         );
         assert!(script.contains("head.appendChild(el('span', 'block-voice', 'gateway'));"));
         for kept in [
@@ -13427,6 +13448,27 @@ mod tests {
         assert_eq!(
             body["context_tokens"], 1_000,
             "Anthropic counts cached tokens apart"
+        );
+    }
+
+    /// This chat and the message box show the share of the window the
+    /// chat holds, from the gateway's numbers, and unknown without them.
+    #[test]
+    fn this_chat_and_the_message_box_show_the_context_use() {
+        let script = page_script();
+        assert!(HTML.contains(
+            "<textarea id=\"input\" class=\"input\" rows=\"1\" placeholder=\"Message your agent\"></textarea>\n      <span id=\"context-use\"></span>"
+        ));
+        assert!(script.contains(
+            "return { percent: Math.round((100 * r.context_tokens) / r.context_budget) };"
+        ));
+        assert!(script.contains("if (use) setText(contextUseNode, use.percent + '% of context');"));
+        assert_eq!(
+            script
+                .matches("  recordSummary = page;\n  renderGrantsBar();\n  renderContextUse();")
+                .count(),
+            2,
+            "every page of the record redraws it"
         );
     }
 

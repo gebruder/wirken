@@ -96,6 +96,10 @@ tagged.
   agent's effective conversation budget. A compaction after the newest reply
   leaves it unknown until the next one
   (`the_events_route_reports_the_context_against_the_budget`).
+- WebChat's This chat shows "context now" as the share of the agent's budget
+  the chat holds, with the tokens, and the message box shows "N% of context".
+  Where the gateway reports no figure, both say unknown
+  (`this_chat_and_the_message_box_show_the_context_use`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.
