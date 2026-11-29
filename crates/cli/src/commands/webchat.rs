@@ -3874,6 +3874,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("POST", "/api/grants/revoke") => route_revoke_grant(req, shared, &caller),
         ("POST", "/api/stop") => route_stop(req, shared, &caller),
         ("GET", "/api/agents") => route_agents(req, shared).await,
+        ("GET", "/api/activity") => route_activity(req, shared),
         ("POST", path) if path.starts_with("/api/approvals/") => {
             match parse_approval_path(req.first_line) {
                 Some(request_id) => route_decision(req, shared, request_id, &caller).await,
@@ -4807,6 +4808,76 @@ async fn route_agents(req: &Request<'_>, shared: &Shared) -> Response {
     let body = json!({ "fallback": UNNAMED_AGENT, "agents": agents });
     Response::Complete(json_ok(
         &serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()),
+    ))
+}
+
+/// `GET /api/activity`: what each agent is doing now, for its mark.
+/// Stopped from the permission store, an open model call and a running
+/// tool from the runtime's activity view, open approvals from the queue,
+/// the last line and when from its newest WebChat chat. Another
+/// channel's text never leaves, and a running tool is named without its
+/// arguments. It never wakes or locks an agent.
+fn route_activity(req: &Request<'_>, shared: &Shared) -> Response {
+    use serde_json::{Value, json};
+    use wirken_audit::SessionEvent;
+    if let Some(resp) = api_preflight(req.raw, shared.port, false) {
+        return Response::Complete(resp);
+    }
+    let mut ids = shared.factory.known_agent_ids();
+    ids.sort();
+    let queued = shared.pending_approvals.list();
+    let rows =
+        super::session::active_session_rows(&shared.cfg, Some("webchat")).unwrap_or_default();
+    let log = shared.factory.session_log();
+    let last_line = |id: &str| -> (Option<String>, Option<String>) {
+        let prefix = format!("{id}/webchat/");
+        let Some(newest) = rows
+            .iter()
+            .filter(|r| r.log_id.starts_with(&prefix))
+            .max_by_key(|r| r.last_activity)
+        else {
+            return (None, None);
+        };
+        let at = Some(newest.last_activity.to_rfc3339());
+        let handle = log.handle_for(SessionId::new(newest.log_id.clone()));
+        let Ok(Some(last)) = log.last_index(&handle) else {
+            return (None, at);
+        };
+        let line = log
+            .get_range(&handle, last.saturating_sub(40)..last + 1)
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter().rev().find_map(|r| match r.event {
+                    SessionEvent::AssistantMessage { content, .. }
+                    | SessionEvent::UserMessage { content, .. } => Some(content),
+                    _ => None,
+                })
+            })
+            .map(|text| {
+                let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                one.chars().take(120).collect::<String>()
+            });
+        (line, at)
+    };
+    let agents: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            let now = wirken_agent::activity::snapshot(id);
+            let (line, at) = last_line(id);
+            json!({
+                "id": id,
+                "stopped": shared.factory.stopped_state(id),
+                "model_call_open": now.model_calls_open > 0,
+                "tool_running": now.tools_running > 0,
+                "tool": now.tool_name,
+                "approvals_open": queued.iter().filter(|e| e.agent_id == *id).count(),
+                "last_line": line,
+                "last_at": at,
+            })
+        })
+        .collect();
+    Response::Complete(json_ok(
+        &serde_json::to_string(&json!({ "agents": agents })).unwrap_or_else(|_| "{}".into()),
     ))
 }
 
@@ -12597,6 +12668,72 @@ mod tests {
         );
         let resp = routes.call(&request("GET /api/status?a=nobody", "")).await;
         assert!(answered(&resp).0.starts_with("HTTP/1.1 400"));
+    }
+
+    /// The activity route says per agent what its mark shows: stopped, a
+    /// model call open, a tool running, approvals open, and the last line
+    /// of its newest WebChat chat on one line. Another channel's text
+    /// never reaches it, even when that channel spoke last.
+    #[tokio::test]
+    async fn the_activity_route_reads_each_agent_without_waking_it() {
+        let routes = Routes::open();
+        {
+            let store = routes.shared.sessions.lock().await;
+            store
+                .get_or_create_for("webchat", "c-0123456789ab", Some("default"))
+                .unwrap();
+            store.get_or_create("telegram", "-1001").unwrap();
+        }
+        let log = routes.shared.factory.session_log();
+        for (session, text, adapter) in [
+            (
+                "default/webchat/c-0123456789ab",
+                "Which  service\nwrote most of them?",
+                "webchat",
+            ),
+            (
+                "default/telegram/-1001",
+                "a telegram user's words",
+                "telegram",
+            ),
+        ] {
+            let handle = log.handle_for(SessionId::new(session.to_string()));
+            log.append(
+                &handle,
+                wirken_audit::TrustLevel::User,
+                wirken_audit::SessionEvent::UserMessage {
+                    content: text.into(),
+                    inbound_id: None,
+                    adapter_id: Some(adapter.into()),
+                    sender_id: None,
+                },
+            )
+            .unwrap();
+        }
+        let (_id, _rx) = routes.shared.pending_approvals.register(pending(
+            &webchat_session_id("default", "c-0123456789ab"),
+            "look",
+        ));
+        let resp = routes.call(&request("GET /api/activity", "")).await;
+        let (head, body) = answered(&resp);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let agent = &body["agents"][0];
+        assert_eq!(agent["id"], "default");
+        assert_eq!(agent["stopped"], false);
+        // The activity view is process-wide by agent id, and other tests
+        // run a `default` agent beside this one: its counters are pinned
+        // in the agent crate.
+        assert!(agent["model_call_open"].is_boolean());
+        assert!(agent["tool_running"].is_boolean());
+        assert_eq!(agent["approvals_open"], 1);
+        assert_eq!(agent["last_line"], "Which service wrote most of them?");
+        assert!(agent["last_at"].is_string());
+        assert!(!body.to_string().contains("telegram user"), "{body}");
+
+        let perms = routes.shared.factory.permission_store().expect("a store");
+        perms.lock().unwrap().stop_agent("default", "test").unwrap();
+        let resp = routes.call(&request("GET /api/activity", "")).await;
+        assert_eq!(answered(&resp).1["agents"][0]["stopped"], true);
     }
 
     /// A scheduled run's approval is listed with its id, for the command

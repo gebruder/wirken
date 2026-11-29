@@ -63,6 +63,11 @@ tagged.
   `a_tool_that_errors_is_not_left_running`,
   `two_agents_do_not_share_counters`,
   `a_sub_agents_calls_count_under_the_child_and_the_spawn_under_the_parent`).
+- WebChat's `GET /api/activity` says per agent whether it is stopped, has a
+  model call open or a tool running, and how many approvals wait on it, with
+  the last line of its newest WebChat chat and when. A running tool is named
+  without its arguments and another channel's text is not served. It wakes no
+  agent (`the_activity_route_reads_each_agent_without_waking_it`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.
