@@ -213,6 +213,10 @@ tagged.
 
 ### Fixed
 
+- Two agents' WebChat chats with one conversation key are two chats on the page.
+  A chat's link names its agent (`#c=<key>&a=<agent>`), and each rail row,
+  approval line and Open opens its own agent's chat
+  (`two_agents_chats_with_one_key_are_two_chats_on_the_page`).
 - WebChat marks an allowed call running: its row leaves "awaiting you" and the
   working line names the tool until the result
   (`an_allowed_call_is_running_until_its_result`).

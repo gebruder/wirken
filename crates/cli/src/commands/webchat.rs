@@ -806,14 +806,23 @@ let draft = null;                       // a minted key nothing has been sent to
 let resumed = null;                     // { key, title, count }: opened by URL, not on the list
 let elsewhereTurn = null;               // { age, seenAt }: the viewed conversation's turn runs in another tab
 let elsewhereTimer = null;
-let currentTurn = null;                 // { key, controller } while this page streams a turn
+let currentTurn = null;                 // { key, agent, controller } while this page streams a turn
 let railRows = [];                      // webchat rows from /api/sessions
 let railRowsAt = 0;                     // when railRows were fetched
 let switchedAt = 0;                     // when the page last changed conversation
+// A chat is its agent and its key: two agents may hold one key. The
+// chat on screen names its agent; another key's agent is read off the
+// list, a draft's from when it was started.
+let chatAgent = null;                   // the agent of the chat on screen
 function agentFor(key) {
-  const row = railRows.find((r) => keyOf(r.log_id) === key);
-  if (row) return String(row.log_id).split('/')[0];
+  if (key === currentKey && chatAgent) return chatAgent;
+  return listedAgent(key);
+}
+// The agent the list, or the draft, gives a key.
+function listedAgent(key) {
   if (draftAgents.has(key)) return draftAgents.get(key);
+  const row = railRows.find((r) => keyOf(r.log_id) === key);
+  if (row) return agentOf(row.log_id);
   return fallbackAgent || '';
 }
 function currentAgent() { return agentFor(currentKey); }
@@ -829,12 +838,22 @@ async function loadAgents() {
 }
 function currentLogId() { return logIdFor(currentKey); }
 function keyOf(logId) { return String(logId || '').split('/')[2] || ''; }
+function agentOf(logId) { return String(logId || '').split('/')[0] || ''; }
+const AGENT_SHAPE = /^[A-Za-z0-9_-]{1,64}$/;
 function conversationFromHash() {
-  const m = /^#c=([^&]+)$/.exec(location.hash);
+  const m = /^#c=([^&]+)(?:&a=([^&]+))?$/.exec(location.hash);
   if (!m) return null;
   const key = m[1];
   return key === LEGACY_CONVERSATION || KEY_SHAPE.test(key) ? key : null;
 }
+// The agent the hash names for its chat, if it names one.
+function agentFromHash() {
+  const m = /^#c=[^&]+&a=([^&]+)$/.exec(location.hash);
+  if (!m) return null;
+  const agent = decodeURIComponent(m[1]);
+  return AGENT_SHAPE.test(agent) ? agent : null;
+}
+function chatHash(key, agent) { return 'c=' + key + (agent ? '&a=' + encodeURIComponent(agent) : ''); }
 function mintKey() {
   const bytes = new Uint8Array(6);
   crypto.getRandomValues(bytes);
@@ -1336,7 +1355,7 @@ function renderContacts() {
 // A contact opens the agent's newest chat, or a new one with it.
 function openAgent(id) {
   const row = railRows.find((r) => String(r.log_id).split('/')[0] === id);
-  if (row) openConversation(keyOf(row.log_id));
+  if (row) openConversation(keyOf(row.log_id), id);
   else startChatWith(id, null);
 }
 // The field is sized to what it shows, the placeholder included: a
@@ -1898,8 +1917,9 @@ async function sendText(text) {
   const userNode = addUser(text);
   startEventPolling();
   const key = currentKey;
+  const agent = currentAgent();
   const controller = new AbortController();
-  currentTurn = { key, controller };
+  currentTurn = { key, agent, controller };
 
   liveAssistant = null;
   liveReceived = '';
@@ -1910,7 +1930,7 @@ async function sendText(text) {
     res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, conversation: key, agent: agentFor(key) }),
+      body: JSON.stringify({ message: text, conversation: key, agent }),
       signal: controller.signal,
     });
   } catch (e) {
@@ -2096,7 +2116,7 @@ async function loadTranscript(id) {
       // Opened by key and not on the list: the row is drawn from what
       // the record holds, and says so.
       const first = page.events.find((ev) => ev.kind === 'user_message');
-      resumed = { key: currentKey, title: first ? String(first.content || '') : '', count: page.events.filter((ev) => ev.kind === 'user_message').length };
+      resumed = { key: currentKey, agent: currentAgent(), title: first ? String(first.content || '') : '', count: page.events.filter((ev) => ev.kind === 'user_message').length };
     }
   }
   if (page.events.length === 0 && id === currentLogId()) { showEmptyState(); renderRail(); renderElsewhereLine(); return; }
@@ -2862,11 +2882,12 @@ async function loadRail() {
 // then a key opened by URL that the list does not hold.
 function railEntries() {
   const entries = [];
-  if (draft) entries.push({ key: draft, draft: true });
+  if (draft) entries.push({ key: draft, agent: draftAgents.get(draft) || agentFor(draft), draft: true });
   for (const r of railRows) {
-    if (r.log_id === logIdFor(draft)) continue;
+    if (draft && r.log_id === (draftAgents.get(draft) || agentFor(draft)) + '/webchat/' + draft) continue;
     entries.push({
       key: keyOf(r.log_id),
+      agent: agentOf(r.log_id),
       title: isSet(r.first_message) ? String(r.first_message) : '',
       count: r.message_count,
       last: r.last_activity,
@@ -2874,15 +2895,15 @@ function railEntries() {
       past: r.past === true,
     });
   }
-  if (resumed && !entries.some((e) => e.key === resumed.key)) {
-    entries.push({ key: resumed.key, title: resumed.title, count: resumed.count, resumed: true });
+  if (resumed && !entries.some((e) => e.key === resumed.key && e.agent === resumed.agent)) {
+    entries.push({ key: resumed.key, agent: resumed.agent, title: resumed.title, count: resumed.count, resumed: true });
   }
   return entries;
 }
 // The title of a conversation as the rail shows it: its first message
 // as written, or its key when there is none.
-function titleFor(key) {
-  const entry = railEntries().find((e) => e.key === key);
+function titleFor(key, agent) {
+  const entry = railEntries().find((e) => e.key === key && (!agent || e.agent === agent));
   if (!entry) return key;
   if (entry.draft) return DRAFT_TITLE;
   return entry.title || entry.key;
@@ -2893,12 +2914,13 @@ function pendingByKey() {
   const pending = new Map();
   if (!approvals) return pending;
   for (const m of approvals.mine || []) {
-    const k = keyOf(m.agent_id);
-    if (k && !pending.has(k)) pending.set(k, deadlineFor(m.request_id, m.remaining_seconds));
+    const k = agentOf(m.agent_id) + '/' + keyOf(m.agent_id);
+    if (keyOf(m.agent_id) && !pending.has(k)) pending.set(k, deadlineFor(m.request_id, m.remaining_seconds));
   }
   for (const e of approvals.elsewhere || []) {
-    if (e.conversation && !pending.has(e.conversation)) {
-      pending.set(e.conversation, deadlineFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.remaining_seconds));
+    const k = e.agent + '/' + e.conversation;
+    if (e.conversation && !pending.has(k)) {
+      pending.set(k, deadlineFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.remaining_seconds));
     }
   }
   return pending;
@@ -2925,25 +2947,27 @@ function renderRail() {
       railConversations.appendChild(el('div', 'rail-divider', 'earlier'));
       dividerDrawn = true;
     }
-    const here = e.key === currentKey && activeArchive === null && openPage === null;
-    const row = el('button', 'rail-row' + (here ? ' active' : '') + (pending.has(e.key) ? ' awaiting' : ''));
+    const onScreen = e.key === currentKey && e.agent === currentAgent();
+    const here = onScreen && activeArchive === null && openPage === null;
+    const asking = e.agent + '/' + e.key;
+    const row = el('button', 'rail-row' + (here ? ' active' : '') + (pending.has(asking) ? ' awaiting' : ''));
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', e.draft ? DRAFT_TITLE : (e.title || e.key)));
     let meta;
     if (e.draft) meta = 'unsent';
-    else if (pending.has(e.key)) meta = askingWords(pending.get(e.key));
+    else if (pending.has(asking)) meta = askingWords(pending.get(asking));
     else if (e.past) meta = e.last ? sinceWords(e.last) : '';
     else meta = (isSet(e.count) ? e.count + ' msg' : 'no messages yet') + (e.last ? ' · ' + sinceWords(e.last) : '');
-    if (agents.length > 1 && !e.draft) meta = agentFor(e.key) + ' · ' + meta;
+    if (agents.length > 1 && !e.draft) meta = e.agent + ' · ' + meta;
     let suffix = '';
-    if (e.turnOpen || (e.key === currentKey && (turnOpen || elsewhereTurn))) suffix += ' · turn open';
+    if (e.turnOpen || (onScreen && (turnOpen || elsewhereTurn))) suffix += ' · turn open';
     if (e.resumed) suffix += ' · resumed';
-    if (pending.has(e.key)) {
-      if (pending.get(e.key) !== null) row.dataset.deadline = String(pending.get(e.key));
+    if (pending.has(asking)) {
+      if (pending.get(asking) !== null) row.dataset.deadline = String(pending.get(asking));
       row.dataset.suffix = suffix;
     }
     row.appendChild(el('div', 'rail-meta', meta + suffix));
-    row.addEventListener('click', () => openConversation(e.key));
+    row.addEventListener('click', () => openConversation(e.key, e.agent));
     railConversations.appendChild(row);
   }
   setText(railFoot, railFootnote());
@@ -3004,20 +3028,24 @@ function startDraft() {
 }
 // The URL carries the key, so a conversation can be reopened by link.
 // Navigation goes through the hash; the hashchange handler switches.
-function openConversation(key) {
+// A chat is opened by its key and its agent; a link with no agent opens
+// the one the list or the draft says.
+function openConversation(key, agent) {
   activeArchive = null;
-  if (conversationFromHash() !== key) { location.hash = 'c=' + key; return; }
-  switchTo(key);
+  if (location.hash !== '#' + chatHash(key, agent)) { location.hash = chatHash(key, agent); return; }
+  switchTo(key, agent);
 }
-function switchTo(key) {
+function switchTo(key, agent) {
+  const next = agent || null;
   // Leaving mid-turn abandons the stream, not the turn: the gateway
   // runs it to its end and writes its rows, and the rail row says
   // "turn open" from the list until then. No stream is held for a
   // conversation not being viewed.
-  if (currentTurn && currentTurn.key !== key) abortTurn();
+  if (currentTurn && (currentTurn.key !== key || currentTurn.agent !== (next || listedAgent(key)))) abortTurn();
   // Leaving a draft discards it: nothing was recorded, so nothing is lost.
   if (draft && draft !== key) draft = null;
   currentKey = key;
+  chatAgent = next;
   switchedAt = Date.now();
   resumed = null;
   elsewhereTurn = null;
@@ -3049,7 +3077,7 @@ function startChatWith(agent, text) {
   draftAgents.set(key, agent);
   draft = key;
   firstMessage = text ? { key, text } : null;
-  location.hash = 'c=' + key;
+  location.hash = chatHash(key, agent);
 }
 function abortTurn() {
   if (currentTurn) currentTurn.controller.abort();
@@ -3079,7 +3107,7 @@ function renderElsewhereTurn() {
 // fetched before the last switch says nothing about this conversation.
 function syncElsewhereTurn() {
   if (turnOpen || railRowsAt < switchedAt) return;
-  const row = railRows.find((r) => keyOf(r.log_id) === currentKey);
+  const row = railRows.find((r) => r.log_id === currentLogId());
   if (row && row.turn_open === true) {
     const first = !elsewhereTurn;
     elsewhereTurn = { age: Number(row.turn_open_age_seconds) || 0, seenAt: Date.now() };
@@ -3107,7 +3135,7 @@ async function checkElsewhereTurn() {
   if (key !== currentKey || !Array.isArray(rows)) return;
   railRows = rows.filter((r) => r && r.channel === 'webchat');
   railRowsAt = Date.now();
-  const row = railRows.find((r) => keyOf(r.log_id) === key);
+  const row = railRows.find((r) => r.log_id === currentLogId());
   if (row && row.turn_open === true) {
     elsewhereTurn = { age: Number(row.turn_open_age_seconds) || 0, seenAt: Date.now() };
     renderElsewhereTurn();
@@ -3138,12 +3166,12 @@ function renderElsewhereLine() {
   const text = el('span');
   const tier = tierWord(target.requested_tier);
   text.appendChild(document.createTextNode((tier ? 'A ' + tier : 'An') + ' approval is waiting in "'));
-  text.appendChild(el('span', 'title', titleFor(target.conversation)));
+  text.appendChild(el('span', 'title', titleFor(target.conversation, target.agent)));
   text.appendChild(document.createTextNode('". It can only be decided there.'));
   line.appendChild(text);
   const link = el('button', 'link', 'open it →');
   link.type = 'button';
-  link.addEventListener('click', () => openConversation(target.conversation));
+  link.addEventListener('click', () => openConversation(target.conversation, target.agent));
   line.appendChild(link);
   if (thread.querySelector('.empty-state')) line.classList.add('under-empty');
   if (existing) existing.replaceWith(line);
@@ -3298,7 +3326,7 @@ function restorePendingCards() {
   if (!approvals || !Array.isArray(approvals.mine)) return;
   for (const req of approvals.mine) {
     // Only this conversation's: a card is drawn where it was raised.
-    if (keyOf(req.agent_id) !== currentKey) continue;
+    if (keyOf(req.agent_id) !== currentKey || agentOf(req.agent_id) !== currentAgent()) continue;
     if (document.getElementById('approval-' + req.request_id)) continue;
     if (approvalCurrent && approvalCurrent.request_id === req.request_id) continue;
     renderApproval(req);
@@ -3771,22 +3799,23 @@ function setAboutOpen(open) { setPageOpen(open ? 'gateway' : null); }
 // in place, so no hashchange runs a switch.
 function leaveGatewayInPlace() {
   if (openPage === null) return;
-  history.replaceState(null, '', '#c=' + currentKey);
+  history.replaceState(null, '', '#' + chatHash(currentKey, chatAgent));
   setPageOpen(null);
 }
 function openGateway() { location.hash = 'gateway'; }
-function leaveGateway() { location.hash = 'c=' + currentKey; }
+function leaveGateway() { location.hash = chatHash(currentKey, chatAgent); }
 // The hash names the page: #home, #agents, #gateway, or a chat by key.
 // No chat named is Home.
 function routeFromHash() {
   const name = PAGES[location.hash] || (conversationFromHash() ? null : 'home');
   if (name) { setPageOpen(name); return; }
   const key = conversationFromHash();
+  const agent = agentFromHash();
   if (openPage !== null) {
     setPageOpen(null);
-    if (key === currentKey) return;
+    if (key === currentKey && (agent || listedAgent(key)) === currentAgent()) return;
   }
-  switchTo(key);
+  switchTo(key, agent);
 }
 // The agents a chat can be started with.
 function chatAgents() { return agents.filter((a) => a.chat); }
@@ -3851,12 +3880,13 @@ async function renderHome() {
       words.appendChild(el('strong', null, String(m.triggering_agent || '')));
       words.appendChild(document.createTextNode(' wants to ' + approvalWants(m)));
       const key = keyOf(m.agent_id);
+      const agent = agentOf(m.agent_id);
       const deadline = deadlineFor(m.request_id, m.remaining_seconds);
-      words.appendChild(el('div', 'hedge', 'In ' + titleFor(key) + (deadline !== null ? ' · ' + leftWords(deadline) + ', then it is denied' : '')));
+      words.appendChild(el('div', 'hedge', 'In ' + titleFor(key, agent) + (deadline !== null ? ' · ' + leftWords(deadline) + ', then it is denied' : '')));
       item.appendChild(words);
       const open = el('button', 'btn', 'Open');
       open.type = 'button';
-      open.addEventListener('click', () => openConversation(key));
+      open.addEventListener('click', () => openConversation(key, agent));
       item.appendChild(open);
       waiting.appendChild(item);
     }
@@ -3965,6 +3995,7 @@ input.addEventListener('input', () => {
 // card: the card's command joins from a call row, and that row has to
 // be on screen before the join looks for it.
 currentKey = conversationFromHash() || LEGACY_CONVERSATION;
+chatAgent = agentFromHash();
 window.addEventListener('hashchange', routeFromHash);
 // "+ new" opens Home, where a chat is started with the agent picked.
 railNew.addEventListener('click', () => { location.hash = 'home'; });
@@ -10917,13 +10948,16 @@ mod tests {
         ));
         assert!(route.contains("if (name) { setPageOpen(name); return; }"));
         assert!(
-            route.contains("setPageOpen(null);\n    if (key === currentKey) return;"),
+            route.contains("setPageOpen(null);\n    if (key === currentKey && (agent || listedAgent(key)) === currentAgent()) return;"),
             "back to the same chat is no switch: a turn in flight keeps its stream"
         );
         assert!(script.contains("window.addEventListener('hashchange', routeFromHash);"));
         assert!(script.contains("chatView.hidden = name !== null;"));
         assert!(script.contains("if (openPage !== null) { leaveGateway(); wordmark.focus(); }"));
-        assert!(script.contains("history.replaceState(null, '', '#c=' + currentKey);"));
+        assert!(
+            script
+                .contains("history.replaceState(null, '', '#' + chatHash(currentKey, chatAgent));")
+        );
         let page = script
             .split_once("function renderAbout() {")
             .unwrap()
@@ -11011,7 +11045,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            entries.contains("if (draft) entries.push({ key: draft, draft: true });"),
+            entries.contains("if (draft) entries.push({ key: draft, agent: draftAgents.get(draft) || agentFor(draft), draft: true });"),
             "a draft is a destination"
         );
         assert!(
@@ -11032,9 +11066,9 @@ mod tests {
     #[test]
     fn a_send_names_its_conversation_and_reads_turn_open() {
         let script = page_script();
-        assert!(script.contains(
-            "body: JSON.stringify({ message: text, conversation: key, agent: agentFor(key) }),"
-        ));
+        assert!(
+            script.contains("body: JSON.stringify({ message: text, conversation: key, agent }),")
+        );
         assert!(script.contains("const TURN_OPEN_ERROR = 'turn open';"));
         assert!(script.contains("if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }"));
         assert!(script.contains("const ELSEWHERE_PLACEHOLDER = 'A turn is open in another tab — it will appear here when it ends';"));
@@ -11078,7 +11112,7 @@ mod tests {
     #[test]
     fn leaving_mid_turn_abandons_the_stream_not_the_turn() {
         let script = page_script();
-        assert!(script.contains("if (currentTurn && currentTurn.key !== key) abortTurn();"));
+        assert!(script.contains("if (currentTurn && (currentTurn.key !== key || currentTurn.agent !== (next || listedAgent(key)))) abortTurn();"));
         assert!(script.contains("if (currentTurn) currentTurn.controller.abort();"));
         let send = script
             .split_once("async function send() {")
@@ -11094,7 +11128,9 @@ mod tests {
             .find("'cut off — the stream ended without a done event · '")
             .unwrap();
         assert!(aborted < cut);
-        assert!(script.contains("if (e.turnOpen || (e.key === currentKey && (turnOpen || elsewhereTurn))) suffix += ' · turn open';"));
+        assert!(script.contains(
+            "if (e.turnOpen || (onScreen && (turnOpen || elsewhereTurn))) suffix += ' · turn open';"
+        ));
         assert!(
             script.contains("turnOpen: r.turn_open === true,"),
             "from the list, not a guess"
@@ -11109,7 +11145,7 @@ mod tests {
     fn approvals_are_drawn_only_where_they_were_raised() {
         let script = page_script();
         assert!(script.contains("fetch('/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)))"));
-        assert!(script.contains("if (keyOf(req.agent_id) !== currentKey) continue;"));
+        assert!(script.contains("if (keyOf(req.agent_id) !== currentKey || agentOf(req.agent_id) !== currentAgent()) continue;"));
         assert!(script.contains(
             "const body = { decision, conversation: currentKey, agent: currentAgent() };"
         ));
@@ -11140,11 +11176,11 @@ mod tests {
             );
         }
         assert!(
-            line.contains("openConversation(target.conversation)"),
+            line.contains("openConversation(target.conversation, target.agent)"),
             "the line navigates"
         );
         assert!(
-            line.contains("titleFor(target.conversation)"),
+            line.contains("titleFor(target.conversation, target.agent)"),
             "the title comes from the rail, not the approvals route"
         );
         let strip = script
@@ -11173,7 +11209,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            rail.contains("else if (pending.has(e.key)) meta = askingWords(pending.get(e.key));")
+            rail.contains("else if (pending.has(asking)) meta = askingWords(pending.get(asking));")
         );
         assert!(
             !rail.contains("/api/approvals/"),
@@ -11223,7 +11259,7 @@ mod tests {
         let script = page_script();
         assert!(script.contains("crypto.getRandomValues(bytes);"));
         assert!(script.contains("const KEY_SHAPE = /^c-[0-9a-f]{12}$/;"));
-        assert!(script.contains("const m = /^#c=([^&]+)$/.exec(location.hash);"));
+        assert!(script.contains("const m = /^#c=([^&]+)(?:&a=([^&]+))?$/.exec(location.hash);"));
         assert!(
             script.contains(
                 "return key === LEGACY_CONVERSATION || KEY_SHAPE.test(key) ? key : null;"
@@ -11231,7 +11267,7 @@ mod tests {
         );
         assert!(script.contains("currentKey = conversationFromHash() || LEGACY_CONVERSATION;"));
         assert!(script.contains("window.addEventListener('hashchange'"));
-        assert!(script.contains("location.hash = 'c=' + key;"));
+        assert!(script.contains("location.hash = chatHash(key, agent);"));
         assert!(script.contains(
             "row.appendChild(el('div', 'rail-title', e.draft ? DRAFT_TITLE : (e.title || e.key)));"
         ));
@@ -13477,6 +13513,29 @@ mod tests {
             2,
             "every page of the record redraws it"
         );
+    }
+
+    /// Two agents may hold one conversation key. A chat is its key and
+    /// its agent: the hash names both, each rail row opens its own
+    /// agent's chat and is marked here only for it, and an approval is
+    /// counted against the agent's chat that raised it.
+    #[test]
+    fn two_agents_chats_with_one_key_are_two_chats_on_the_page() {
+        let script = page_script();
+        assert!(script.contains(
+            "function chatHash(key, agent) { return 'c=' + key + (agent ? '&a=' + encodeURIComponent(agent) : ''); }"
+        ));
+        assert!(
+            script.contains("const onScreen = e.key === currentKey && e.agent === currentAgent();")
+        );
+        assert!(
+            script
+                .contains("row.addEventListener('click', () => openConversation(e.key, e.agent));")
+        );
+        assert!(script.contains("const k = e.agent + '/' + e.conversation;"));
+        assert!(script.contains("if (key === currentKey && chatAgent) return chatAgent;"));
+        assert!(script.contains("chatAgent = agentFromHash();"));
+        assert!(script.contains("location.hash = chatHash(key, agent);"));
     }
 
     /// An allowed call is running: once its approval is allowed, the
