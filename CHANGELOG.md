@@ -213,6 +213,8 @@ tagged.
 
 ### Fixed
 
+- WebChat's Agents page reads an agent with no WebChat egress policy as no
+  network, as the chat header does (`a_chat_names_an_agent_the_gateway_runs`).
 - Two agents' WebChat chats with one conversation key are two chats on the page.
   A chat's link names its agent (`#c=<key>&a=<agent>`), and each rail row,
   approval line and Open opens its own agent's chat

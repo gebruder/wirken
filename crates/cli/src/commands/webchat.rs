@@ -5209,7 +5209,13 @@ async fn route_agents(req: &Request<'_>, shared: &Shared) -> Response {
                 "id": id,
                 "role": role_of(id),
                 "model": model,
-                "egress": shared.factory.agent_channel_egress(id, "webchat"),
+                // No policy for the channel is no network, as the
+                // status route reads it.
+                "egress": shared
+                    .factory
+                    .agent_channel_egress(id, "webchat")
+                    .filter(|mode| !mode.is_empty())
+                    .unwrap_or_else(|| "none".to_string()),
                 "channels": channels,
                 "skills": skills,
                 "tools": counts.get(id).map(|(offered, by_argument)| json!({ "offered": offered, "decided_per_call": by_argument })),
@@ -13252,6 +13258,10 @@ mod tests {
             .collect();
         assert!(ids.contains(&"default"), "{body}");
         assert_eq!(body["agents"][0]["chat"], true);
+        assert_eq!(
+            body["agents"][0]["egress"], "none",
+            "no channel policy is no network"
+        );
         assert!(
             body["agents"][0]["channels"]
                 .as_array()
