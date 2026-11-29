@@ -126,6 +126,15 @@ tagged.
   (`a_chat_grant_is_checked_recorded_and_turned_off`,
   `replay_drops_the_one_key_turned_off_and_keeps_the_others`,
   `a_surface_grant_and_its_turn_off_are_rows_on_the_session`).
+- A WebChat message sent while a turn is open waits as a dashed bubble, with
+  edit, send now and remove, and goes on the record only when it is sent.
+  Queued messages go in order when the turn ends; send now stops the turn
+  first. The queue is per chat and kept in the page: it survives a switch and
+  is lost on reload, as the line under it says. A send that fails goes back to
+  the queue with "Not sent" or "Connection lost" and retry. The message box no
+  longer locks while the agent works or an approval is open; it still locks
+  while the audit writer is halted or a turn is open in another tab
+  (`a_message_sent_during_a_turn_waits_its_turn`).
 
 ### Fixed
 

@@ -517,6 +517,13 @@ const HTML: &str = r#"<!DOCTYPE html>
   #grants-bar { margin: 0 24px 8px; display: flex; flex-direction: column; gap: 4px; flex: none; }
   .grant-line { font-size: 12.5px; color: var(--muted); padding: 6px 12px; border-radius: var(--radius-md); background: var(--accent-faint); box-shadow: inset 0 0 0 1px var(--accent-ring); display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
   .grant-line .verb { font-family: var(--mono); color: var(--fg); }
+  /* Messages sent while a turn is open: dashed, waiting their turn. */
+  #queue { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding: 0 24px 8px; max-height: 32vh; overflow-y: auto; flex: none; }
+  .msg-queued { max-width: 70%; padding: 8px 12px; border-radius: 14px 14px 4px 14px; border: 1px dashed var(--accent-ring); color: var(--fg-2); font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .queued-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; font-size: 11.5px; }
+  .queued-actions .link { font-size: 11.5px; }
+  .queued-failed { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--muted); white-space: normal; }
+  .queue-note { font-size: 11.5px; color: var(--fg-4); }
   #composer { display: flex; gap: 10px; padding: 0 24px 18px; flex: none; }
   #composer.busy { opacity: .6; }
   #input { flex: 1; height: 42px; min-height: 42px; max-height: 160px; line-height: 1.5; }
@@ -573,6 +580,8 @@ const HTML: &str = r#"<!DOCTYPE html>
     #conversation { padding: 16px 14px 12px; }
     #composer, #turnline, #notice { padding-left: 14px; padding-right: 14px; margin-left: 0; margin-right: 0; }
     #grants-bar { margin-left: 14px; margin-right: 14px; }
+    #queue { padding-left: 14px; padding-right: 14px; }
+    .msg-queued { max-width: 92%; }
   }
 </style>
 </head>
@@ -604,6 +613,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <h1 class="sr-only">wirken webchat</h1>
     <div id="chat-view">
     <section id="conversation" aria-live="polite" aria-label="Conversation"><div id="thread"></div></section>
+    <div id="queue" aria-label="Messages waiting their turn" hidden></div>
     <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span><button id="stop-turn" class="btn btn-stop" type="button" hidden>Stop</button></div>
     <div id="notice" role="status" hidden></div>
     <div id="grants-bar" hidden></div>
@@ -646,6 +656,7 @@ const turntext = document.getElementById('turntext');
 const stopTurn = document.getElementById('stop-turn');
 const notice = document.getElementById('notice');
 const grantsBar = document.getElementById('grants-bar');
+const queueBox = document.getElementById('queue');
 const composer = document.getElementById('composer');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('send');
@@ -943,6 +954,16 @@ function lockComposer(placeholder) {
   input.placeholder = placeholder;
   fitComposer();
 }
+// While a turn is open the box stays open: what is sent waits its
+// turn. The halted lock and a turn open in another tab still lock it.
+function setComposerHint(placeholder) {
+  if (halted || elsewhereTurn) return;
+  input.disabled = false; sendBtn.disabled = false; composer.classList.remove('busy');
+  input.placeholder = placeholder;
+  fitComposer();
+}
+function workingHint() { return AGENT_ID + ' is working. What you send now waits its turn.'; }
+function askingHint() { return AGENT_ID + ' is waiting for your answer. What you send now waits its turn.'; }
 function unlockComposer() {
   if (halted || elsewhereTurn) return;
   input.disabled = false; sendBtn.disabled = false; composer.classList.remove('busy');
@@ -1264,7 +1285,7 @@ function renderApproval(ev) {
   thread.appendChild(card);
   scrollToEnd();
   setTurn('turn open · agent holding on your decision');
-  lockComposer('Decide on the approval above to continue');
+  setComposerHint(askingHint());
 
   const ticker = setInterval(() => {
     if (!card.isConnected) { clearInterval(ticker); return; }
@@ -1349,7 +1370,7 @@ function ackApproval(requestId, result) {
       renderApprovalQueueLine();
     } else if (turnOpen) {
       setTurn('turn open');
-      lockComposer('Waiting for the agent…');
+      setComposerHint(workingHint());
     } else {
       setTurn(null);
       unlockComposer();
@@ -1370,15 +1391,108 @@ function settleOpenApproval() {
 
 // --- Sending a turn ---
 let lastCutNode = null;
+// --- Queue: messages sent while a turn is open ---
+// Per chat, in this page only: kept across a switch, gone on reload. A
+// message is on the record only when it is sent; queued ones go in
+// order when the turn ends, one turn each.
+const queues = new Map();   // conversation key -> [{ id, text, failed }]
+let queueSeq = 0;
+function queueFor(key) {
+  if (!queues.has(key)) queues.set(key, []);
+  return queues.get(key);
+}
+function enqueue(text, front, failed) {
+  const item = { id: ++queueSeq, text, failed: failed || null };
+  const q = queueFor(currentKey);
+  if (front) q.unshift(item); else q.push(item);
+  renderQueue();
+  return item;
+}
+function dropFromQueue(item) {
+  const q = queueFor(currentKey);
+  const i = q.indexOf(item);
+  if (i >= 0) q.splice(i, 1);
+  renderQueue();
+}
+function renderQueue() {
+  clear(queueBox);
+  const q = queueFor(currentKey);
+  queueBox.hidden = q.length === 0 || composer.hidden;
+  for (const item of q) {
+    const bubble = el('div', 'msg-queued');
+    bubble.appendChild(el('div', 'queued-text', item.text));
+    // A send that failed says so on its bubble, in the page's words.
+    if (item.failed) {
+      const note = el('div', 'queued-failed');
+      if (item.failed.chip) note.appendChild(el('span', 'chip chip-neutral', item.failed.chip));
+      note.appendChild(el('span', null, item.failed.text));
+      const retry = el('button', 'link', 'retry');
+      retry.type = 'button';
+      retry.addEventListener('click', () => sendNow(item));
+      note.appendChild(retry);
+      bubble.appendChild(note);
+    }
+    const actions = el('div', 'queued-actions');
+    const edit = el('button', 'link', 'edit');
+    edit.type = 'button';
+    edit.addEventListener('click', () => {
+      // Back into the box to change; it waits again when sent.
+      if (input.value.trim()) return;
+      input.value = item.text;
+      fitComposer();
+      dropFromQueue(item);
+      input.focus();
+    });
+    const now = el('button', 'link', 'send now');
+    now.type = 'button';
+    now.addEventListener('click', () => sendNow(item));
+    const remove = el('button', 'link', 'remove');
+    remove.type = 'button';
+    remove.addEventListener('click', () => dropFromQueue(item));
+    actions.appendChild(edit);
+    actions.appendChild(now);
+    actions.appendChild(remove);
+    bubble.appendChild(actions);
+    queueBox.appendChild(bubble);
+  }
+  if (q.length) queueBox.appendChild(el('div', 'queue-note', 'Waiting their turn · sent in order when the turn ends · not kept if this page reloads'));
+}
+// Send now: to the front, and the open turn is stopped (Stop's route);
+// the queue sends it when the turn has ended.
+function sendNow(item) {
+  const q = queueFor(currentKey);
+  const i = q.indexOf(item);
+  if (i > 0) { q.splice(i, 1); q.unshift(item); }
+  item.failed = null;
+  renderQueue();
+  if (turnOpen || elsewhereTurn) stopThisTurn();
+  else drainQueue();
+}
+// The next message goes when no turn is open. A failed one at the head
+// holds the rest, so they still go in order.
+function drainQueue() {
+  if (turnOpen || halted || elsewhereTurn || composer.hidden) return;
+  const q = queueFor(currentKey);
+  if (q.length === 0 || q[0].failed) return;
+  const item = q.shift();
+  renderQueue();
+  sendText(item.text);
+}
 async function send() {
   const text = input.value.trim();
-  if (!text || turnOpen || halted) return;
+  if (!text || halted) return;
   input.value = '';
+  fitComposer();
+  // A turn is open: the message waits its turn, not on the record yet.
+  if (turnOpen) { enqueue(text); return; }
+  sendText(text);
+}
+async function sendText(text) {
   hideNotice();
   const emptyState = thread.querySelector('.empty-state');
   if (emptyState) emptyState.remove();
   turnOpen = true;
-  lockComposer('Waiting for the agent…');
+  setComposerHint(workingHint());
   setTurn('thinking');
   const userNode = addUser(text);
   startEventPolling();
@@ -1402,24 +1516,26 @@ async function send() {
     if (controller.signal.aborted) return;
     userNode.remove();
     finishTurn();
-    input.value = text;
-    showNotice(null, 'Connection lost · ', () => send());
+    enqueue(text, true, { chip: null, text: 'Connection lost · ' });
     return;
   }
 
   if (!res.ok) {
-    // Not sent: the message goes back into the composer, not into the
+    // Not sent: the message goes back to the queue, not into the
     // record.
     userNode.remove();
     finishTurn();
-    input.value = text;
-    if (res.status === 503) { setHalted(); return; }
+    if (res.status === 503) {
+      setHalted();
+      enqueue(text, true, { chip: 'Not sent', text: 'Turns are refused while the audit writer is halted' });
+      return;
+    }
     if (res.status === 409) {
       // The gateway says a turn is already open in this conversation:
-      // another tab's, not a guess. The text waits in the composer.
+      // another tab's, not a guess. The text waits its turn.
       let body = null;
       try { body = await res.json(); } catch (e) { body = null; }
-      if (body && body.error === TURN_OPEN_ERROR) { setElsewhereTurn(body.age_seconds); return; }
+      if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }
     }
     let msg;
     if (res.status === 429) {
@@ -1430,7 +1546,7 @@ async function send() {
     } else {
       msg = 'The gateway refused this request (' + res.status + ').';
     }
-    showNotice('Not sent', msg, null);
+    enqueue(text, true, { chip: 'Not sent', text: msg });
     return;
   }
 
@@ -1507,6 +1623,7 @@ async function send() {
   // into "recorded".
   await pollEvents();
   loadRail();
+  drainQueue();
 }
 function finishTurn() {
   turnOpen = false;
@@ -1838,7 +1955,7 @@ function settleDecision(actionKey, line, glyph, live) {
     const card = document.getElementById('approval-' + approvalCurrent.request_id);
     if (card) card.replaceWith(addDecision(line, glyph));
     approvalCurrent = null;
-    if (turnOpen) { setTurn('turn open'); lockComposer('Waiting for the agent…'); }
+    if (turnOpen) { setTurn('turn open'); setComposerHint(workingHint()); }
     return;
   }
   const existing = decisionLines.get(actionKey);
@@ -2288,6 +2405,7 @@ function setReadOnly(text) {
   composer.hidden = text !== null;
   readonlyBar.hidden = text === null;
   if (text !== null) setText(readonlyText, text);
+  renderQueue();
 }
 backToLive.addEventListener('click', () => { activeArchive = null; loadTranscript(currentLogId()); });
 
@@ -2481,10 +2599,11 @@ function switchTo(key) {
   hideNotice();
   setTurn(null);
   unlockComposer();
+  renderQueue();
   // The About panel is about one conversation. Left open across a
   // switch it would keep drawing the one that was left.
   if (!about.hidden) loadAboutExtras();
-  loadTranscript(currentLogId()).then(() => loadStatus());
+  loadTranscript(currentLogId()).then(() => loadStatus()).then(() => drainQueue());
 }
 function abortTurn() {
   if (currentTurn) currentTurn.controller.abort();
@@ -2556,7 +2675,7 @@ async function checkElsewhereTurn() {
   setTurn(null);
   hideNotice();
   unlockComposer();
-  loadTranscript(currentLogId());
+  loadTranscript(currentLogId()).then(() => drainQueue());
 }
 
 // --- An approval waiting in another conversation (state 18) ---
@@ -6848,8 +6967,9 @@ mod tests {
     }
 
     /// A refused request is not a sent message: on any non-2xx the
-    /// page takes the bubble back out and returns the text to the
-    /// composer, and a 503 from a halted writer locks the composer.
+    /// page takes the bubble back out and returns the text to the front
+    /// of the queue with the page's words on it, and a 503 from a halted
+    /// writer locks the composer.
     #[test]
     fn a_refused_request_is_not_a_sent_message() {
         let script = page_script();
@@ -6863,8 +6983,8 @@ mod tests {
             "the bubble comes back out: {head}"
         );
         assert!(
-            head.contains("input.value = text"),
-            "the text goes back to the composer: {head}"
+            body.contains("enqueue(text, true, { chip: 'Not sent', text: msg });"),
+            "the text goes back to the queue with the words: {head}"
         );
         assert!(
             head.contains("res.status === 503"),
@@ -9875,7 +9995,7 @@ mod tests {
         let script = page_script();
         assert!(script.contains("body: JSON.stringify({ message: text, conversation: key }),"));
         assert!(script.contains("const TURN_OPEN_ERROR = 'turn open';"));
-        assert!(script.contains("if (body && body.error === TURN_OPEN_ERROR) { setElsewhereTurn(body.age_seconds); return; }"));
+        assert!(script.contains("if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }"));
         assert!(script.contains("const ELSEWHERE_PLACEHOLDER = 'A turn is open in another tab — it will appear here when it ends';"));
         assert!(script.contains("setTurn('turn open · elsewhere · ' + ageWords(age));"));
         let render = script
@@ -10606,6 +10726,67 @@ mod tests {
             ))
             .await;
         assert_eq!(answered(&resp).1["result"], "no_turn");
+    }
+
+    /// A message sent while a turn is open waits as a dashed bubble in
+    /// this page, per chat, with edit, send now and remove; queued ones
+    /// go in order when the turn ends, a failed one holds the rest. Send
+    /// now stops the turn first. The two locks for a working agent and an
+    /// open approval are gone; the halted lock and a turn open in another
+    /// tab stay. Nothing is kept in browser storage.
+    #[test]
+    fn a_message_sent_during_a_turn_waits_its_turn() {
+        let script = page_script();
+        let send = script
+            .split_once("async function send() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(send.contains("if (turnOpen) { enqueue(text); return; }"));
+        let drain = script
+            .split_once("function drainQueue() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            drain.contains("if (turnOpen || halted || elsewhereTurn || composer.hidden) return;")
+        );
+        assert!(drain.contains("if (q.length === 0 || q[0].failed) return;"));
+        assert!(drain.contains("const item = q.shift();"));
+        assert!(
+            script.contains("if (turnOpen || elsewhereTurn) stopThisTurn();"),
+            "send now stops the turn"
+        );
+        for action in ["'edit'", "'send now'", "'remove'"] {
+            assert!(
+                script.contains(&format!("el('button', 'link', {action})")),
+                "{action}"
+            );
+        }
+        assert!(script.contains("'Waiting their turn · sent in order when the turn ends · not kept if this page reloads'"));
+        assert!(
+            script.contains("enqueue(text, true, { chip: null, text: 'Connection lost · ' });")
+        );
+        assert!(
+            script.contains("  drainQueue();\n}\nfunction finishTurn() {"),
+            "the queue goes on when the turn ends"
+        );
+        assert!(!script.contains("Waiting for the agent…"));
+        assert!(!script.contains("Decide on the approval above to continue"));
+        assert!(
+            script.contains("lockComposer('Turns are refused while the audit writer is halted');")
+        );
+        assert!(script.contains("lockComposer(ELSEWHERE_PLACEHOLDER);"));
+        assert!(!script.contains("localStorage") && !script.contains("sessionStorage"));
+        assert!(
+            HTML.contains(
+                r#"<div id="queue" aria-label="Messages waiting their turn" hidden></div>"#
+            )
+        );
     }
 
     /// Stop sits beside the working line; a stopped turn is drawn from
