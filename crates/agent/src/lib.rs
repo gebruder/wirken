@@ -2,6 +2,7 @@
 // stays carries an allow naming why its offsets are boundaries.
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
+pub mod activity;
 pub mod approval_gate;
 pub mod attestation;
 pub mod bundled_presets;

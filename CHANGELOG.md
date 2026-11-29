@@ -54,6 +54,15 @@ tagged.
   `role_or_preset_description_prefers_the_stored_role`,
   `role_or_preset_description_falls_back_to_the_preset_description`,
   `role_or_preset_description_is_none_without_either`).
+- `wirken_agent::activity` reports per agent id the model calls open and the
+  tools running, with the latest running tool's name and, for `exec`, the first
+  80 characters of its command. Read-only and in memory: it writes no audit row
+  and does not wake or lock an agent. A cancelled or failed call is closed
+  (`a_model_call_is_open_while_the_provider_holds_it_and_closed_after`,
+  `a_model_call_is_closed_when_the_turn_is_dropped_mid_call`,
+  `a_tool_that_errors_is_not_left_running`,
+  `two_agents_do_not_share_counters`,
+  `a_sub_agents_calls_count_under_the_child_and_the_spawn_under_the_parent`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.

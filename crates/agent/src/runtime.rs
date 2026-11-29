@@ -3060,12 +3060,14 @@ impl Agent {
             ),
         )?;
         let meter = self.meter_model_time();
+        let model_call = crate::activity::model_call(self.agent_id.as_deref());
         let started = std::time::Instant::now();
         let result = match self.provider_key() {
             Ok(key) => self.llm.complete(&messages, &[], key.as_deref()).await,
             Err(e) => Err(e),
         };
         drop(meter);
+        drop(model_call);
         let result = match result {
             Ok((response, usage)) => {
                 let (row, total_cost_usd_micros) = side_call_response(
@@ -3831,6 +3833,7 @@ impl Agent {
 
             self.check_inference_or_deny()?;
             let meter = self.meter_model_time();
+            let model_call = crate::activity::model_call(self.agent_id.as_deref());
             let started = std::time::Instant::now();
             let provider_key = self
                 .provider_key()
@@ -3846,6 +3849,7 @@ impl Agent {
                 .map_err(|e| self.fail_llm_request(&request_id, started, e))?;
             let latency_ms = started.elapsed().as_millis() as u64;
             drop(meter);
+            drop(model_call);
             let stop = self.llm.last_stop_reason();
             let stop_raw = self.llm.last_stop_reason_raw();
             let stop_raw_for_calls = stop_raw.clone();
@@ -4244,6 +4248,7 @@ impl Agent {
             self.check_inference_or_deny()?;
             // Spawn streaming in background, forward text deltas to caller
             let meter = self.meter_model_time();
+            let model_call = crate::activity::model_call(self.agent_id.as_deref());
             let started = std::time::Instant::now();
             let provider_key = self
                 .provider_key()
@@ -4286,6 +4291,7 @@ impl Agent {
             };
             let latency_ms = started.elapsed().as_millis() as u64;
             drop(meter);
+            drop(model_call);
             let stop = self.llm.last_stop_reason();
             let stop_raw = self.llm.last_stop_reason_raw();
             let stop_raw_for_calls = stop_raw.clone();
@@ -5186,6 +5192,7 @@ impl Agent {
         denials: &mut Vec<PermissionDenialContext>,
     ) -> Result<crate::tool::ToolResult, AgentError> {
         let denied_before = denials.len();
+        let _running = crate::activity::tool(self.agent_id.as_deref(), &call.name, &call.arguments);
         let result = self.execute_and_record_tool_inner(call, denials).await;
         self.last_turn_denials
             .extend(denials[denied_before..].iter().cloned());
@@ -5772,6 +5779,12 @@ impl Agent {
         &mut self,
         calls: &[&crate::conversation::ToolCallRequest],
     ) -> Result<Vec<crate::tool::ToolResult>, AgentError> {
+        // Each spawn call is a tool running for this agent until the
+        // whole fan-out returns.
+        let _running: Vec<_> = calls
+            .iter()
+            .map(|c| crate::activity::tool(self.agent_id.as_deref(), &c.name, &c.arguments))
+            .collect();
         // Phase A: sequential prepare. Each call that fails
         // validation gets an immediate error envelope; successful
         // ones go into the parallel-run batch.

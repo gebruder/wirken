@@ -20397,3 +20397,338 @@ mod chat_cancel {
         assert_eq!(count().await, 0, "the cancel left the container behind");
     }
 }
+
+// A read-only view of what each agent is doing: counters that rise
+// while a provider call or a tool is open and fall when it ends, by
+// whatever way it ends.
+mod activity_view {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wirken_audit::{SessionLog, SqliteSessionLog};
+    use wirken_gateway::agent_config::SubagentCeiling;
+    use wirken_gateway::permissions::PermissionTier;
+
+    use super::leak_detection::{Reply, llm, text, tool_call};
+    use crate::activity::{AgentActivity, snapshot, snapshot_all};
+    use crate::factory::{AgentFactory, AgentStaticConfig};
+    use crate::runtime::Agent;
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+
+    /// A chat-completions endpoint that reads each request and then
+    /// holds it until released. Replies are answered in order; a
+    /// `None` is held for good.
+    struct Held {
+        base_url: String,
+        reached: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    async fn held(script: Vec<Option<Reply>>) -> Held {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (seen, gate) = (reached.clone(), release.clone());
+        tokio::spawn(async move {
+            for step in script {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (seen, gate) = (seen.clone(), gate.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let length = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let Some(Reply::Message(message)) = step else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    gate.notified().await;
+                    let finish = if message.get("tool_calls").is_some() {
+                        "tool_calls"
+                    } else {
+                        "stop"
+                    };
+                    let body = serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "stub",
+                        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Held {
+            base_url: format!("http://{addr}/v1"),
+            reached,
+            release,
+        }
+    }
+
+    impl Held {
+        async fn reached(&self, n: usize) {
+            for _ in 0..500 {
+                if self.reached.load(Ordering::SeqCst) >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the stub was not reached {n} times");
+        }
+    }
+
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    async fn until_idle(agent_id: &str) {
+        until(&format!("{agent_id} did not go idle"), || {
+            snapshot(agent_id) == AgentActivity::default()
+        })
+        .await;
+    }
+
+    fn agent(tmp: &TempDir, id: &str, base_url: &str) -> Agent {
+        let log: Arc<dyn SessionLog> =
+            Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let mut agent = Agent::new_with_sandbox(
+            id.to_string(),
+            tmp.path().to_path_buf(),
+            llm(base_url),
+            Some("unused".into()),
+            None,
+            log,
+            SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            crate::tests::test_permissions(),
+        )
+        .unwrap();
+        agent.set_agent_id(id);
+        agent
+    }
+
+    #[tokio::test]
+    async fn a_model_call_is_open_while_the_provider_holds_it_and_closed_after() {
+        let tmp = TempDir::new().unwrap();
+        let stub = held(vec![Some(text("done"))]).await;
+        let mut agent = agent(&tmp, "act-model", &stub.base_url);
+        let turn = tokio::spawn(async move { agent.process_message("hi", "m1".into()).await });
+
+        stub.reached(1).await;
+        assert_eq!(
+            snapshot("act-model"),
+            AgentActivity {
+                model_calls_open: 1,
+                ..Default::default()
+            }
+        );
+        stub.release.notify_waiters();
+        turn.await.unwrap().unwrap();
+        assert_eq!(snapshot("act-model"), AgentActivity::default());
+    }
+
+    #[tokio::test]
+    async fn a_model_call_is_closed_when_the_turn_is_dropped_mid_call() {
+        let tmp = TempDir::new().unwrap();
+        let stub = held(vec![None, None]).await;
+        let mut plain = agent(&tmp, "act-cancel", &stub.base_url);
+        let turn = tokio::spawn(async move { plain.process_message("hi", "m1".into()).await });
+        stub.reached(1).await;
+        assert_eq!(snapshot("act-cancel").model_calls_open, 1);
+        turn.abort();
+        let _ = turn.await;
+        until_idle("act-cancel").await;
+
+        let mut streaming = agent(&tmp, "act-cancel-stream", &stub.base_url);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let turn = tokio::spawn(async move {
+            streaming
+                .process_message_stream("hi", "m2".into(), tx)
+                .await
+        });
+        stub.reached(2).await;
+        assert_eq!(snapshot("act-cancel-stream").model_calls_open, 1);
+        turn.abort();
+        let _ = turn.await;
+        until_idle("act-cancel-stream").await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_errors_is_not_left_running() {
+        let tmp = TempDir::new().unwrap();
+        let stub = held(vec![
+            Some(tool_call(
+                "c1",
+                "read_file",
+                serde_json::json!({"path": "missing.txt"}),
+            )),
+            Some(text("done")),
+        ])
+        .await;
+        let mut agent = agent(&tmp, "act-tool-err", &stub.base_url);
+        let turn = tokio::spawn(async move { agent.process_message("go", "m1".into()).await });
+        stub.reached(1).await;
+        stub.release.notify_waiters();
+        stub.reached(2).await;
+        stub.release.notify_waiters();
+        turn.await.unwrap().unwrap();
+        assert_eq!(snapshot("act-tool-err"), AgentActivity::default());
+    }
+
+    #[tokio::test]
+    async fn two_agents_do_not_share_counters() {
+        let tmp_a = TempDir::new().unwrap();
+        let tmp_b = TempDir::new().unwrap();
+        let stub_a = held(vec![None]).await;
+        let stub_b = held(vec![None]).await;
+        let mut a = agent(&tmp_a, "act-a", &stub_a.base_url);
+        let mut b = agent(&tmp_b, "act-b", &stub_b.base_url);
+        let ta = tokio::spawn(async move { a.process_message("hi", "m1".into()).await });
+        stub_a.reached(1).await;
+        assert_eq!(snapshot("act-a").model_calls_open, 1);
+        assert_eq!(snapshot("act-b"), AgentActivity::default());
+        let tb = tokio::spawn(async move { b.process_message("hi", "m1".into()).await });
+        stub_b.reached(1).await;
+        assert_eq!(snapshot("act-b").model_calls_open, 1);
+        ta.abort();
+        let _ = ta.await;
+        until_idle("act-a").await;
+        assert_eq!(snapshot("act-b").model_calls_open, 1);
+        let all = snapshot_all();
+        assert!(all.iter().any(|(id, _)| id == "act-b"));
+        assert!(all.iter().all(|(id, _)| id != "act-a"));
+        tb.abort();
+        let _ = tb.await;
+        until_idle("act-b").await;
+    }
+
+    #[tokio::test]
+    async fn a_sub_agents_calls_count_under_the_child_and_the_spawn_under_the_parent() {
+        let tmp = TempDir::new().unwrap();
+        let stub = held(vec![
+            Some(tool_call(
+                "s1",
+                crate::runtime::SPAWN_SUBAGENT_TOOL,
+                serde_json::json!({"agent_id": "act-child", "prompt": "look"}),
+            )),
+            None,
+        ])
+        .await;
+        let log: Arc<dyn SessionLog> =
+            Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let config = |id: &str, children: BTreeMap<String, SubagentCeiling>| AgentStaticConfig {
+            agent_id: id.to_string(),
+            workspace: tmp.path().to_path_buf(),
+            llm_config: llm(&stub.base_url),
+            channel_overrides: HashMap::new(),
+            api_key: Some("unused".into()),
+            api_key_credential: None,
+            skills: Vec::new(),
+            mcp_client: None,
+            identity: None,
+            allowed_subagents: children,
+            sandbox: Default::default(),
+            extra_interceptors: vec![],
+            zirkel_db_path: None,
+            plan_token_source: None,
+            channel_egress: Default::default(),
+        };
+        let ceiling = SubagentCeiling {
+            tool_allowlist: vec![],
+            max_permission_tier: PermissionTier::Tier1,
+            max_rounds: 1,
+            max_runtime_secs: 30,
+        };
+        let factory = AgentFactory::new(
+            HashMap::from([
+                (
+                    "act-parent".to_string(),
+                    config(
+                        "act-parent",
+                        BTreeMap::from([("act-child".to_string(), ceiling)]),
+                    ),
+                ),
+                (
+                    "act-child".to_string(),
+                    config("act-child", BTreeMap::new()),
+                ),
+            ]),
+            log,
+            crate::tests::test_permissions(),
+        );
+        let parent = factory.wake("act-parent", "act-parent/test/c1").unwrap();
+        let turn = tokio::spawn(async move {
+            parent
+                .lock()
+                .await
+                .process_message("ask the child", "m1".into())
+                .await
+        });
+
+        stub.reached(1).await;
+        stub.release.notify_waiters();
+        stub.reached(2).await;
+        assert_eq!(
+            snapshot("act-child"),
+            AgentActivity {
+                model_calls_open: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            snapshot("act-parent"),
+            AgentActivity {
+                model_calls_open: 0,
+                tools_running: 1,
+                tool_name: Some(crate::runtime::SPAWN_SUBAGENT_TOOL.into()),
+                tool_detail: None,
+            }
+        );
+        turn.abort();
+        let _ = turn.await;
+        until_idle("act-child").await;
+        until_idle("act-parent").await;
+    }
+}
