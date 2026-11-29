@@ -640,14 +640,15 @@ mod turn_tools {
         /// and this is a sync method; both callers already hold the
         /// result.
         pub(crate) fn assemble(agent: &Agent, mcp_defs: Vec<crate::tool::ToolDef>) -> Self {
+            // Expose `spawn_subagent` to the LLM only when the agent has
+            // at least one allowed child. Empty allowed_subagents =
+            // never offer the tool.
+            let may_spawn =
+                !agent.allowed_subagents.is_empty() && agent.subagent_depth < MAX_SUBAGENT_DEPTH;
             let mut tool_defs = if agent.llm.config().tools_enabled {
                 let mut defs = agent.tools.definitions();
                 defs.extend(mcp_defs);
-                // Expose `spawn_subagent` to the LLM only when the
-                // agent has at least one allowed child.
-                // Empty allowed_subagents = never offer the tool.
-                if !agent.allowed_subagents.is_empty() && agent.subagent_depth < MAX_SUBAGENT_DEPTH
-                {
+                if may_spawn {
                     defs.push(spawn_subagent_tool_def());
                 }
                 // Phase tools are discoverable only when a loaded
@@ -689,11 +690,16 @@ mod turn_tools {
             // call time and `tools_hash` could not match. Offering a tool
             // that is already decided against is its own small lie to the
             // model; running the filter here removes both problems.
-            tool_defs.retain(|d| {
-                matches!(
-                    agent.effective_permissions.gate_tool(&d.name),
-                    crate::skill_perms::GateDecision::Allow
-                )
+            //
+            // No skill lists `spawn_subagent`: the operator's
+            // `allow-subagent` entry is its grant, so the skills' profile
+            // does not drop it. A phase that denies it still does.
+            tool_defs.retain(|d| match agent.effective_permissions.gate_tool(&d.name) {
+                crate::skill_perms::GateDecision::Allow => true,
+                crate::skill_perms::GateDecision::DeniedByProfile => {
+                    may_spawn && d.name == SPAWN_SUBAGENT_TOOL
+                }
+                _ => false,
             });
             // Stable tool def ordering: the tool block is
             // byte-identical across turns, which is what the

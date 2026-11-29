@@ -125,6 +125,12 @@ wirken agents allow-subagent parent child \
     --tools "read_file,web_search" --max-tier tier1 --max-rounds 5 --max-runtime 30
 ```
 
+A parent is offered `spawn_subagent` when it has at least one allowed child
+and is not already at the depth cap. The `allow-subagent` entry is the grant:
+a skill's `tools.allow` does not need to list the tool, and the skills a parent
+loads do not take it away. A skill phase that denies it does. The child's own
+tools stay bounded by its ceiling.
+
 The number of `spawn_subagent` calls one model round may fan out is limited
 per parent, 8 by default. It is set with `wirken agents set <PARENT>
 --max-spawns-per-round N` and takes effect at the next start of `wirken run`.

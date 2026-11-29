@@ -11132,6 +11132,119 @@ mod openai_compat_stub {
         stub.await.unwrap();
     }
 
+    /// An agent with a skill loaded and an allowed child is offered
+    /// `spawn_subagent` in the request the provider receives. The
+    /// operator's `allow-subagent` entry is the grant; the skill's
+    /// profile still bounds every other tool.
+    #[tokio::test]
+    async fn an_agent_with_skills_and_an_allowed_child_is_offered_spawn_subagent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let length = text[..at]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= at + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let body = "{\"message\":{\"role\":\"assistant\",\"content\":\"Nothing to delegate.\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":10,\"eval_count\":3}\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{body}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log = std::sync::Arc::new(
+            wirken_audit::SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap(),
+        );
+        let mut config = LlmConfig::ollama("stub");
+        config.base_url = format!("http://{addr}/v1");
+        let mut agent = crate::runtime::Agent::new(
+            "parent".into(),
+            tmp.path().to_path_buf(),
+            config,
+            None,
+            None,
+            log as std::sync::Arc<dyn wirken_audit::SessionLog>,
+            crate::tests::test_permissions(),
+        )
+        .unwrap();
+        let profile = crate::skill_perms::parse_block(
+            "tools:\n  allow: [read_file]\ninference:\n  allow: [\"*\"]\n",
+            tmp.path(),
+            None,
+            None,
+        )
+        .unwrap();
+        agent
+            .attach_skills(vec![crate::skill::Skill {
+                name: "reader".into(),
+                description: "reads".into(),
+                required_bins: vec![],
+                body: "Read.".into(),
+                path: tmp.path().join("SKILL.md"),
+                available: true,
+                permissions: profile,
+                disable_model_invocation: false,
+                orchestrator_only: false,
+                signature: crate::skill::LoadedSignature::Unsigned,
+            }])
+            .unwrap();
+        let mut ceilings = std::collections::BTreeMap::new();
+        ceilings.insert(
+            "scout".to_string(),
+            wirken_gateway::agent_config::SubagentCeiling {
+                tool_allowlist: vec![],
+                max_permission_tier: wirken_gateway::permissions::PermissionTier::Tier1,
+                max_rounds: 3,
+                max_runtime_secs: 30,
+            },
+        );
+        agent.attach_subagent_ceilings(ceilings);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        agent
+            .process_message_stream("ask scout", "msg-1".into(), tx)
+            .await
+            .expect("the turn ends with a reply");
+        let request = stub.await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let offered: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools in the request")
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(offered.contains(&"spawn_subagent"), "{offered:?}");
+        assert!(offered.contains(&"read_file"), "{offered:?}");
+        assert!(
+            !offered.contains(&"exec"),
+            "the skill's profile still bounds the other tools: {offered:?}"
+        );
+    }
+
     /// A streamed ollama turn goes to ollama's own `/api/chat`, which
     /// honors `num_ctx`, not its OpenAI bridge, which drops it and runs
     /// the model at 4096 tokens: there a thinking model fills the window

@@ -217,6 +217,10 @@ tagged.
 
 ### Fixed
 
+- An agent with skills loaded is offered `spawn_subagent` when it has an allowed
+  child: the `wirken agents allow-subagent` entry is the grant, and the skills'
+  profile no longer drops the tool. A skill phase that denies it still does
+  (`an_agent_with_skills_and_an_allowed_child_is_offered_spawn_subagent`).
 - A compaction the model summarises writes two rows; WebChat keeps the trim's
   count of dropped messages and says the model summarised them, in This chat
   and in the turn's steps (`a_summarised_compaction_keeps_the_trims_counts`).
