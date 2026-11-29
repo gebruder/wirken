@@ -184,13 +184,16 @@ The prompt arrives as a card in the web UI. Its fields:
   "tool_name": "read_imported_chat",
   "action_key": "imported_chat:src-e1f37ece-6edf-429f-bd24-2bd360cb7b24",
   "requested_tier": "tier3",
-  "triggering_agent": "default/webchat/webchat-default",
+  "triggering_agent": "default",
   "trigger_message": "look through my imported archive"
 }
 ```
 
-`action_key` names what you are being asked about. `trigger_message` is
-the message of yours that led the agent here. The card carries Approve
+`action_key` names what you are being asked about. `triggering_agent` is
+the id of the agent asking. `trigger_message` is the message of yours that
+led the agent here. A pending card listed by `GET /api/approvals` carries
+the same `triggering_agent`, and its `agent_id` holds the session id
+(`default/webchat/<conversation>`). The card carries Approve
 and Deny, and a box for a reason recorded on a denial.
 
 A search can be scoped to one source or run across every source you
