@@ -217,6 +217,8 @@ tagged.
 
 ### Fixed
 
+- WebChat's archive views count in the singular for one: "1 message",
+  "1 conversation", "1 project" (`archive_counts_are_singular_for_one`).
 - WebChat marks an archive's rail row only while the archive is on screen, as
   it does a chat's (`the_archive_row_is_marked_only_while_its_archive_is_on_screen`).
 - A WebChat decision line says "you" when this browser's login decided, as

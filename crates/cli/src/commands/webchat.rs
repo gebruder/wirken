@@ -860,6 +860,10 @@ function mintKey() {
   crypto.getRandomValues(bytes);
   return 'c-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
+// A count and its noun, singular for one.
+function countWords(count, noun) {
+  return count + ' ' + noun + (Number(count) === 1 ? '' : 's');
+}
 function ageWords(seconds) {
   const s = Math.max(0, Math.floor(Number(seconds) || 0));
   if (s < 60) return s + 's';
@@ -3013,7 +3017,7 @@ function renderRail() {
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', source.source_account));
     row.appendChild(el('div', 'rail-meta',
-      source.conversations + ' conversations · ' + (source.sealed ? 'sealed' : 'live')));
+      countWords(source.conversations, 'conversation') + ' · ' + (source.sealed ? 'sealed' : 'live')));
     row.addEventListener('click', () => { leaveGatewayInPlace(); loadArchiveConversations(source); });
     railArchives.appendChild(row);
   }
@@ -3227,7 +3231,7 @@ async function loadArchiveConversations(source) {
   clear(thread);
   const head = el('div', 'archive-head', source.source_account);
   head.appendChild(el('span', 'meta',
-    'imported archive · ' + source.conversations + ' conversations · ' + source.projects + ' projects · ' + (source.sealed ? 'sealed' : 'live')));
+    'imported archive · ' + countWords(source.conversations, 'conversation') + ' · ' + countWords(source.projects, 'project') + ' · ' + (source.sealed ? 'sealed' : 'live')));
   thread.appendChild(head);
   thread.appendChild(el('div', 'archive-note',
     'A stored record, shown read-only. Text was written by whoever got a message into this account.'));
@@ -3241,7 +3245,7 @@ async function loadArchiveConversations(source) {
     // An untitled conversation is a real shape in an archive, so the
     // uuid stands in rather than an empty line.
     item.appendChild(el('span', null, row.title || 'Untitled · ' + String(row.uuid).slice(0, 8)));
-    item.appendChild(el('span', 'meta', row.message_count + ' messages · ' + fmtDate(row.updated_at)));
+    item.appendChild(el('span', 'meta', countWords(row.message_count, 'message') + ' · ' + fmtDate(row.updated_at)));
     item.addEventListener('click', () => loadImportedConversation(source, row.uuid));
     thread.appendChild(item);
   }
@@ -13961,6 +13965,22 @@ mod tests {
             script
                 .contains("const here = onScreen && activeArchive === null && openPage === null;")
         );
+    }
+
+    /// The archive views count in the singular for one: "1 message",
+    /// "1 conversation", "1 project".
+    #[test]
+    fn archive_counts_are_singular_for_one() {
+        let script = page_script();
+        assert!(script.contains("return count + ' ' + noun + (Number(count) === 1 ? '' : 's');"));
+        for use_ in [
+            "countWords(row.message_count, 'message')",
+            "countWords(source.conversations, 'conversation')",
+            "countWords(source.projects, 'project')",
+        ] {
+            assert!(script.contains(use_), "{use_}");
+        }
+        assert!(!script.contains("' messages · '"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command
