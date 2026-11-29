@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 
 use wirken_audit::{
-    INBOUND_SENDERS_SESSION, OPERATOR_SENDERS_SESSION, SessionEvent, SessionId, SessionLog as _,
+    INBOUND_SENDERS_SESSION, OPERATOR_SENDERS_SESSION, SessionEvent, SessionId, SessionLog,
     SqliteSessionLog, TrustLevel,
 };
 use wirken_gateway::sender_registry::{SenderRegistry, validate_channel, validate_id};
@@ -189,14 +189,24 @@ pub fn list(channel: Option<&str>) -> Result<()> {
 /// Rows read per step when walking the lane back from its end.
 const PAGE: u64 = 512;
 
-/// Print recent refusal rows, newest first.
-pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
-    refuse_inside_exec("refused")?;
-    if let Some(c) = channel {
-        validate_channel(c).map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
-    let cfg = config();
-    let log = SqliteSessionLog::open(&cfg.audit_db_path()).context("Failed to open session log")?;
+/// One refusal row off the `gateway-inbound` lane.
+pub(crate) struct Refused {
+    pub ts: wirken_time::Timestamp,
+    pub channel: String,
+    pub sender_id: String,
+    pub conversation_id: String,
+    pub reason: wirken_audit::InboundRefusalReason,
+    pub suppressed: u64,
+}
+
+/// The newest `limit` refusal rows, newest first, on `channel` or on
+/// every channel. Read the same way by `wirken senders refused` and the
+/// webchat page.
+pub(crate) fn refused_rows(
+    log: &dyn SessionLog,
+    channel: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Refused>> {
     let handle = log.handle_for(SessionId::new(INBOUND_SENDERS_SESSION.to_string()));
     let mut found = Vec::new();
     let mut end = log.last_index(&handle)?.map_or(0, |last| last + 1);
@@ -213,14 +223,14 @@ pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
             } = row.event
                 && channel.is_none_or(|c| c == row_channel)
             {
-                found.push((
-                    row.ts,
-                    row_channel,
+                found.push(Refused {
+                    ts: row.ts,
+                    channel: row_channel,
                     sender_id,
                     conversation_id,
                     reason,
                     suppressed,
-                ));
+                });
                 if found.len() == limit {
                     break;
                 }
@@ -228,6 +238,18 @@ pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
         }
         end = start;
     }
+    Ok(found)
+}
+
+/// Print recent refusal rows, newest first.
+pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
+    refuse_inside_exec("refused")?;
+    if let Some(c) = channel {
+        validate_channel(c).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let cfg = config();
+    let log = SqliteSessionLog::open(&cfg.audit_db_path()).context("Failed to open session log")?;
+    let found = refused_rows(&log, channel, limit)?;
     if found.is_empty() {
         println!("No refused inbound messages recorded.");
         return Ok(());
@@ -236,18 +258,15 @@ pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
         "{:<20}  {:<12}  {:<28}  {:<28}  {:<20}  SUPPRESSED",
         "TIME", "CHANNEL", "SENDER", "CONVERSATION", "REASON"
     );
-    for (ts, channel, sender, conversation, reason, suppressed) in found {
-        let reason = match reason {
-            wirken_audit::InboundRefusalReason::NotAllowed => "not_allowed",
-            wirken_audit::InboundRefusalReason::AllowlistUnreadable => "allowlist_unreadable",
-        };
+    for r in found {
         println!(
-            "{:<20}  {:<12}  {:<28}  {:<28}  {:<20}  {suppressed}",
-            ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            channel,
-            sender,
-            conversation,
-            reason
+            "{:<20}  {:<12}  {:<28}  {:<28}  {:<20}  {}",
+            r.ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            r.channel,
+            r.sender_id,
+            r.conversation_id,
+            reason_word(&r.reason),
+            r.suppressed
         );
     }
     println!(
@@ -255,4 +274,12 @@ pub fn refused(channel: Option<&str>, limit: usize) -> Result<()> {
          conversation with `wirken senders add <channel> <conversation> --group`."
     );
     Ok(())
+}
+
+/// A refusal's reason as `refused` prints it.
+pub(crate) fn reason_word(reason: &wirken_audit::InboundRefusalReason) -> &'static str {
+    match reason {
+        wirken_audit::InboundRefusalReason::NotAllowed => "not_allowed",
+        wirken_audit::InboundRefusalReason::AllowlistUnreadable => "allowlist_unreadable",
+    }
 }

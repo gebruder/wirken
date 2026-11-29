@@ -80,6 +80,10 @@ tagged.
   of the turn line's strings
   (`marks_carry_the_state_and_the_rail_lists_the_agents`,
   `the_working_line_is_the_mark_and_what_the_agent_does`).
+- WebChat's `GET /api/senders/refused` lists the newest 20 inbound messages
+  the gateway refused, newest first, read off the `gateway-inbound` lane as
+  `wirken senders refused` reads it. It admits nobody
+  (`the_refused_senders_route_reads_the_inbound_lane`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.

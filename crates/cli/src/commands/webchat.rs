@@ -4136,6 +4136,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("POST", "/api/stop") => route_stop(req, shared, &caller),
         ("GET", "/api/agents") => route_agents(req, shared).await,
         ("GET", "/api/activity") => route_activity(req, shared),
+        ("GET", "/api/senders/refused") => route_refused_senders(req, shared),
         ("POST", path) if path.starts_with("/api/approvals/") => {
             match parse_approval_path(req.first_line) {
                 Some(request_id) => route_decision(req, shared, request_id, &caller).await,
@@ -5141,6 +5142,45 @@ fn route_activity(req: &Request<'_>, shared: &Shared) -> Response {
         &serde_json::to_string(&json!({ "agents": agents })).unwrap_or_else(|_| "{}".into()),
     ))
 }
+
+/// `GET /api/senders/refused`: the newest inbound messages the gateway
+/// refused, newest first, read off the `gateway-inbound` lane as
+/// `wirken senders refused` reads it. Read-only: the page admits
+/// nobody; it shows the command that does.
+fn route_refused_senders(req: &Request<'_>, shared: &Shared) -> Response {
+    use serde_json::{Value, json};
+    if let Some(resp) = api_preflight(req.raw, shared.port, false) {
+        return Response::Complete(resp);
+    }
+    let log = shared.factory.session_log();
+    let senders: Vec<Value> = match super::senders::refused_rows(log.as_ref(), None, REFUSED_SHOWN)
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "at": r.ts.to_rfc3339(),
+                    "channel": r.channel,
+                    "sender_id": r.sender_id,
+                    "conversation_id": r.conversation_id,
+                    "reason": super::senders::reason_word(&r.reason),
+                    "suppressed": r.suppressed,
+                })
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("refused senders not read: {e}");
+            return Response::Complete(json_unavailable(r#"{"error":"refused senders not read"}"#));
+        }
+    };
+    Response::Complete(json_ok(
+        &serde_json::to_string(&json!({ "senders": senders })).unwrap_or_else(|_| "{}".into()),
+    ))
+}
+
+/// How many refusal rows the page reads, as `wirken senders refused`
+/// shows by default.
+const REFUSED_SHOWN: usize = 20;
 
 /// The tool counts of an agent, kept from the last capabilities answer
 /// that carried its tools, so the Agents page can show them without
@@ -13106,6 +13146,46 @@ mod tests {
         perms.lock().unwrap().stop_agent("default", "test").unwrap();
         let resp = routes.call(&request("GET /api/activity", "")).await;
         assert_eq!(answered(&resp).1["agents"][0]["stopped"], true);
+    }
+
+    /// The refused-senders route reads the `gateway-inbound` lane as
+    /// `wirken senders refused` does, newest first, and admits nobody.
+    #[tokio::test]
+    async fn the_refused_senders_route_reads_the_inbound_lane() {
+        let routes = Routes::open();
+        let log = routes.shared.factory.session_log();
+        let lane = log.handle_for(SessionId::new(
+            wirken_audit::INBOUND_SENDERS_SESSION.to_string(),
+        ));
+        for sender in ["+493023125417", "+491701234567"] {
+            log.append(
+                &lane,
+                wirken_audit::TrustLevel::System,
+                wirken_audit::SessionEvent::InboundSenderRefused {
+                    channel: "signal".into(),
+                    adapter_id: "signal-1".into(),
+                    sender_id: sender.into(),
+                    conversation_id: sender.into(),
+                    reason: wirken_audit::InboundRefusalReason::NotAllowed,
+                    suppressed: 0,
+                    suppressed_on_lane: 0,
+                },
+            )
+            .unwrap();
+        }
+        let resp = routes.call(&request("GET /api/senders/refused", "")).await;
+        let (head, body) = answered(&resp);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let senders = body["senders"].as_array().unwrap();
+        assert_eq!(senders.len(), 2);
+        assert_eq!(senders[0]["sender_id"], "+491701234567", "newest first");
+        assert_eq!(senders[0]["channel"], "signal");
+        assert_eq!(senders[0]["reason"], "not_allowed");
+        assert!(senders[0]["at"].is_string());
+        let resp = routes
+            .call(&request("POST /api/senders/refused", "{}"))
+            .await;
+        assert!(!answered(&resp).0.starts_with("HTTP/1.1 200"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command
