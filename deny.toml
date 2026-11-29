@@ -107,6 +107,12 @@ ignore = [
     # (crates/time). Each of the five crates above has chrono in its public
     # API and no release without it.
     { id = "RUSTSEC-2026-0543", reason = "Unmaintained advisory, not a known vulnerability. The workspace's own code uses jiff; chrono remains through cron 0.17, feed-rs 3, oauth2 5, serenity 0.12 and teloxide-core 0.13, which take or return its types, and in wirken-gateway's cron.rs at the cron crate's boundary. Revisit when those crates release without chrono, or if a vulnerability is reported against chrono." },
+    # curve25519-dalek 4.1.3, reached only by:
+    #   ed25519-dalek 2.2.0 -> tinfoil v0.1.1 (git) -> wirken-agent
+    # Added 2026-11-29. The 5.x copy under the workspace's own signing keys
+    # (ed25519-dalek 3.0.0) is on 5.1.0, past the advisory, and [bans] below
+    # refuses any 5.x before 5.1.0, so this entry can only excuse this copy.
+    { id = "RUSTSEC-2026-0620", reason = "Scalar multiplication on the AVX-512 backend could give wrong results for an attacker-chosen point. On 4.1.3 that backend is selected only on a nightly compiler with avx512ifma and avx512vl at run time; Wirken builds on stable, so the serial or AVX2 backend runs here. No 4.x release has the fix, which starts at 5.1.0. Revisit when tinfoil moves to ed25519-dalek 3." },
 ]
 
 [licenses]
@@ -139,6 +145,12 @@ exceptions = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+deny = [
+    # RUSTSEC-2026-0620 is fixed from 5.1.0. Its [advisories] entry excuses
+    # the 4.1.3 copy under tinfoil only; a 5.x before the fix is refused here
+    # whatever path brings it.
+    { crate = "curve25519-dalek@>=5.0.0, <5.1.0", reason = "RUSTSEC-2026-0620: fixed from 5.1.0" },
+]
 
 [sources]
 unknown-registry = "deny"
