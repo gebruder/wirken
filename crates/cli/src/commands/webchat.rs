@@ -2074,9 +2074,10 @@ let liveAssistant = null;
 let liveReceived = '';
 let lastSeq = -1;
 let recordSummary = null;
-// The share of its window the chat holds now, as the gateway reports
-// it: the prompt of the newest model reply against the agent's budget.
-// null where either is not reported.
+// How near the chat is to compaction, as the gateway reports it: the
+// prompt of the newest model reply against the compaction budget, 80%
+// of the model's window. At 100% the oldest turns are compacted. null
+// where either is not reported.
 function contextUse() {
   const r = recordSummary;
   if (!r || !isSet(r.context_tokens) || !isSet(r.context_budget) || !(r.context_budget > 0)) return null;
@@ -2085,7 +2086,7 @@ function contextUse() {
 function renderContextUse() {
   const use = contextUse();
   clear(contextUseNode);
-  if (use) setText(contextUseNode, use.percent + '% of context');
+  if (use) setText(contextUseNode, use.percent + '% of compaction budget');
   else contextUseNode.appendChild(unknownNode('context unknown'));
 }
 let eventsTimer = null;
@@ -2642,7 +2643,8 @@ function renderRecord() {
     kvRow(grid, 'this session', unknownNode());
   }
   kvRow(grid, 'context now', contextUse()
-    ? el('span', null, contextUse().percent + '% · ' + (r.context_tokens / 1000).toFixed(1) + 'k of ' + (r.context_budget / 1000).toFixed(1) + 'k')
+    ? el('span', null, contextUse().percent + '% of the compaction budget · ' + (r.context_tokens / 1000).toFixed(1) + 'k of ' +
+      (r.context_budget / 1000).toFixed(1) + 'k tokens · compacts at 100%')
     : unknownNode());
   const grants = chatGrants();
   if (grants.length) {
@@ -13626,7 +13628,16 @@ mod tests {
         assert!(script.contains(
             "return { percent: Math.round((100 * r.context_tokens) / r.context_budget) };"
         ));
-        assert!(script.contains("if (use) setText(contextUseNode, use.percent + '% of context');"));
+        assert!(
+            script.contains(
+                "if (use) setText(contextUseNode, use.percent + '% of compaction budget');"
+            )
+        );
+        assert!(script.contains("'k tokens · compacts at 100%'"));
+        assert!(
+            !script.contains("'% of context'"),
+            "the figure is not a share of the window"
+        );
         assert_eq!(
             script
                 .matches("  recordSummary = page;\n  renderGrantsBar();\n  renderContextUse();")
