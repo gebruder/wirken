@@ -221,6 +221,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     --muted: #a4a6b4;
     --line: rgba(236,237,241,.12);
     --accent: #a99df2;
+    --on-accent: #14131c;
     --accent-soft: rgba(169,157,242,.16);
     --bubble: #262733;
     --danger: #f0a8a3;
@@ -242,6 +243,7 @@ const HTML: &str = r#"<!DOCTYPE html>
       --muted: #5c5f6e;
       --line: rgba(23,24,29,.13);
       --accent: #5b4bc4;
+      --on-accent: #ffffff;
       --accent-soft: rgba(91,75,196,.11);
       --bubble: #e9e6f8;
       --danger: #b3261e;
@@ -462,6 +464,13 @@ const HTML: &str = r#"<!DOCTYPE html>
   /* Approval card: the one loud element. */
   .approval { align-self: flex-start; max-width: 82%; width: 100%; border-radius: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--accent), 0 8px 24px var(--shadow); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
   .approval-head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
+  .approval-msg { font-size: 14px; line-height: 1.45; }
+  .approval-what { font-family: var(--mono); font-size: 13px; background: var(--sunk); padding: 6px 10px; border-radius: 6px; overflow-wrap: anywhere; }
+  .approval-facts { font-size: 12.5px; color: var(--muted); }
+  .approval-fold summary { cursor: pointer; font-size: 12.5px; color: var(--muted); text-decoration: underline var(--fg-4); text-underline-offset: 3px; }
+  .approval-fold[open] summary { margin-bottom: 8px; }
+  .approval-fold .approval-lines, .approval-fold .approval-reason { margin-top: 8px; }
+  .approval-queue { font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 8px; }
   .approval-sentence { font-size: 12.5px; line-height: 1.45; color: var(--muted); flex: 1 1 320px; }
   .approval-age { font-size: 11.5px; color: var(--muted); white-space: nowrap; margin-left: auto; }
   .approval-note { font-size: 11.5px; color: var(--muted); }
@@ -483,7 +492,8 @@ const HTML: &str = r#"<!DOCTYPE html>
   .btn:hover { background: var(--fill); }
   .btn:disabled { opacity: .5; cursor: default; }
   .btn-deny { border-color: var(--muted); color: var(--fg); font-weight: 500; }
-  .btn-primary { border-color: var(--accent); color: var(--accent); }
+  .btn-primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 500; }
+  .btn-primary:hover { background: var(--accent); filter: brightness(1.08); }
   .decision { align-self: flex-start; font-size: 12.5px; color: var(--muted); padding: 4px 0; }
   .decision .glyph { display: inline-block; width: 14px; text-align: center; color: var(--accent); }
 
@@ -974,7 +984,7 @@ function tierLabel(tier) {
 }
 function approvalSentence(ev) {
   const key = String(ev.action_key || '');
-  const tail = ' Nothing runs until you decide.';
+  const tail = '';
   if (key.startsWith('shell:')) {
     return (ev.requested_tier === 'tier2'
       ? 'Read-only shell command with no live grant.'
@@ -994,6 +1004,44 @@ function approvalSentence(ev) {
   return String(ev.tool_name || 'This tool') + ' needs approval.' + tail;
 }
 
+// What the agent wants, in one phrase per action family: the families
+// the card has a sentence for.
+function approvalWants(ev) {
+  const key = String(ev.action_key || '');
+  if (key.startsWith('shell:')) return 'run a command';
+  if (key.startsWith('mcp:')) return 'call an MCP tool';
+  if (key.startsWith('imported_')) return 'read an imported archive';
+  if (key.startsWith('cross_channel_memory:')) return 'read another channel’s memory';
+  if (key.startsWith('file:')) return 'reach a file outside the workspace';
+  if (ev.tool_name === 'sandbox_egress') return 'reach the network from the sandbox';
+  return 'use ' + String(ev.tool_name || 'a tool');
+}
+// What runs, as the call names it: the command for a shell call, else
+// the arguments as sent. Nothing when the action key is the whole ask.
+function approvalWhat(ev) {
+  if (!ev.arguments) return null;
+  try {
+    const a = JSON.parse(ev.arguments);
+    if (a && typeof a.command === 'string') return a.command;
+  } catch (e) { /* not JSON: shown as sent */ }
+  return ev.arguments;
+}
+// Facts the gateway established: read-only only for shell exec on the
+// inspection allowlist running in the sandbox, where it runs, and the
+// network it has as configured.
+function approvalFacts(ev) {
+  const facts = [];
+  const key = String(ev.action_key || '');
+  const sandboxed = ev.exec_runtime === 'docker' || ev.exec_runtime === 'gvisor';
+  if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');
+  if (sandboxed) facts.push('in the sandbox');
+  else if (ev.exec_runtime === 'host') facts.push('on this host, no container');
+  if (ev.exec_runtime) {
+    const egress = status && status.egress ? status.egress.mode : null;
+    if (egress) facts.push(egress === 'none' ? 'no network' : 'egress: ' + egress);
+  }
+  return facts;
+}
 // The runtime the gateway named, in words. The gateway decides it from
 // the agent's sandbox mode; this only names what it was told, and shows
 // a value it does not know as sent.
@@ -1037,27 +1085,62 @@ function approvalCardLines(ev) {
   return lines.map(([label, value, claim]) => ({ label, value: oneLine(value), claim: claim === true }));
 }
 
+// A second request waits under the card as one line; cards are decided
+// one at a time.
+function renderApprovalQueueLine() {
+  if (!approvalCurrent) return;
+  const card = document.getElementById('approval-' + approvalCurrent.request_id);
+  if (!card) return;
+  const line = card.querySelector('.approval-queue');
+  line.hidden = approvalQueue.length === 0;
+  setText(line, approvalQueue.length + ' more waiting');
+}
 function renderApproval(ev) {
-  if (approvalCurrent) { approvalQueue.push(ev); return; }
+  if (approvalCurrent) { approvalQueue.push(ev); renderApprovalQueueLine(); return; }
   approvalCurrent = ev;
   const askedAt = askedAtFor(ev.request_id, ev.age_seconds);
+  // Counted down only from the deadline the gate sent: the event's
+  // seconds left when it was sent, or the queue's on a restored card.
+  const deadline = deadlineFor(ev.request_id, isSet(ev.remaining_seconds) ? ev.remaining_seconds : ev.timeout_secs);
+  const agent = String(ev.triggering_agent || AGENT_ID);
   const card = el('div', 'approval');
   card.id = 'approval-' + ev.request_id;
   card.setAttribute('role', 'group');
   card.setAttribute('aria-label', 'Approval required');
 
-  const head = el('div', 'approval-head');
-  head.appendChild(el('span', 'chip chip-outline', tierLabel(ev.requested_tier)));
-  head.appendChild(el('span', 'approval-sentence', approvalSentence(ev)));
-  const age = el('span', 'approval-age', askedWords(askedAt));
-  head.appendChild(age);
-  card.appendChild(head);
+  // What the agent wants, what runs, and what the gateway established.
+  const msg = el('div', 'approval-msg');
+  msg.appendChild(el('strong', null, agent));
+  msg.appendChild(document.createTextNode(' wants to ' + approvalWants(ev)));
+  card.appendChild(msg);
+  const what = approvalWhat(ev);
+  if (what !== null) card.appendChild(el('div', 'approval-what', oneLine(what)));
+  const facts = approvalFacts(ev);
+  if (facts.length) card.appendChild(el('div', 'approval-facts', facts.join(' · ')));
 
+  const actions = el('div', 'approval-actions');
+  const approveBtn = el('button', 'btn btn-primary', 'Allow');
+  approveBtn.type = 'button';
+  const denyBtn = el('button', 'btn btn-deny', 'Deny');
+  denyBtn.type = 'button';
+  actions.appendChild(approveBtn);
+  actions.appendChild(denyBtn);
+  card.appendChild(actions);
+  card.appendChild(el('div', 'approval-note', 'Nothing runs until you decide.'));
+  const time = el('div', 'approval-age');
+  const timeWords = () => (deadline !== null ? leftWords(deadline) + ', then it is denied · ' : '') + askedWords(askedAt);
+  setText(time, timeWords());
+  card.appendChild(time);
+
+  // Why it asks, and the rest of what the gateway knows about the call.
+  const fold = el('details', 'approval-fold');
+  fold.appendChild(el('summary', null, 'Why it asks, and what ' + agent + ' says about it'));
+  const why = el('div', 'approval-head');
+  why.appendChild(el('span', 'chip chip-outline', tierLabel(ev.requested_tier)));
+  why.appendChild(el('span', 'approval-sentence', approvalSentence(ev)));
+  fold.appendChild(why);
   // The event carries every field the card shows, so the card shows
-  // what is being approved on its first paint. It used to show the
-  // action key where the command belonged and swap in the command
-  // once the events poll had the call row, which meant the card could
-  // be decided on before the command it was about had arrived.
+  // what is being approved on its first paint, before the call row.
   const lines = el('div', 'approval-lines');
   for (const line of approvalCardLines(ev)) {
     const code = line.label === 'arguments' || line.label === 'action key';
@@ -1066,10 +1149,22 @@ function renderApproval(ev) {
     row.appendChild(el('span', 'approval-value', line.value));
     lines.appendChild(row);
   }
-  card.appendChild(lines);
+  fold.appendChild(lines);
+  const reasonLabel = el('label', 'sr-only', 'Reason (optional)');
+  reasonLabel.htmlFor = 'reason-' + ev.request_id;
+  const reason = el('textarea', 'input approval-reason');
+  reason.id = 'reason-' + ev.request_id;
+  reason.placeholder = 'Reason (optional)';
+  reason.rows = 1;
+  fold.appendChild(reasonLabel);
+  fold.appendChild(reason);
+  card.appendChild(fold);
+  const queued = el('div', 'approval-queue');
+  queued.hidden = true;
+  card.appendChild(queued);
+
   // The thread's own row for this call is marked as awaiting a
-  // decision when the poll reaches it. That is all the join is for
-  // now: the card no longer needs the chain to say what it is about.
+  // decision when the poll reaches it.
   const markRow = () => {
     const entry = pendingToolRowFor(ev.tool_name);
     if (!entry) return false;
@@ -1079,23 +1174,6 @@ function renderApproval(ev) {
   if (!markRow()) pollEvents().then(markRow);
   if (turnOpen && !eventsTimer) startEventPolling();
 
-  const reasonLabel = el('label', 'sr-only', 'Reason (optional)');
-  reasonLabel.htmlFor = 'reason-' + ev.request_id;
-  const reason = el('textarea', 'input approval-reason');
-  reason.id = 'reason-' + ev.request_id;
-  reason.placeholder = 'Reason (optional)';
-  reason.rows = 1;
-  card.appendChild(reasonLabel);
-  card.appendChild(reason);
-
-  const actions = el('div', 'approval-actions');
-  const denyBtn = el('button', 'btn btn-deny', 'Deny');
-  denyBtn.type = 'button';
-  const approveBtn = el('button', 'btn btn-primary', 'Approve once');
-  approveBtn.type = 'button';
-  actions.appendChild(denyBtn);
-  actions.appendChild(approveBtn);
-  card.appendChild(actions);
   thread.appendChild(card);
   scrollToEnd();
   setTurn('turn open · agent holding on your decision');
@@ -1103,7 +1181,7 @@ function renderApproval(ev) {
 
   const ticker = setInterval(() => {
     if (!card.isConnected) { clearInterval(ticker); return; }
-    setText(age, askedWords(askedAt));
+    setText(time, timeWords());
   }, 1000);
 
   const submit = async (decision) => {
@@ -1174,6 +1252,7 @@ function ackApproval(requestId, result) {
     approvalCurrent = null;
     if (approvalQueue.length > 0) {
       renderApproval(approvalQueue.shift());
+      renderApprovalQueueLine();
     } else if (turnOpen) {
       setTurn('turn open');
       lockComposer('Waiting for the agent…');
@@ -7184,6 +7263,86 @@ mod tests {
         );
     }
 
+    /// The card says what the agent wants in one phrase per family, what
+    /// runs and what the gateway established, with Allow and Deny and
+    /// "Nothing runs until you decide." under them. Read-only is said
+    /// only of an inspection shell command in the sandbox. Time left is
+    /// counted from the gate's deadline. The rest folds: request id,
+    /// action key, the tier chip, the arguments or the no-arguments
+    /// line, runs, runtime, in reply to, the model's claim and the
+    /// reason. A second request is one line under the card.
+    #[test]
+    fn the_card_says_what_the_agent_wants_and_folds_the_rest() {
+        let script = page_script();
+        let wants = script
+            .split_once("function approvalWants(ev) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        for phrase in [
+            "'run a command'",
+            "'call an MCP tool'",
+            "'read an imported archive'",
+            "'read another channel’s memory'",
+            "'reach a file outside the workspace'",
+            "'reach the network from the sandbox'",
+        ] {
+            assert!(wants.contains(phrase), "{phrase}");
+        }
+        assert!(script.contains(
+            "if (key.startsWith('shell:') && ev.requested_tier === 'tier2' && sandboxed) facts.push('Read-only');"
+        ));
+        let card = script
+            .split_once("function renderApproval(ev) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(card.contains(
+            "msg.appendChild(document.createTextNode(' wants to ' + approvalWants(ev)));"
+        ));
+        assert!(card.contains("el('button', 'btn btn-primary', 'Allow')"));
+        assert!(card.contains("el('button', 'btn btn-deny', 'Deny')"));
+        assert!(card.contains(
+            "card.appendChild(el('div', 'approval-note', 'Nothing runs until you decide.'));"
+        ));
+        assert!(card.contains(
+            "const deadline = deadlineFor(ev.request_id, isSet(ev.remaining_seconds) ? ev.remaining_seconds : ev.timeout_secs);"
+        ));
+        assert!(card.contains("leftWords(deadline) + ', then it is denied · '"));
+        assert!(card.contains("const fold = el('details', 'approval-fold');"));
+        assert!(card.contains(
+            "why.appendChild(el('span', 'chip chip-outline', tierLabel(ev.requested_tier)));"
+        ));
+        assert!(card.contains("for (const line of approvalCardLines(ev)) {"));
+        assert!(card.contains("fold.appendChild(reason);"));
+        assert!(card.contains(
+            "if (approvalCurrent) { approvalQueue.push(ev); renderApprovalQueueLine(); return; }"
+        ));
+        assert!(script.contains("setText(line, approvalQueue.length + ' more waiting');"));
+        let lines = script
+            .split_once("function approvalCardLines(ev) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        for label in [
+            "'request id'",
+            "'action key'",
+            "'arguments'",
+            "'runs'",
+            "'runtime'",
+            "'in reply to'",
+            "\"model's claim (unverified)\"",
+        ] {
+            assert!(lines.contains(label), "{label}");
+        }
+    }
+
     /// The Tier 2 chip and the Tier 2 shell sentence describe one fact,
     /// the absence of a live grant, and use one term for it. The chip's
     /// wording is the gate's own.
@@ -9604,7 +9763,7 @@ mod tests {
             1,
             "one formatter"
         );
-        assert!(script.contains("setText(age, askedWords(askedAt));"));
+        assert!(script.contains("setText(time, timeWords());"));
         assert!(script.contains(
             "setText(meta, askingWords(Number(row.dataset.deadline)) + (row.dataset.suffix || ''));"
         ));

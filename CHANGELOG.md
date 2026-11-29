@@ -94,6 +94,14 @@ tagged.
   (`the_header_carries_the_chip_and_opens_the_details`,
   `a_turn_is_summed_up_under_its_answer_and_opened_in_its_steps`,
   `the_status_names_the_login_that_asks`).
+- A WebChat approval card says what the agent wants in one phrase, what runs
+  and what the gateway established ("Read-only" only for an inspection shell
+  command in the sandbox), with Allow, Deny and "Nothing runs until you
+  decide." under them, and the time left before the gate denies it. The
+  request id, action key, tier, arguments, where it runs, the reply it came
+  from, the model's claim and the reason fold under one line. A second request
+  waits as "1 more waiting"
+  (`the_card_says_what_the_agent_wants_and_folds_the_rest`).
 
 ### Fixed
 
