@@ -2311,7 +2311,7 @@ function renderEvent(ev, live) {
     case 'permission_approved': {
       if (ev.scope !== 'session' && chatGrantCalls.delete(ev.action_key)) break;
       if (ev.scope === 'session') chatGrantCalls.add(ev.action_key);
-      const line = 'approved by ' + (ev.approved_by || 'unknown') + ' · ' + hhmm(new Date(ev.ts)) +
+      const line = 'approved by ' + actorWords(ev.approved_by) + ' · ' + hhmm(new Date(ev.ts)) +
         (ev.scope === 'session' ? ' · for this chat · ' + grantWords(ev.action_key) : '') + ' · recorded';
       settleDecision(ev.action_key, line, '✓', live);
       break;
@@ -2342,14 +2342,13 @@ function renderEvent(ev, live) {
       break;
     }
     case 'turn_cancelled': {
-      const who = ev.cancelled_by && ev.cancelled_by === viewerActor() ? 'you' : (ev.cancelled_by || 'unknown');
-      const line = 'stopped by ' + who + ' · ' + hhmm(new Date(ev.ts)) +
+      const line = 'stopped by ' + actorWords(ev.cancelled_by) + ' · ' + hhmm(new Date(ev.ts)) +
         (ev.approvals_denied ? ' · ' + ev.approvals_denied + (ev.approvals_denied === 1 ? ' approval' : ' approvals') + ' denied' : '') + ' · recorded';
       if (stopLine) { stopLine.replaceWith(addDecision(line, '○')); stopLine = null; } else addDecision(line, '○');
       break;
     }
     case 'session_grant_revoked':
-      addDecision('turned off for this chat · ' + grantWords(ev.action_key) + ' · by ' + (ev.revoked_by || 'unknown') + ' · recorded', '○');
+      addDecision('turned off for this chat · ' + grantWords(ev.action_key) + ' · by ' + actorWords(ev.revoked_by) + ' · recorded', '○');
       break;
     case 'permission_renewed':
       if (!live) addDecision('grant renewed · ' + ev.action_key + ' · until ' + fmtDate(ev.expires_at) + ' · recorded', '✓');
@@ -2441,8 +2440,22 @@ function turnFor(ev) {
   turn.rows.push(ev);
   return turn;
 }
+// This browser's login, as the gateway records its decisions. Read
+// once before the history is drawn, so a decision line can say "you".
+let viewerAtStart = null;
+async function loadViewer() {
+  try {
+    const res = await fetch('/api/status?a=' + encodeURIComponent(currentAgent()));
+    if (res.ok) viewerAtStart = ((await res.json()).viewer || {}).actor || null;
+  } catch (e) { /* the lines name the login until the status poll */ }
+}
 function viewerActor() {
-  return status && status.viewer ? status.viewer.actor : null;
+  return status && status.viewer ? status.viewer.actor : viewerAtStart;
+}
+// Who decided, as a line says it: "you" for this browser's login, any
+// other actor by name.
+function actorWords(actor) {
+  return actor && actor === viewerActor() ? 'you' : (actor || 'unknown');
 }
 // The time a turn took, from its first row to its last.
 function turnTime(turn) {
@@ -2466,11 +2479,10 @@ function renderTurnSummary(turn) {
   }
   const commands = calls.length > 0 && calls.every((c) => c.name === 'exec');
   const noun = commands ? (ran === 1 ? 'command' : 'commands') : (ran === 1 ? 'tool call' : 'tool calls');
-  const me = viewerActor();
   const approvers = [];
   for (const r of turn.rows) {
     if (r.kind !== 'permission_approved') continue;
-    const who = r.approved_by === me && me ? 'you' : (r.approved_by || 'unknown');
+    const who = actorWords(r.approved_by);
     if (!approvers.includes(who)) approvers.push(who);
   }
   const line = el('div', 'turn-summary');
@@ -2519,14 +2531,14 @@ function turnRowWords(ev) {
       return 'It proposed ' + n + (n === 1 ? ' call' : ' calls');
     }
     case 'tool_result': return (ev.tool_name || 'The call') + ' ran · ' + (ev.success ? 'ok' : 'failed');
-    case 'permission_approved': return 'approved by ' + (ev.approved_by || 'unknown');
+    case 'permission_approved': return 'approved by ' + actorWords(ev.approved_by);
     case 'permission_denied':
       if (ev.timed_out) return 'expired · treated as denied';
       if (ev.denied_via && ev.denied_via.kind === 'sse') return 'denied' + (ev.denial_reason ? ' · ' + ev.denial_reason : '');
       return 'refused by ' + (ev.denial_source || 'the gate') + ' · ' + (ev.action_key || ev.tool);
     case 'permission_renewed': return 'grant renewed · ' + ev.action_key;
     case 'session_grant_revoked': return 'turned off for this chat · ' + ev.action_key;
-    case 'turn_cancelled': return 'Stopped by ' + (ev.cancelled_by || 'unknown');
+    case 'turn_cancelled': return 'Stopped by ' + actorWords(ev.cancelled_by);
     case 'permission_grant_expired': return 'grant expired · ' + ev.action_key;
     case 'permission_grant_pruned': return 'grant pruned · ' + ev.action_key;
     case 'sandbox_egress_verdict': return 'egress ' + (ev.allowed ? 'allowed' : 'refused') + ' · ' + ev.host + ':' + ev.port;
@@ -2658,7 +2670,7 @@ function renderRecord() {
   if (grants.length) {
     const list = el('span');
     for (const g of grants) {
-      const row = el('span', 'row', grantWords(g.action_key) + ' · by ' + (g.approved_by || 'unknown') + ' · ');
+      const row = el('span', 'row', grantWords(g.action_key) + ' · by ' + actorWords(g.approved_by) + ' · ');
       const off = el('button', 'link', 'Turn off');
       off.type = 'button';
       off.addEventListener('click', (e) => { e.stopPropagation(); turnOffGrant(g.action_key, off).then(() => renderRecord()); });
@@ -4041,7 +4053,7 @@ railNew.addEventListener('click', () => { location.hash = 'home'; });
 // under its own agent.
 // The marks, what each agent is doing, are polled on their own: a read
 // that wakes no agent.
-loadAgents().then(() => { loadActivity(); return loadRail(); }).then(() => loadTranscript(currentLogId())).then(() => {
+loadAgents().then(() => { loadActivity(); return Promise.all([loadRail(), loadViewer()]); }).then(() => loadTranscript(currentLogId())).then(() => {
   loadStatus();
   setInterval(loadStatus, STATUS_POLL_MS);
 });
@@ -12028,7 +12040,7 @@ mod tests {
             )
         );
         assert!(
-            script.contains("const line = 'stopped by ' + who + ' · ' + hhmm(new Date(ev.ts)) +")
+            script.contains("const line = 'stopped by ' + actorWords(ev.cancelled_by) + ' · ' + hhmm(new Date(ev.ts)) +")
         );
         assert!(script.contains("+ ' denied' : '') + ' · recorded';"));
     }
@@ -13289,9 +13301,7 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
-        assert!(summary.contains(
-            "const who = r.approved_by === me && me ? 'you' : (r.approved_by || 'unknown');"
-        ));
+        assert!(summary.contains("const who = actorWords(r.approved_by);"));
         assert!(summary.contains("'Ran ' + ran + ' ' + noun + (approvers.length ? ', which ' + approvers.join(' and ') + ' allowed' : '')"));
         assert!(summary.contains(
             "steps.addEventListener('click', () => setDetailsOpen('turn', turn.start));"
@@ -13910,6 +13920,32 @@ mod tests {
         ));
         assert!(case.contains("if (ev.scope === 'session') chatGrantCalls.add(ev.action_key);"));
         assert!(script.contains("decisionLines.clear();\n  chatGrantCalls.clear();"));
+    }
+
+    /// A decision line says "you" when the actor is this browser's login,
+    /// as the line under the answer does, and names any other actor. The
+    /// login is read before the history is drawn, so a reload says it
+    /// too.
+    #[test]
+    fn a_decision_line_says_you_for_this_browsers_login() {
+        let script = page_script();
+        assert!(
+            script.contains(
+                "return actor && actor === viewerActor() ? 'you' : (actor || 'unknown');"
+            )
+        );
+        for line in [
+            "const line = 'approved by ' + actorWords(ev.approved_by) + ' · ' + hhmm(new Date(ev.ts)) +",
+            "' · by ' + actorWords(ev.revoked_by) + ' · recorded'",
+            "case 'permission_approved': return 'approved by ' + actorWords(ev.approved_by);",
+            "case 'turn_cancelled': return 'Stopped by ' + actorWords(ev.cancelled_by);",
+        ] {
+            assert!(script.contains(line), "{line}");
+        }
+        assert!(!script.contains("(ev.approved_by || 'unknown')"));
+        assert!(script.contains(
+            "return Promise.all([loadRail(), loadViewer()]); }).then(() => loadTranscript(currentLogId()))"
+        ));
     }
 
     /// A scheduled run's approval is listed with its id, for the command

@@ -217,6 +217,9 @@ tagged.
 
 ### Fixed
 
+- A WebChat decision line says "you" when this browser's login decided, as
+  the line under the answer does, and names any other actor; a reloaded chat
+  says it too (`a_decision_line_says_you_for_this_browsers_login`).
 - A call a WebChat grant for the chat allowed has one decision line, the
   grant's (`a_grant_for_the_chat_draws_one_line_for_its_call`).
 - A WebChat rail row stops saying "asking" as soon as the gateway acknowledges
