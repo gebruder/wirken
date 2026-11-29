@@ -759,6 +759,37 @@ impl AgentFactory {
         self.static_configs.keys().cloned().collect()
     }
 
+    /// The skills `agent_id` is built with, as (name, description,
+    /// reached by `/name` only), for a surface that lists them without
+    /// waking the agent. Empty for an agent this factory does not know.
+    pub fn agent_skills(&self, agent_id: &str) -> Vec<(String, String, bool)> {
+        self.static_configs
+            .get(agent_id)
+            .map(|c| {
+                c.skills
+                    .iter()
+                    .filter(|s| s.available)
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            s.description.clone(),
+                            s.disable_model_invocation,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The egress mode `agent_id` has on `channel` as configured, or
+    /// `None` when no channel policy is set for it.
+    pub fn agent_channel_egress(&self, agent_id: &str, channel: &str) -> Option<String> {
+        self.static_configs
+            .get(agent_id)
+            .and_then(|c| c.channel_egress.get(channel))
+            .map(|e| e.mode.clone())
+    }
+
     /// The model and sandbox settings `agent_id` runs with, for a
     /// surface that reports them. `None` for an agent this factory does
     /// not know.

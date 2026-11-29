@@ -193,7 +193,7 @@ The prompt arrives as a card in the web UI. Its fields:
 the id of the agent asking. `trigger_message` is the message of yours that
 led the agent here. A pending card listed by `GET /api/approvals` carries
 the same `triggering_agent`, and its `agent_id` holds the session id
-(`default/webchat/<conversation>`). The card carries Approve
+(`<agent>/webchat/<conversation>`). The card carries Approve
 and Deny, and a box for a reason recorded on a denial.
 
 A search can be scoped to one source or run across every source you

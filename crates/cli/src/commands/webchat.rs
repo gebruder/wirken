@@ -80,9 +80,31 @@ fn conversation_key(raw: Option<&str>) -> Result<String, &'static str> {
     }
 }
 
-/// The session id a webchat conversation is logged under.
-fn webchat_session_id(conversation: &str) -> String {
-    session_id_for("default", "webchat", conversation)
+/// The session id a webchat conversation is logged under: the agent it
+/// belongs to, the channel, the conversation.
+fn webchat_session_id(agent: &str, conversation: &str) -> String {
+    session_id_for(agent, "webchat", conversation)
+}
+
+/// The agent a request names when it names none: the one unbound
+/// channels reach, which a page from before the picker talks to.
+const UNNAMED_AGENT: &str = wirken_gateway::router::UNBOUND_AGENT;
+const NO_SUCH_AGENT: &str = r#"{"error":"no agent by that name"}"#;
+
+/// The agent a WebChat request names, among the agents this gateway
+/// runs. A chat belongs to one agent; the page sends it with every
+/// request about the chat.
+fn chat_agent(named: Option<&str>, factory: &AgentFactory) -> Result<String, &'static str> {
+    match named.filter(|a| !a.is_empty()) {
+        None => Ok(UNNAMED_AGENT.to_string()),
+        Some(a) if factory.has_agent(a) => Ok(a.to_string()),
+        Some(_) => Err(NO_SUCH_AGENT),
+    }
+}
+
+/// The agent segment of a session id.
+fn agent_of(session_id: &str) -> Option<&str> {
+    session_id.split('/').next().filter(|a| !a.is_empty())
 }
 
 /// The conversation segment of a webchat session id, if it is one.
@@ -378,6 +400,19 @@ const HTML: &str = r#"<!DOCTYPE html>
   .gateway-page .kv .v { text-align: left; }
   .gateway-page .verify-box { margin-top: 10px; }
   .gateway-page .foot { margin-top: 16px; font-size: 11px; color: var(--fg-4); }
+  .home-box { display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: var(--radius-lg); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
+  .home-box textarea { min-height: 64px; }
+  .home-row { display: flex; gap: 10px; align-items: center; font-size: 12.5px; color: var(--muted); }
+  .home-row select { background: var(--fill); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 4px 8px; font: inherit; }
+  .home-row .btn { margin-left: auto; }
+  .wait-item { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 10px 14px; border-radius: var(--radius-md); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); margin-bottom: 6px; }
+  .wait-item .wait-text { flex: 1; min-width: 0; }
+  .wait-item .hedge { color: var(--muted); font-size: 12px; }
+  .agent-card { padding: 14px 16px; border-radius: var(--radius-md); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); margin-bottom: 10px; }
+  .agent-card h2 { font-size: 15px; font-weight: 600; display: flex; gap: 10px; align-items: baseline; }
+  .agent-card .role { color: var(--fg-2); margin: 4px 0 10px; }
+  .agent-card .kv { padding: 0; background: none; box-shadow: none; }
+  .agent-card .btn { margin-top: 10px; }
   #conversation { flex: 1; overflow-y: auto; padding: 22px 24px 18px; display: flex; flex-direction: column; }
   /* The reading column: bubbles right-align within it, not at the far
      edge of a wide pane. */
@@ -605,6 +640,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <div class="rail-section"><div class="rail-label">Chats</div><div id="rail-conversations"></div><div id="rail-foot" class="rail-foot"></div></div>
     <div id="rail-archives-section" class="rail-section" hidden><div class="rail-label">Archives</div><div id="rail-archives"></div></div>
     <div class="rail-nav">
+      <button id="rail-agents" class="rail-row rail-link" type="button"><div class="rail-title">Agents</div></button>
       <button id="rail-gateway" class="rail-row rail-link" type="button"><div class="rail-title">Gateway</div></button>
       <button id="rail-recording" class="rail-recording" type="button" aria-haspopup="dialog" hidden></button>
     </div>
@@ -628,6 +664,8 @@ const HTML: &str = r#"<!DOCTYPE html>
     </div>
     </div>
     <section id="about" class="gateway-page" aria-label="Gateway" hidden></section>
+    <section id="home" class="gateway-page" aria-label="Home" hidden></section>
+    <section id="agents" class="gateway-page" aria-label="Agents" hidden></section>
   </main>
   <aside id="details" class="details-pane" aria-label="Details" hidden>
     <div class="details-tabs" role="tablist">
@@ -670,6 +708,9 @@ const railNew = document.getElementById('rail-new');
 const railFoot = document.getElementById('rail-foot');
 const railArchivesSection = document.getElementById('rail-archives-section');
 const railGateway = document.getElementById('rail-gateway');
+const railAgents = document.getElementById('rail-agents');
+const homePage = document.getElementById('home');
+const agentsPage = document.getElementById('agents');
 const railRecording = document.getElementById('rail-recording');
 const chatView = document.getElementById('chat-view');
 const haltedBanner = document.getElementById('halted-banner');
@@ -685,9 +726,12 @@ const tabChat = document.getElementById('tab-chat');
 const detailsClose = document.getElementById('details-close');
 const alarmsPanel = document.getElementById('alarms');
 
-// One conversation per browser today. POST /api/chat always wakes agent
-// "default" on channel "webchat", conversation "webchat-default".
-const AGENT_ID = 'default';
+// The agents this gateway runs, and the one a chat that names none
+// reaches, from the gateway. A chat belongs to one agent: its row's log
+// id says which, or the agent a new chat was started with.
+let agents = [];
+let fallbackAgent = null;
+const draftAgents = new Map();   // key -> agent, for a chat with no record yet
 // --- Conversations ---
 // A conversation is its key. The page mints one on "+ new"; the record
 // knows it only once the first message is logged. A page with no #c=
@@ -708,7 +752,23 @@ let currentTurn = null;                 // { key, controller } while this page s
 let railRows = [];                      // webchat rows from /api/sessions
 let railRowsAt = 0;                     // when railRows were fetched
 let switchedAt = 0;                     // when the page last changed conversation
-function logIdFor(key) { return AGENT_ID + '/webchat/' + key; }
+function agentFor(key) {
+  const row = railRows.find((r) => keyOf(r.log_id) === key);
+  if (row) return String(row.log_id).split('/')[0];
+  if (draftAgents.has(key)) return draftAgents.get(key);
+  return fallbackAgent || '';
+}
+function currentAgent() { return agentFor(currentKey); }
+function logIdFor(key) { return agentFor(key) + '/webchat/' + key; }
+async function loadAgents() {
+  try {
+    const res = await fetch('/api/agents');
+    if (!res.ok) return;
+    const body = await res.json();
+    agents = Array.isArray(body.agents) ? body.agents : [];
+    fallbackAgent = body.fallback || null;
+  } catch (e) { /* the pages say unknown until the next load */ }
+}
 function currentLogId() { return logIdFor(currentKey); }
 function keyOf(logId) { return String(logId || '').split('/')[2] || ''; }
 function conversationFromHash() {
@@ -907,7 +967,7 @@ function addDecision(text, glyph) {
 function showEmptyState() {
   clear(thread);
   thread.appendChild(el('div', 'empty-state',
-    'Agent ' + AGENT_ID + ' answers here. This page is served to this machine only. ' +
+    'Agent ' + currentAgent() + ' answers here. This page is served to this machine only. ' +
     'Every message, tool call and decision is written to the audit record first.'));
 }
 
@@ -923,7 +983,7 @@ async function stopThisTurn() {
     const res = await fetch('/api/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation: currentKey }),
+      body: JSON.stringify({ conversation: currentKey, agent: currentAgent() }),
     });
     const reply = res.ok ? await res.json() : null;
     // Said once the request is sent; "recorded" waits for the row.
@@ -962,8 +1022,8 @@ function setComposerHint(placeholder) {
   input.placeholder = placeholder;
   fitComposer();
 }
-function workingHint() { return AGENT_ID + ' is working. What you send now waits its turn.'; }
-function askingHint() { return AGENT_ID + ' is waiting for your answer. What you send now waits its turn.'; }
+function workingHint() { return currentAgent() + ' is working. What you send now waits its turn.'; }
+function askingHint() { return currentAgent() + ' is waiting for your answer. What you send now waits its turn.'; }
 function unlockComposer() {
   if (halted || elsewhereTurn) return;
   input.disabled = false; sendBtn.disabled = false; composer.classList.remove('busy');
@@ -1035,7 +1095,7 @@ async function turnOffGrant(actionKey, button) {
     await fetch('/api/grants/revoke', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation: currentKey, action_key: actionKey }),
+      body: JSON.stringify({ conversation: currentKey, agent: currentAgent(), action_key: actionKey }),
     });
   } catch (e) { /* the bar keeps the grant until the record says otherwise */ }
   await pollEvents();
@@ -1202,7 +1262,7 @@ function renderApproval(ev) {
   // Counted down only from the deadline the gate sent: the event's
   // seconds left when it was sent, or the queue's on a restored card.
   const deadline = deadlineFor(ev.request_id, isSet(ev.remaining_seconds) ? ev.remaining_seconds : ev.timeout_secs);
-  const agent = String(ev.triggering_agent || AGENT_ID);
+  const agent = String(ev.triggering_agent || currentAgent());
   const card = el('div', 'approval');
   card.id = 'approval-' + ev.request_id;
   card.setAttribute('role', 'group');
@@ -1296,7 +1356,7 @@ function renderApproval(ev) {
     approveBtn.disabled = true;
     denyBtn.disabled = true;
     if (chatBtn) chatBtn.disabled = true;
-    const body = { decision, conversation: currentKey };
+    const body = { decision, conversation: currentKey, agent: currentAgent() };
     if (scope) body.scope = scope;
     const r = reason.value.trim();
     if (r) body.reason = r;
@@ -1509,7 +1569,7 @@ async function sendText(text) {
     res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text, conversation: key }),
+      body: JSON.stringify({ message: text, conversation: key, agent: agentFor(key) }),
       signal: controller.signal,
     });
   } catch (e) {
@@ -1551,7 +1611,8 @@ async function sendText(text) {
   }
 
   // The record knows this conversation now.
-  if (draft === key) { draft = null; renderRail(); }
+  // Its row is on the list now, in place of the draft's.
+  if (draft === key) { draft = null; loadRail(); }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   try {
@@ -2497,7 +2558,7 @@ function renderRail() {
       railConversations.appendChild(el('div', 'rail-divider', 'earlier'));
       dividerDrawn = true;
     }
-    const here = e.key === currentKey && activeArchive === null && about.hidden;
+    const here = e.key === currentKey && activeArchive === null && openPage === null;
     const row = el('button', 'rail-row' + (here ? ' active' : '') + (pending.has(e.key) ? ' awaiting' : ''));
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', e.draft ? DRAFT_TITLE : (e.title || e.key)));
@@ -2506,6 +2567,7 @@ function renderRail() {
     else if (pending.has(e.key)) meta = askingWords(pending.get(e.key));
     else if (e.past) meta = e.last ? sinceWords(e.last) : '';
     else meta = (isSet(e.count) ? e.count + ' msg' : 'no messages yet') + (e.last ? ' · ' + sinceWords(e.last) : '');
+    if (agents.length > 1 && !e.draft) meta = agentFor(e.key) + ' · ' + meta;
     let suffix = '';
     if (e.turnOpen || (e.key === currentKey && (turnOpen || elsewhereTurn))) suffix += ' · turn open';
     if (e.resumed) suffix += ' · resumed';
@@ -2532,7 +2594,8 @@ function renderRail() {
     row.addEventListener('click', () => { leaveGatewayInPlace(); loadArchiveConversations(source); });
     railArchives.appendChild(row);
   }
-  railGateway.classList.toggle('active', !about.hidden);
+  railGateway.classList.toggle('active', openPage === 'gateway');
+  railAgents.classList.toggle('active', openPage === 'agents');
   renderRailRecording();
 }
 // The writer's state at the foot of the rail: "recording" while rows
@@ -2603,7 +2666,23 @@ function switchTo(key) {
   // The About panel is about one conversation. Left open across a
   // switch it would keep drawing the one that was left.
   if (!about.hidden) loadAboutExtras();
-  loadTranscript(currentLogId()).then(() => loadStatus()).then(() => drainQueue());
+  loadTranscript(currentLogId()).then(() => loadStatus()).then(() => sendFirstMessage()).then(() => drainQueue());
+}
+// The message Home started a chat with, sent once that chat is open.
+let firstMessage = null;
+function sendFirstMessage() {
+  if (!firstMessage || firstMessage.key !== currentKey) return;
+  const text = firstMessage.text;
+  firstMessage = null;
+  input.value = text;
+  send();
+}
+function startChatWith(agent, text) {
+  const key = mintKey();
+  draftAgents.set(key, agent);
+  draft = key;
+  firstMessage = text ? { key, text } : null;
+  location.hash = 'c=' + key;
 }
 function abortTurn() {
   if (currentTurn) currentTurn.controller.abort();
@@ -2827,7 +2906,7 @@ function statusFailed() {
 async function loadStatus() {
   let snapshot;
   try {
-    const res = await fetch('/api/status');
+    const res = await fetch('/api/status?a=' + encodeURIComponent(currentAgent()));
     if (!res.ok) { statusFailed(); return; }
     snapshot = await res.json();
   } catch (e) { statusFailed(); return; }
@@ -2835,7 +2914,7 @@ async function loadStatus() {
   statusState = 'loaded';
   const key = currentKey;
   try {
-    const res = await fetch('/api/approvals?c=' + encodeURIComponent(key));
+    const res = await fetch('/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)));
     if (res.ok) approvals = await res.json();
   } catch (e) { /* the badge and the restore wait for the next poll */ }
   if (key !== currentKey) return;
@@ -2911,7 +2990,7 @@ function renderStatusValues() {
   // width takes its separator with it.
   const items = [];
   const agent = status.agent || {};
-  const ag = el('span', 'head-agent', agent.id || 'default');
+  const ag = el('span', 'head-agent', agent.id || currentAgent());
   if (agent.model) ag.appendChild(el('span', 'head-model yield-3', ' · ' + agent.model));
   items.push({ node: ag, yield: 0 });
   // Where the model is named: requests are on the operator's plan.
@@ -3022,11 +3101,11 @@ function renderAbout() {
   let grid = gatewaySection('Agent and limits');
   const agent = status.agent || {};
   if (agent.model) {
-    const v = el('span', null, (agent.id || 'default') + ' · ' + agent.model);
+    const v = el('span', null, (agent.id || currentAgent()) + ' · ' + agent.model);
     if (agent.source) v.appendChild(el('span', 'hedge', ' · from ' + agent.source));
     kvRow(grid, 'Agent', v);
   } else {
-    const v = el('span', null, (agent.id || 'default') + ' · model ');
+    const v = el('span', null, (agent.id || currentAgent()) + ' · model ');
     v.appendChild(unknownNode());
     kvRow(grid, 'Agent', v);
   }
@@ -3061,7 +3140,7 @@ function renderAbout() {
 
   // Each channel names the agent its messages go to.
   grid = gatewaySection('Channels');
-  kvRow(grid, 'webchat', el('span', null, 'routes to ' + AGENT_ID + ' · this page'));
+  kvRow(grid, 'webchat', el('span', null, 'routes each chat to its own agent · this page'));
   const adapters = Array.isArray(status.adapters) ? status.adapters : [];
   if (adapters.length) {
     for (const a of adapters) {
@@ -3146,7 +3225,7 @@ async function loadAboutExtras() {
   // flight starts its own, so the answer for the one left behind is
   // dropped rather than drawn under the new name.
   const key = currentKey;
-  const [c, v] = await Promise.all([fetchJson('/api/capabilities?c=' + encodeURIComponent(key)), fetchJson('/api/credentials')]);
+  const [c, v] = await Promise.all([fetchJson('/api/capabilities?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key))), fetchJson('/api/credentials?a=' + encodeURIComponent(agentFor(key)))]);
   if (key !== currentKey) return;
   capabilities = c;
   capabilitiesState = c ? 'loaded' : 'failed';
@@ -3301,44 +3380,197 @@ function renderVaultRows(grid) {
     kvRow(grid, 'Connectors', unknownNode());
   }
 }
-// The Gateway page takes the place of the chat; the chat stays as it
-// was underneath, a turn in flight included, and comes back unchanged.
-function setAboutOpen(open) {
-  if (open) { record.hidden = true; alarmsPanel.hidden = true; }
-  about.hidden = !open;
-  chatView.hidden = open;
-  wordmark.setAttribute('aria-expanded', open ? 'true' : 'false');
+// --- Pages: Home, Agents and the Gateway, in the chat's place ---
+// A page takes the place of the chat; the chat stays as it was
+// underneath, a turn in flight included, and comes back unchanged.
+const PAGES = { '#home': 'home', '#agents': 'agents', '#gateway': 'gateway' };
+let openPage = null;   // null is the chat
+function setPageOpen(name) {
+  if (name !== null) { record.hidden = true; alarmsPanel.hidden = true; }
+  openPage = name;
+  homePage.hidden = name !== 'home';
+  agentsPage.hidden = name !== 'agents';
+  about.hidden = name !== 'gateway';
+  chatView.hidden = name !== null;
+  wordmark.setAttribute('aria-expanded', name === 'gateway' ? 'true' : 'false');
   renderRail();
   // The fetch is started first so the first draw says "fetching", not
   // unknown, for the rows it is about to fill.
-  if (open) { loadAboutExtras(); renderAbout(); }
+  if (name === 'gateway') { loadAboutExtras(); renderAbout(); }
+  if (name === 'home') loadAgents().then(renderHome);
+  if (name === 'agents') loadAgents().then(renderAgents);
 }
-// Back to the chat from the Gateway page without a reload: the hash is
-// put back in place, so no hashchange runs a switch.
+function setAboutOpen(open) { setPageOpen(open ? 'gateway' : null); }
+// Back to the chat from a page without a reload: the hash is put back
+// in place, so no hashchange runs a switch.
 function leaveGatewayInPlace() {
-  if (about.hidden) return;
+  if (openPage === null) return;
   history.replaceState(null, '', '#c=' + currentKey);
-  setAboutOpen(false);
+  setPageOpen(null);
 }
 function openGateway() { location.hash = 'gateway'; }
 function leaveGateway() { location.hash = 'c=' + currentKey; }
-// The hash names the page: #gateway, or a conversation by its key.
+// The hash names the page: #home, #agents, #gateway, or a chat by key.
+// No chat named is Home.
 function routeFromHash() {
-  if (location.hash === '#gateway') { setAboutOpen(true); return; }
-  const key = conversationFromHash() || LEGACY_CONVERSATION;
-  if (!about.hidden) {
-    setAboutOpen(false);
+  const name = PAGES[location.hash] || (conversationFromHash() ? null : 'home');
+  if (name) { setPageOpen(name); return; }
+  const key = conversationFromHash();
+  if (openPage !== null) {
+    setPageOpen(null);
     if (key === currentKey) return;
   }
   switchTo(key);
 }
+// The agents a chat can be started with.
+function chatAgents() { return agents.filter((a) => a.chat); }
+
+// --- Home: one box, what waits on you, the agents ---
+async function renderHome() {
+  clear(homePage);
+  homePage.appendChild(el('h1', null, 'What needs doing?'));
+  const box = el('div', 'home-box');
+  const text = el('textarea', 'input');
+  text.rows = 2;
+  const row = el('div', 'home-row');
+  const pick = el('select');
+  pick.setAttribute('aria-label', 'Agent');
+  for (const a of chatAgents()) {
+    const opt = el('option', null, a.id);
+    opt.value = a.id;
+    pick.appendChild(opt);
+  }
+  pick.value = chatAgents().some((a) => a.id === fallbackAgent) ? fallbackAgent : (chatAgents()[0] || {}).id || '';
+  const hint = el('span');
+  const said = () => {
+    setText(hint, 'This goes to ' + pick.value + '.');
+    text.placeholder = 'Message ' + pick.value;
+  };
+  said();
+  pick.addEventListener('change', said);
+  const go = el('button', 'btn btn-primary', 'Send');
+  go.type = 'button';
+  const start = () => {
+    const t = text.value.trim();
+    if (!t || !pick.value) return;
+    startChatWith(pick.value, t);
+  };
+  go.addEventListener('click', start);
+  text.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); start(); }
+  });
+  row.appendChild(pick);
+  row.appendChild(hint);
+  row.appendChild(go);
+  box.appendChild(text);
+  box.appendChild(row);
+  homePage.appendChild(box);
+
+  const waiting = el('section', 'gw-section');
+  waiting.appendChild(el('h2', null, 'Waiting on you'));
+  homePage.appendChild(waiting);
+  let all = null;
+  try {
+    const res = await fetch('/api/approvals');
+    if (res.ok) all = await res.json();
+  } catch (e) { all = null; }
+  if (!all) {
+    waiting.appendChild(unknownNode());
+  } else {
+    let any = false;
+    for (const m of all.mine || []) {
+      any = true;
+      const item = el('div', 'wait-item');
+      const words = el('div', 'wait-text');
+      words.appendChild(el('strong', null, String(m.triggering_agent || '')));
+      words.appendChild(document.createTextNode(' wants to ' + approvalWants(m)));
+      const key = keyOf(m.agent_id);
+      const deadline = deadlineFor(m.request_id, m.remaining_seconds);
+      words.appendChild(el('div', 'hedge', 'In ' + titleFor(key) + (deadline !== null ? ' · ' + leftWords(deadline) + ', then it is denied' : '')));
+      item.appendChild(words);
+      const open = el('button', 'btn', 'Open');
+      open.type = 'button';
+      open.addEventListener('click', () => openConversation(key));
+      item.appendChild(open);
+      waiting.appendChild(item);
+    }
+    const others = (all.other_channels || {}).by_channel || {};
+    for (const channel of Object.keys(others)) {
+      any = true;
+      waiting.appendChild(el('div', 'wait-item', others[channel] + ' on ' + channel + ' · decide there'));
+    }
+    // A scheduled run has no channel: it is decided by id at a terminal.
+    for (const c of all.cron || []) {
+      any = true;
+      const item = el('div', 'wait-item');
+      const words = el('div', 'wait-text');
+      words.appendChild(el('strong', null, String(c.triggering_agent || '')));
+      words.appendChild(document.createTextNode(' wants to ' + approvalWants(c) + ' on a scheduled run'));
+      item.appendChild(words);
+      words.appendChild(codeBlock(null, 'wirken permissions pending approve ' + c.request_id));
+      waiting.appendChild(item);
+    }
+    if (!any) waiting.appendChild(el('div', 'hedge', 'Nothing is waiting on you.'));
+  }
+
+  const list = el('section', 'gw-section');
+  list.appendChild(el('h2', null, 'Agents'));
+  for (const a of chatAgents()) list.appendChild(agentCard(a, false, (id) => { pick.value = id; said(); text.focus(); }));
+  homePage.appendChild(list);
+  text.focus();
+}
+
+// --- Agents: a card per agent ---
+function agentCard(a, full, message) {
+  const card = el('div', 'agent-card');
+  const h = el('h2', null, a.id);
+  if (a.stopped === true) h.appendChild(el('span', 'hedge', 'stopped'));
+  card.appendChild(h);
+  card.appendChild(a.role ? el('div', 'role', a.role) : el('div', 'role hedge', 'No role set.'));
+  if (full) {
+    const grid = el('div', 'kv');
+    kvRow(grid, 'Runs on', a.model ? el('span', null, a.model.provider + '/' + a.model.model) : unknownNode());
+    kvRow(grid, 'Tools', a.tools
+      ? el('span', null, a.tools.offered + ' offered' + (a.tools.decided_per_call ? ' · ' + a.tools.decided_per_call + ' decided per call' : ''))
+      : unknownNode());
+    kvRow(grid, 'Network', a.egress ? el('span', null, a.egress === 'none' ? 'none' : a.egress) : unknownNode());
+    kvRow(grid, 'Reached from', el('span', null, (a.channels || []).join(', ')));
+    card.appendChild(grid);
+  }
+  if (a.chat) {
+    const m = el('button', 'btn', 'Message');
+    m.type = 'button';
+    m.addEventListener('click', () => message(a.id));
+    card.appendChild(m);
+  }
+  return card;
+}
+function renderAgents() {
+  clear(agentsPage);
+  const head = el('h1', null, 'Agents');
+  head.appendChild(el('span', 'meta', 'Who answers here, what each one is for, and what each one can reach.'));
+  agentsPage.appendChild(head);
+  if (!agents.length) agentsPage.appendChild(unknownNode());
+  for (const a of agents) {
+    // Message opens a new chat with the agent; it is a draft until
+    // something is sent.
+    agentsPage.appendChild(agentCard(a, true, (id) => startChatWith(id, null)));
+  }
+  const add = el('section', 'gw-section');
+  add.appendChild(el('h2', null, 'Add an agent'));
+  add.appendChild(el('div', 'hedge', 'A new agent outlasts any chat, so it is added at a terminal on this machine.'));
+  add.appendChild(codeBlock(null, 'wirken agents add'));
+  add.appendChild(codeBlock(null, 'wirken preset list'));
+  agentsPage.appendChild(add);
+}
 wordmark.addEventListener('click', () => (about.hidden ? openGateway() : leaveGateway()));
 railGateway.addEventListener('click', openGateway);
+railAgents.addEventListener('click', () => { location.hash = 'agents'; });
 railRecording.addEventListener('click', () => setRecordOpen(record.hidden));
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  // Escape leaves the Gateway page, as it closed the About panel.
-  if (!about.hidden) { leaveGateway(); wordmark.focus(); }
+  // Escape leaves a page for the chat, as it closed the About panel.
+  if (openPage !== null) { leaveGateway(); wordmark.focus(); }
   if (!details.hidden) setDetailsOpen(null);
   if (!alarmsPanel.hidden) setAlarmsOpen(false);
 });
@@ -3366,12 +3598,17 @@ input.addEventListener('input', () => {
 // be on screen before the join looks for it.
 currentKey = conversationFromHash() || LEGACY_CONVERSATION;
 window.addEventListener('hashchange', routeFromHash);
-railNew.addEventListener('click', startDraft);
-loadTranscript(currentLogId()).then(() => {
+// "+ new" opens Home, where a chat is started with the agent picked.
+railNew.addEventListener('click', () => { location.hash = 'home'; });
+// The agents first, then the chats, so a chat opened by link is read
+// under its own agent.
+loadAgents().then(() => loadRail()).then(() => loadTranscript(currentLogId())).then(() => {
   loadStatus();
   setInterval(loadStatus, STATUS_POLL_MS);
 });
-if (location.hash === '#gateway') setAboutOpen(true);
+// A load with no chat named opens Home over the legacy conversation.
+const firstPage = PAGES[location.hash] || (conversationFromHash() ? null : 'home');
+if (firstPage) setPageOpen(firstPage);
 input.focus();
 </script>
 </body>
@@ -3423,6 +3660,7 @@ pub async fn serve(
         )),
         verify_running: Arc::new(AtomicBool::new(false)),
         open_turns: Arc::new(OpenTurns::default()),
+        tool_counts: Arc::default(),
     };
 
     loop {
@@ -3539,6 +3777,9 @@ struct Shared {
     verify_limit: Arc<ControlPlaneRateLimiter>,
     verify_running: Arc<AtomicBool>,
     open_turns: Arc<OpenTurns>,
+    /// Per agent: tools offered and how many are decided per call, from
+    /// the last capabilities answer that carried them.
+    tool_counts: Arc<std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>>,
 }
 
 /// What a route hands back.
@@ -3563,6 +3804,7 @@ struct AcceptedTurn {
     /// The claim on the conversation, released when this value drops
     /// at the end of [`run_turn`], on every path out of it.
     _open_turn: OpenTurn,
+    agent: String,
     conversation: String,
     message: String,
 }
@@ -3631,6 +3873,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("POST", path) if path.starts_with("/api/verify") => route_verify(req, shared).await,
         ("POST", "/api/grants/revoke") => route_revoke_grant(req, shared, &caller),
         ("POST", "/api/stop") => route_stop(req, shared, &caller),
+        ("GET", "/api/agents") => route_agents(req, shared).await,
         ("POST", path) if path.starts_with("/api/approvals/") => {
             match parse_approval_path(req.first_line) {
                 Some(request_id) => route_decision(req, shared, request_id, &caller).await,
@@ -3800,7 +4043,12 @@ fn route_approvals(req: &Request<'_>, shared: &Shared) -> Response {
         Some(Ok(conversation)) => Some(conversation),
         Some(Err(_)) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
     };
-    let body = approvals_snapshot_for(&shared.pending_approvals, conversation.as_deref());
+    let agent = match chat_agent(query_param(req.first_line, "a"), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let viewing = conversation.map(|c| webchat_session_id(&agent, &c));
+    let body = approvals_snapshot_for(&shared.pending_approvals, viewing.as_deref());
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -3818,7 +4066,12 @@ async fn route_capabilities(req: &Request<'_>, shared: &Shared) -> Response {
         Ok(conversation) => conversation,
         Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
     };
-    let body = capabilities_snapshot(&shared.cfg, &shared.factory, &conversation).await;
+    let agent = match chat_agent(query_param(req.first_line, "a"), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let body = capabilities_snapshot(&shared.cfg, &shared.factory, &agent, &conversation).await;
+    note_tool_counts(shared, &agent, &body);
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -3830,7 +4083,11 @@ fn route_credentials(req: &Request<'_>, shared: &Shared) -> Response {
     if let Some(resp) = api_preflight(req.raw, shared.port, false) {
         return Response::Complete(resp);
     }
-    let body = credentials_snapshot(&shared.cfg);
+    let agent = match chat_agent(query_param(req.first_line, "a"), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let body = credentials_snapshot(&shared.cfg, &agent);
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -3846,12 +4103,17 @@ async fn route_status(
     if let Some(resp) = api_preflight(req.raw, shared.port, false) {
         return Response::Complete(resp);
     }
+    let agent = match chat_agent(query_param(req.first_line, "a"), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
     let mut snapshot = status_snapshot(
         &shared.cfg,
         shared.port,
         &shared.status_inputs,
         shared.writer_halted.load(Ordering::Relaxed),
-        shared.factory.stopped_state("default"),
+        shared.factory.stopped_state(&agent),
+        &agent,
     )
     .await;
     // The login asking, as a decision it posts is recorded, so the page
@@ -3939,15 +4201,20 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
         Ok(conversation) => conversation,
         Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
     };
+    let agent = match chat_agent(json["agent"].as_str(), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let session_id = webchat_session_id(&agent, &conversation);
 
     // One turn per conversation. A second send while one is running
     // is answered now, before the inbound row is written and before
     // any stream is opened: nothing waits on the agent lock, and the
     // page can say "turn open" instead of holding a silent stream.
-    let Some(open_turn) = shared.open_turns.try_open(&conversation) else {
+    let Some(open_turn) = shared.open_turns.try_open(&session_id) else {
         let body = serde_json::json!({
             "error": TURN_OPEN_ERROR,
-            "age_seconds": shared.open_turns.open_age(&conversation).unwrap_or(0),
+            "age_seconds": shared.open_turns.open_age(&session_id).unwrap_or(0),
         })
         .to_string();
         return Response::Complete(json_conflict(&body));
@@ -4027,7 +4294,7 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     }
 
     // A stopped agent's message is refused with a row: no reply.
-    if shared.factory.is_stopped("default") {
+    if shared.factory.is_stopped(&agent) {
         let refused = AuditEvent::new(
             ActorKind::Service,
             "webchat-user",
@@ -4036,7 +4303,7 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
         )
         .with_channel("webchat")
         .with_session(conversation.as_str())
-        .with_detail(serde_json::json!({ "reason": "agent_stopped", "agent_id": "default" }));
+        .with_detail(serde_json::json!({ "reason": "agent_stopped", "agent_id": agent }));
         if let Err(e) = shared.audit.log(refused).await {
             tracing::error!("webchat: could not record a message refused for a stopped agent: {e}");
         }
@@ -4053,7 +4320,7 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     // a chat turn over.
     {
         let store = shared.sessions.lock().await;
-        match store.get_or_create("webchat", &conversation) {
+        match store.get_or_create_for("webchat", &conversation, Some(&agent)) {
             Ok(session) => {
                 if let Err(e) = store.record_message(&session.id) {
                     tracing::warn!("webchat message count not recorded: {e}");
@@ -4067,6 +4334,7 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
 
     Response::Turn(Box::new(AcceptedTurn {
         _open_turn: open_turn,
+        agent,
         conversation,
         message,
     }))
@@ -4086,7 +4354,7 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
     // Wake the default agent for this conversation's session. Webchat
     // synthesizes a UUID per inbound message for crash-recovery
     // dedup.
-    let session_id_str = webchat_session_id(&turn.conversation);
+    let session_id_str = webchat_session_id(&turn.agent, &turn.conversation);
     let inbound_id = format!("webchat-{}", uuid::Uuid::new_v4());
 
     // Register the per-request SSE sender so the SseApprovalGate can
@@ -4100,7 +4368,7 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
         .sse_registry
         .register_guard(SessionId::new(session_id_str.clone()), sse_tx);
 
-    match shared.factory.wake("default", &session_id_str) {
+    match shared.factory.wake(&turn.agent, &session_id_str) {
         Ok(agent_mutex) => {
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
 
@@ -4185,7 +4453,7 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
                         .log(
                             AuditEvent::new(
                                 ActorKind::User,
-                                "default",
+                                &turn.agent,
                                 "message.outbound",
                                 &outbound_target,
                             )
@@ -4365,7 +4633,11 @@ async fn route_decision(
         Ok(conversation) => conversation,
         Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
     };
-    let viewing = webchat_session_id(&conversation);
+    let agent = match chat_agent(json["agent"].as_str(), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let viewing = webchat_session_id(&agent, &conversation);
     if approval_belongs_to_conversation(&shared.pending_approvals, &request_id, &viewing)
         == Some(false)
     {
@@ -4458,6 +4730,102 @@ async fn route_decision(
     Response::Complete(json_ok(&format!(r#"{{"result":"{ack_str}"}}"#)))
 }
 
+/// `GET /api/agents`: the agents this gateway runs, for the picker, Home
+/// and the Agents page. Read from the factory's settings, the router and
+/// what earlier answers kept: no agent is woken. `fallback` is the agent
+/// a request that names none reaches.
+async fn route_agents(req: &Request<'_>, shared: &Shared) -> Response {
+    use serde_json::{Value, json};
+    if let Some(resp) = api_preflight(req.raw, shared.port, false) {
+        return Response::Complete(resp);
+    }
+    let mut ids = shared.factory.known_agent_ids();
+    ids.sort();
+    let channels_of: Vec<(String, String)> = shared
+        .status_inputs
+        .registry
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .map(|a| {
+            let to = shared
+                .status_inputs
+                .router
+                .resolve(&a.channel, "*")
+                .unwrap_or_else(|_| UNNAMED_AGENT.into());
+            (a.channel, to)
+        })
+        .collect();
+    let counts = shared
+        .tool_counts
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    // The role the operator set, else the agent's preset description.
+    let config_store =
+        wirken_gateway::agent_config::AgentConfigStore::open(&shared.cfg.agent_config_db_path())
+            .ok();
+    let presets_dir = shared.cfg.data_dir.join("presets");
+    let role_of = |id: &str| -> Option<String> {
+        let store = config_store.as_ref()?;
+        let agent_cfg = store.get(id).ok()?;
+        wirken_agent::persona::role_or_preset_description(store, &agent_cfg, &presets_dir)
+    };
+    let agents: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            let model = shared
+                .factory
+                .agent_settings(id)
+                .map(|(llm, _)| json!({ "provider": llm.provider, "model": llm.model }));
+            let mut channels: Vec<&str> = channels_of
+                .iter()
+                .filter(|(_, to)| to == id)
+                .map(|(channel, _)| channel.as_str())
+                .collect();
+            channels.push("webchat");
+            let skills: Vec<Value> = shared
+                .factory
+                .agent_skills(id)
+                .into_iter()
+                .map(|(name, description, slash)| json!({ "name": name, "description": description, "slash_only": slash }))
+                .collect();
+            json!({
+                "id": id,
+                "role": role_of(id),
+                "model": model,
+                "egress": shared.factory.agent_channel_egress(id, "webchat"),
+                "channels": channels,
+                "skills": skills,
+                "tools": counts.get(id).map(|(offered, by_argument)| json!({ "offered": offered, "decided_per_call": by_argument })),
+                "stopped": shared.factory.stopped_state(id),
+                "chat": true,
+            })
+        })
+        .collect();
+    let body = json!({ "fallback": UNNAMED_AGENT, "agents": agents });
+    Response::Complete(json_ok(
+        &serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()),
+    ))
+}
+
+/// The tool counts of an agent, kept from the last capabilities answer
+/// that carried its tools, so the Agents page can show them without
+/// waking anyone.
+fn note_tool_counts(shared: &Shared, agent: &str, body: &serde_json::Value) {
+    let Some(tools) = body["tools"].as_array() else {
+        return;
+    };
+    let by_argument = tools
+        .iter()
+        .filter(|t| t["tier_depends_on_arguments"] == true)
+        .count();
+    if let Ok(mut counts) = shared.tool_counts.lock() {
+        counts.insert(agent.to_string(), (tools.len(), by_argument));
+    }
+}
+
 /// `POST /api/stop`: end the chat's turn. The chat's pending approvals,
 /// its sub-agent lanes' included, are denied first as this login, so
 /// each has its denial row before the turn ends; then the turn of the
@@ -4477,7 +4845,11 @@ fn route_stop(
         Ok(conversation) => conversation,
         Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
     };
-    let session = webchat_session_id(&conversation);
+    let agent = match chat_agent(json["agent"].as_str(), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let session = webchat_session_id(&agent, &conversation);
     let actor = caller.actor();
     let sub_lanes = format!("{session}#sub-");
     let mut denied: u32 = 0;
@@ -4500,7 +4872,7 @@ fn route_stop(
         }
     }
     let listening = wirken_agent::stop::cancel_session_turns(
-        "default",
+        &agent,
         &session,
         wirken_agent::stop::TurnCancel {
             cancelled_by: actor,
@@ -4533,7 +4905,11 @@ fn route_revoke_grant(
     let Some(action_key) = json["action_key"].as_str().filter(|k| !k.is_empty()) else {
         return Response::Complete(json_bad_request(r#"{"error":"name the action key"}"#));
     };
-    let session = webchat_session_id(&conversation);
+    let agent = match chat_agent(json["agent"].as_str(), &shared.factory) {
+        Ok(agent) => agent,
+        Err(body) => return Response::Complete(json_bad_request(body)),
+    };
+    let session = webchat_session_id(&agent, &conversation);
     let log = shared.factory.session_log();
     let held = wirken_gateway::permissions::list_active_session_scoped_grants_in_session(
         log.as_ref(),
@@ -4663,6 +5039,7 @@ pub async fn status_snapshot(
     inputs: &StatusInputs,
     writer_halted: bool,
     agent_stopped: Option<bool>,
+    agent_id: &str,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     use wirken_agent::sandbox::SandboxMode;
@@ -4672,7 +5049,7 @@ pub async fn status_snapshot(
     let registered =
         wirken_gateway::agent_config::AgentConfigStore::open(&cfg.agent_config_db_path())
             .ok()
-            .and_then(|store| store.get("default").ok());
+            .and_then(|store| store.get(agent_id).ok());
     let (agent, egress) = match registered {
         Some(a) => {
             let llm = super::llm_config_for_agent(&a);
@@ -4691,7 +5068,7 @@ pub async fn status_snapshot(
                 .unwrap_or_default();
             (
                 json!({
-                    "id": "default",
+                    "id": agent_id,
                     "provider": a.provider,
                     "model": a.model,
                     "api_key_credential": a.api_key_credential,
@@ -4740,7 +5117,7 @@ pub async fn status_snapshot(
                     };
                     (
                         json!({
-                            "id": "default",
+                            "id": agent_id,
                             "provider": provider,
                             "model": model,
                             "api_key_credential": credential,
@@ -4757,7 +5134,7 @@ pub async fn status_snapshot(
                     )
                 }
                 None => (
-                    json!({ "id": "default", "provider": Value::Null, "model": Value::Null, "api_key_credential": Value::Null, "plan": false,
+                    json!({ "id": agent_id, "provider": Value::Null, "model": Value::Null, "api_key_credential": Value::Null, "plan": false,
                             "context_window": Value::Null, "effective_context_budget": Value::Null, "tools_enabled": Value::Null, "source": Value::Null }),
                     json!({ "channel": "webchat", "mode": Value::Null, "domains": [], "effective_network_mode": Value::Null }),
                 ),
@@ -4797,7 +5174,7 @@ pub async fn status_snapshot(
     // --- budget: config + ledger, keyed by the base agent id ---
     let budget = match wirken_gateway::budget::load_budget_config(&cfg.budget_config_path())
         .ok()
-        .and_then(|c| c.resolve("default"))
+        .and_then(|c| c.resolve(agent_id))
     {
         Some(b) => {
             let now = wirken_time::now().as_second();
@@ -4805,10 +5182,10 @@ pub async fn status_snapshot(
             let store = wirken_gateway::budget::BudgetStore::open(&cfg.budget_db_path()).ok();
             let spent = store
                 .as_ref()
-                .and_then(|store| store.window_spend("default", window_start).ok());
+                .and_then(|store| store.window_spend(agent_id, window_start).ok());
             let model_seconds = store
                 .as_ref()
-                .and_then(|store| store.window_model_millis("default", window_start).ok())
+                .and_then(|store| store.window_model_millis(agent_id, window_start).ok())
                 .map(|ms| ms / 1_000);
             json!({
                 "mode": format!("{:?}", b.mode).to_ascii_lowercase(),
@@ -4960,7 +5337,7 @@ pub async fn status_snapshot(
                 "routes_to": inputs
                     .router
                     .resolve(&a.channel, "*")
-                    .unwrap_or_else(|_| "default".into()),
+                    .unwrap_or_else(|_| UNNAMED_AGENT.into()),
                 "pid": Value::Null,
                 "restarts": Value::Null,
             })
@@ -5180,7 +5557,7 @@ fn conversation_rows(
                     None
                 };
                 let turn_age = if mine {
-                    conversation_of(&row.log_id).and_then(|c| open_turns.open_age(c))
+                    open_turns.open_age(&row.log_id)
                 } else {
                     None
                 };
@@ -5221,18 +5598,19 @@ fn conversation_rows(
 /// gate registered with the queue and waits until.
 fn approvals_snapshot_for(
     queue: &PendingApprovalQueue,
-    conversation: Option<&str>,
+    viewing: Option<&str>,
 ) -> serde_json::Value {
     use serde_json::json;
-    let viewing = conversation.map(webchat_session_id);
     let mut mine = Vec::new();
     let mut elsewhere = Vec::new();
+    let mut cron = Vec::new();
     let mut by_channel: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for entry in queue.list() {
         if session_channel(&entry.session_id) == Some("webchat") {
-            if viewing.as_deref().is_some_and(|v| v != entry.session_id) {
+            if viewing.is_some_and(|v| v != entry.session_id) {
                 elsewhere.push(json!({
                     "conversation": conversation_of(&entry.session_id),
+                    "agent": agent_of(&entry.session_id),
                     "requested_tier": entry.requested_tier,
                     "requested_at": entry.requested_at.to_rfc3339(),
                     "age_seconds": entry.age_seconds,
@@ -5272,6 +5650,16 @@ fn approvals_snapshot_for(
                 "exec_runtime": runtime,
                 "exec_network": network,
             }));
+        } else if session_channel(&entry.session_id) == Some("cron") {
+            // A scheduled run has no channel to decide on: it waits on
+            // the operator's queue, decided by id at a terminal.
+            cron.push(json!({
+                "request_id": entry.request_id,
+                "triggering_agent": entry.agent_id,
+                "tool_name": entry.tool_name,
+                "action_key": entry.action_key,
+                "remaining_seconds": entry.remaining_seconds,
+            }));
         } else {
             let channel = session_channel(&entry.session_id)
                 .unwrap_or("unknown")
@@ -5285,6 +5673,7 @@ fn approvals_snapshot_for(
         "mine": mine,
         "elsewhere": elsewhere,
         "other_channels": { "count": count, "by_channel": by_channel },
+        "cron": cron,
     })
 }
 
@@ -5971,10 +6360,11 @@ fn skill_frontmatter(path: &std::path::Path) -> Option<String> {
 pub async fn capabilities_snapshot(
     cfg: &wirken_gateway::config::GatewayConfig,
     factory: &AgentFactory,
+    agent_id: &str,
     conversation: &str,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
-    let session_id = webchat_session_id(conversation);
+    let session_id = webchat_session_id(agent_id, conversation);
     // The policy the gate enforces, loaded at start; the file can be
     // newer.
     let org = factory.org_permissions();
@@ -5990,7 +6380,7 @@ pub async fn capabilities_snapshot(
         }
     };
     let grants: Value = match super::open_permission_store(cfg) {
-        Ok(store) => match store.list("default") {
+        Ok(store) => match store.list(agent_id) {
             Ok(rows) => json!(
                 rows.iter()
                     .map(|g| json!({
@@ -6007,16 +6397,16 @@ pub async fn capabilities_snapshot(
         Err(_) => Value::Null,
     };
 
-    let agent = match factory.wake("default", &session_id) {
+    let agent = match factory.wake(agent_id, &session_id) {
         Ok(a) => a,
         Err(_) => {
-            return json!({ "agent_id": "default", "busy": false, "available": false, "tools": Value::Null, "skills": Value::Null, "grants": grants });
+            return json!({ "agent_id": agent_id, "busy": false, "available": false, "tools": Value::Null, "skills": Value::Null, "grants": grants });
         }
     };
     let guard = match agent.try_lock() {
         Ok(g) => g,
         Err(_) => {
-            return json!({ "agent_id": "default", "busy": true, "available": true, "tools": Value::Null, "skills": Value::Null, "grants": grants });
+            return json!({ "agent_id": agent_id, "busy": true, "available": true, "tools": Value::Null, "skills": Value::Null, "grants": grants });
         }
     };
     let tools: Vec<Value> = guard
@@ -6060,7 +6450,7 @@ pub async fn capabilities_snapshot(
         .collect();
     drop(guard);
     json!({
-        "agent_id": "default",
+        "agent_id": agent_id,
         "busy": false,
         "available": true,
         "tools": tools,
@@ -6073,7 +6463,10 @@ pub async fn capabilities_snapshot(
 /// Credential names without the vault key, and the MCP connectors
 /// reduced to what a panel may say. Withheld: every value in the vault,
 /// connector URLs and commands, environment values, key material.
-pub fn credentials_snapshot(cfg: &wirken_gateway::config::GatewayConfig) -> serde_json::Value {
+pub fn credentials_snapshot(
+    cfg: &wirken_gateway::config::GatewayConfig,
+    agent_id: &str,
+) -> serde_json::Value {
     use serde_json::{Value, json};
     // An absent vault file is an empty store; a vault that cannot be
     // read is not, and the two are not reported alike.
@@ -6142,7 +6535,7 @@ pub fn credentials_snapshot(cfg: &wirken_gateway::config::GatewayConfig) -> serd
     let fp = |k: &Option<String>| k.as_ref().map(|s| s.chars().take(16).collect::<String>());
     // A missing config file is no connectors; an unreadable one is
     // unknown.
-    let connectors: Value = match McpConfig::load(&cfg.mcp_config_path("default")) {
+    let connectors: Value = match McpConfig::load(&cfg.mcp_config_path(agent_id)) {
         Ok(config) => {
             let mut names: Vec<&String> = config.servers.keys().collect();
             names.sort();
@@ -7203,7 +7596,7 @@ mod tests {
             agent_id: "work".into(),
         });
 
-        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false), "default").await;
         let routes: std::collections::BTreeMap<String, String> = snap["adapters"]
             .as_array()
             .unwrap()
@@ -7250,7 +7643,7 @@ mod tests {
             .unwrap();
         }
 
-        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false), "default").await;
         let adapter = &snap["adapters"][0];
         assert_eq!(adapter["adapter_id"], "telegram");
         assert_eq!(adapter["state"], "connected");
@@ -7276,6 +7669,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(snap["agent"]["plan"], true);
@@ -7300,6 +7694,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(snap["agent"]["plan"], false);
@@ -7321,7 +7716,7 @@ mod tests {
             (Some(false), serde_json::json!(false)),
             (None, serde_json::Value::Null),
         ] {
-            let snap = status_snapshot(&cfg, 18790, &inputs, false, state).await;
+            let snap = status_snapshot(&cfg, 18790, &inputs, false, state, "default").await;
             assert_eq!(snap["agent"]["stopped"], expected, "{state:?}");
         }
     }
@@ -7337,6 +7732,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
 
@@ -7385,6 +7781,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(root(&snap), serde_json::json!({ "state": "compiled" }));
@@ -7402,6 +7799,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(root(&snap), serde_json::json!({ "state": "pinned" }));
@@ -7414,6 +7812,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(
@@ -7449,7 +7848,7 @@ mod tests {
             "base_url": "http://localhost:11434/v1",
         }));
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false), "default").await;
         assert_eq!(snap["agent"]["model"], "glm-5.3:cloud");
         assert_eq!(snap["agent"]["source"], "run flags");
     }
@@ -7482,6 +7881,7 @@ mod tests {
             &status_inputs_for(dir.path(), siem),
             false,
             Some(false),
+            "default",
         )
         .await;
         let text = serde_json::to_string(&snap).unwrap();
@@ -7585,6 +7985,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(
@@ -7599,6 +8000,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert!(
@@ -7659,6 +8061,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         let hatches = snap["escape_hatches"]
@@ -8592,7 +8995,10 @@ mod tests {
         // The countdown is the gate's deadline, not a configured window.
         assert_eq!(mine[0]["timeout_seconds"], 90);
         assert!((89..=90).contains(&mine[0]["remaining_seconds"].as_u64().unwrap()));
-        let other = approvals_snapshot_for(&queue, Some("c-0123456789ab"));
+        let other = approvals_snapshot_for(
+            &queue,
+            Some(&webchat_session_id("default", "c-0123456789ab")),
+        );
         let elsewhere = other["elsewhere"].as_array().unwrap();
         assert!((89..=90).contains(&elsewhere[0]["remaining_seconds"].as_u64().unwrap()));
         assert_eq!(v["other_channels"]["count"], 2);
@@ -9093,7 +9499,7 @@ mod tests {
             )
             .unwrap();
         }
-        let snap = credentials_snapshot(&cfg);
+        let snap = credentials_snapshot(&cfg, "default");
         let text = serde_json::to_string(&snap).unwrap();
         for leak in [
             "mcp.example.internal",
@@ -9151,7 +9557,7 @@ mod tests {
 
         // An unreadable config is unknown, not "none configured".
         std::fs::write(&mcp, "{not json").unwrap();
-        assert!(credentials_snapshot(&cfg)["connectors"].is_null());
+        assert!(credentials_snapshot(&cfg, "default")["connectors"].is_null());
 
         let script = page_script();
         let vault = script
@@ -9210,7 +9616,7 @@ mod tests {
                 log.append(&handle, TrustLevel::System, event).unwrap();
             }
         }
-        let snap = credentials_snapshot(&cfg);
+        let snap = credentials_snapshot(&cfg, "default");
         assert_eq!(
             snap["connectors"][0]["trust"],
             serde_json::json!({
@@ -9289,7 +9695,8 @@ mod tests {
             )
             .expect("grant persists");
 
-        let snap = capabilities_snapshot(&cfg, &factory, super::WEBCHAT_CONVERSATION).await;
+        let snap =
+            capabilities_snapshot(&cfg, &factory, "default", super::WEBCHAT_CONVERSATION).await;
         assert_eq!(snap["busy"], false);
         let tools = snap["tools"].as_array().expect("tools listed");
         let exec = tools
@@ -9312,7 +9719,8 @@ mod tests {
             r#"{"blocked_tools": ["read_file"]}"#,
         )
         .unwrap();
-        let after = capabilities_snapshot(&cfg, &factory, super::WEBCHAT_CONVERSATION).await;
+        let after =
+            capabilities_snapshot(&cfg, &factory, "default", super::WEBCHAT_CONVERSATION).await;
         let read_after = after["tools"]
             .as_array()
             .and_then(|t| t.iter().find(|t| t["name"] == "read_file"))
@@ -9352,7 +9760,8 @@ mod tests {
             wirken_agent::session_id_for("default", "webchat", super::WEBCHAT_CONVERSATION);
         let agent = factory.wake("default", &session).expect("wake");
         let held = agent.lock().await;
-        let busy = capabilities_snapshot(&cfg, &factory, super::WEBCHAT_CONVERSATION).await;
+        let busy =
+            capabilities_snapshot(&cfg, &factory, "default", super::WEBCHAT_CONVERSATION).await;
         drop(held);
         assert_eq!(busy["busy"], true);
         assert!(busy["tools"].is_null() && busy["skills"].is_null());
@@ -9370,15 +9779,15 @@ mod tests {
         let factory = &routes.shared.factory;
 
         let held = factory
-            .wake("default", &webchat_session_id("c-0123456789ab"))
+            .wake("default", &webchat_session_id("default", "c-0123456789ab"))
             .expect("wake");
         let guard = held.lock().await;
 
-        let busy = capabilities_snapshot(&cfg, factory, "c-0123456789ab").await;
+        let busy = capabilities_snapshot(&cfg, factory, "default", "c-0123456789ab").await;
         assert_eq!(busy["busy"], true, "the conversation holding the agent");
         assert!(busy["tools"].is_null() && busy["skills"].is_null());
 
-        let other = capabilities_snapshot(&cfg, factory, "c-ba9876543210").await;
+        let other = capabilities_snapshot(&cfg, factory, "default", "c-ba9876543210").await;
         assert_eq!(
             other["busy"], false,
             "another conversation is another session"
@@ -9392,7 +9801,7 @@ mod tests {
         );
 
         drop(guard);
-        let freed = capabilities_snapshot(&cfg, factory, "c-0123456789ab").await;
+        let freed = capabilities_snapshot(&cfg, factory, "default", "c-0123456789ab").await;
         assert_eq!(freed["busy"], false, "the turn ended");
         assert!(freed["tools"].as_array().is_some_and(|t| !t.is_empty()));
     }
@@ -9406,7 +9815,7 @@ mod tests {
         // `the_about_panel_routes_preflight`.
         let script = page_script();
         assert_eq!(script.matches("'/api/capabilities?c='").count(), 1);
-        assert_eq!(script.matches("'/api/credentials'").count(), 1);
+        assert_eq!(script.matches("'/api/credentials?a='").count(), 1);
         let poll = script
             .split_once("async function loadStatus() {")
             .unwrap()
@@ -9423,9 +9832,9 @@ mod tests {
             .unwrap()
             .0;
         assert!(
-            extras.contains("fetchJson('/api/capabilities?c=' + encodeURIComponent(key))")
-                && extras.contains("fetchJson('/api/credentials')"),
-            "the panel asks for the conversation it was opened on"
+            extras.contains("fetchJson('/api/capabilities?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)))")
+                && extras.contains("fetchJson('/api/credentials?a=' + encodeURIComponent(agentFor(key)))"),
+            "the panel asks for the conversation it was opened on, under its agent"
         );
         assert!(
             extras.contains("if (key !== currentKey) return;"),
@@ -9436,7 +9845,7 @@ mod tests {
             "an open panel follows the switch"
         );
         assert!(
-            script.contains("if (open) { loadAboutExtras(); renderAbout(); }"),
+            script.contains("if (name === 'gateway') { loadAboutExtras(); renderAbout(); }"),
             "fetched on open, drawn as fetching first"
         );
         // Only the About renderers read the two snapshots.
@@ -9553,8 +9962,8 @@ mod tests {
         let queue = PendingApprovalQueue::new();
         let (a_id, _rx1) = queue.register(pending("default/webchat/c-0123456789ab", "x"));
         let (legacy_id, _rx2) = queue.register(pending("default/webchat/webchat-default", "y"));
-        let a = webchat_session_id("c-0123456789ab");
-        let legacy = webchat_session_id("webchat-default");
+        let a = webchat_session_id("default", "c-0123456789ab");
+        let legacy = webchat_session_id("default", "webchat-default");
         assert_eq!(
             approval_belongs_to_conversation(&queue, &a_id, &a),
             Some(true)
@@ -9617,7 +10026,10 @@ mod tests {
             "a telegram user's words",
         ));
 
-        let v = approvals_snapshot_for(&queue, Some("c-0123456789ab"));
+        let v = approvals_snapshot_for(
+            &queue,
+            Some(&webchat_session_id("default", "c-0123456789ab")),
+        );
         let mine = v["mine"].as_array().unwrap();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0]["request_id"], a_id);
@@ -9639,7 +10051,10 @@ mod tests {
         assert!(!text.contains("summarise slack"), "nor its trigger text");
         assert_eq!(v["other_channels"]["count"], 1);
 
-        let v = approvals_snapshot_for(&queue, Some("c-ba9876543210"));
+        let v = approvals_snapshot_for(
+            &queue,
+            Some(&webchat_session_id("default", "c-ba9876543210")),
+        );
         assert_eq!(v["mine"][0]["request_id"], b_id);
         assert_eq!(v["elsewhere"][0]["conversation"], "c-0123456789ab");
 
@@ -9737,7 +10152,9 @@ mod tests {
 
         let turns = OpenTurns::default();
         let turns = Arc::new(turns);
-        let _open = turns.try_open("c-ba9876543210").unwrap();
+        let _open = turns
+            .try_open(&webchat_session_id("default", "c-ba9876543210"))
+            .unwrap();
         let rows = super::super::session::active_session_rows(&cfg, None).expect("rows");
         let v = conversation_rows(&cfg, rows, &turns);
         let rows = v.as_array().unwrap();
@@ -9791,6 +10208,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         assert_eq!(
@@ -9874,16 +10292,17 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
+        assert!(script.contains(
+            "const PAGES = { '#home': 'home', '#agents': 'agents', '#gateway': 'gateway' };"
+        ));
+        assert!(route.contains("if (name) { setPageOpen(name); return; }"));
         assert!(
-            route.contains("if (location.hash === '#gateway') { setAboutOpen(true); return; }")
-        );
-        assert!(
-            route.contains("setAboutOpen(false);\n    if (key === currentKey) return;"),
+            route.contains("setPageOpen(null);\n    if (key === currentKey) return;"),
             "back to the same chat is no switch: a turn in flight keeps its stream"
         );
         assert!(script.contains("window.addEventListener('hashchange', routeFromHash);"));
-        assert!(script.contains("chatView.hidden = open;"));
-        assert!(script.contains("if (!about.hidden) { leaveGateway(); wordmark.focus(); }"));
+        assert!(script.contains("chatView.hidden = name !== null;"));
+        assert!(script.contains("if (openPage !== null) { leaveGateway(); wordmark.focus(); }"));
         assert!(script.contains("history.replaceState(null, '', '#c=' + currentKey);"));
         let page = script
             .split_once("function renderAbout() {")
@@ -9897,7 +10316,7 @@ mod tests {
             "v.appendChild(a.routes_to ? el('span', null, a.routes_to) : unknownNode());"
         ));
         assert!(page.contains(
-            "kvRow(grid, 'webchat', el('span', null, 'routes to ' + AGENT_ID + ' · this page'));"
+            "kvRow(grid, 'webchat', el('span', null, 'routes each chat to its own agent · this page'));"
         ));
         assert!(page.contains("ceilings.push(budget.ceiling_model_seconds + ' s model time');"));
         assert!(page.contains("grid.parentNode.appendChild(renderVerifyBox());"));
@@ -9924,9 +10343,9 @@ mod tests {
             .0;
         assert!(!popovers.contains("setAboutOpen("), "{popovers}");
         assert_eq!(
-            script.matches("setAboutOpen(false)").count(),
+            script.matches("setPageOpen(null)").count(),
             2,
-            "routeFromHash and leaveGatewayInPlace close the page, nothing else"
+            "routeFromHash and leaveGatewayInPlace close a page, nothing else"
         );
     }
 
@@ -9993,7 +10412,9 @@ mod tests {
     #[test]
     fn a_send_names_its_conversation_and_reads_turn_open() {
         let script = page_script();
-        assert!(script.contains("body: JSON.stringify({ message: text, conversation: key }),"));
+        assert!(script.contains(
+            "body: JSON.stringify({ message: text, conversation: key, agent: agentFor(key) }),"
+        ));
         assert!(script.contains("const TURN_OPEN_ERROR = 'turn open';"));
         assert!(script.contains("if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }"));
         assert!(script.contains("const ELSEWHERE_PLACEHOLDER = 'A turn is open in another tab — it will appear here when it ends';"));
@@ -10059,9 +10480,11 @@ mod tests {
     #[test]
     fn approvals_are_drawn_only_where_they_were_raised() {
         let script = page_script();
-        assert!(script.contains("fetch('/api/approvals?c=' + encodeURIComponent(key))"));
+        assert!(script.contains("fetch('/api/approvals?c=' + encodeURIComponent(key) + '&a=' + encodeURIComponent(agentFor(key)))"));
         assert!(script.contains("if (keyOf(req.agent_id) !== currentKey) continue;"));
-        assert!(script.contains("const body = { decision, conversation: currentKey };"));
+        assert!(script.contains(
+            "const body = { decision, conversation: currentKey, agent: currentAgent() };"
+        ));
         assert!(
             script.contains(
                 "card.appendChild(el('div', 'approval-note', said || DECISION_ELSEWHERE));"
@@ -10165,7 +10588,7 @@ mod tests {
 
     /// A key is minted on the page from random bytes, carried in the
     /// URL hash, and validated on the way back in; a page with no key
-    /// opens the legacy conversation, and every title reaches the DOM
+    /// opens Home over the legacy conversation, and every title reaches the DOM
     /// through the one text sink, falling back to the key.
     #[test]
     fn a_key_is_minted_locally_and_carried_in_the_hash() {
@@ -10311,6 +10734,7 @@ mod tests {
             &status_inputs_for(dir.path(), None),
             false,
             Some(false),
+            "default",
         )
         .await;
         let alarms = snap["audit"]["alarms"].as_array().expect("alarms listed");
@@ -10521,6 +10945,7 @@ mod tests {
                 )),
                 verify_running: Arc::new(AtomicBool::new(false)),
                 open_turns: Arc::new(OpenTurns::default()),
+                tool_counts: Arc::default(),
             };
             Self { shared, dir, flush }
         }
@@ -10622,7 +11047,7 @@ mod tests {
         llm.base_url = provider_that_never_answers().await;
         let routes = Routes::open_with(llm);
         let conv = "c-0123456789ab";
-        let session = webchat_session_id(conv);
+        let session = webchat_session_id("default", conv);
         let send = request(
             "POST /api/chat",
             &format!(r#"{{"message":"hello","conversation":"{conv}"}}"#),
@@ -10659,7 +11084,7 @@ mod tests {
             .pending_approvals
             .register(pending(&format!("{session}#sub-1"), "a child's ask"));
         let (_other, other_rx) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-ba9876543210"),
+            &webchat_session_id("default", "c-ba9876543210"),
             "another chat",
         ));
 
@@ -10710,7 +11135,7 @@ mod tests {
                 .pending_approvals
                 .list()
                 .iter()
-                .any(|e| e.session_id == webchat_session_id("c-ba9876543210")),
+                .any(|e| e.session_id == webchat_session_id("default", "c-ba9876543210")),
             "another chat's approval stays"
         );
         drop(other_rx);
@@ -10899,7 +11324,10 @@ mod tests {
 
         let log = wirken_audit::SqliteSessionLog::open(&cfg_at(routes.dir.path()).audit_db_path())
             .unwrap();
-        let handle = log.handle_for(SessionId::new(super::webchat_session_id("c-0123456789ab")));
+        let handle = log.handle_for(SessionId::new(super::webchat_session_id(
+            "default",
+            "c-0123456789ab",
+        )));
         let events: Vec<SessionEvent> = log
             .get_since(&handle, 0)
             .unwrap()
@@ -10937,7 +11365,7 @@ mod tests {
     /// The `{agent}/{channel}/{conversation}` id a webchat
     /// conversation's rows and streams are filed under.
     fn viewing(conversation: &str) -> SessionId {
-        SessionId::new(webchat_session_id(conversation))
+        SessionId::new(webchat_session_id("default", conversation))
     }
 
     // --- POST /api/verify ---
@@ -11025,7 +11453,7 @@ mod tests {
             routes
                 .shared
                 .open_turns
-                .open_age("c-0123456789ab")
+                .open_age(&webchat_session_id("default", "c-0123456789ab"))
                 .is_some(),
             "the conversation the request named is the one claimed"
         );
@@ -11062,7 +11490,7 @@ mod tests {
             routes
                 .shared
                 .open_turns
-                .open_age("c-0123456789ab")
+                .open_age(&webchat_session_id("default", "c-0123456789ab"))
                 .is_none()
         );
     }
@@ -11075,7 +11503,7 @@ mod tests {
         let held = routes
             .shared
             .open_turns
-            .try_open(WEBCHAT_CONVERSATION)
+            .try_open(&webchat_session_id("default", WEBCHAT_CONVERSATION))
             .expect("the claim");
 
         let resp = routes
@@ -11155,7 +11583,7 @@ mod tests {
             routes
                 .shared
                 .open_turns
-                .open_age(WEBCHAT_CONVERSATION)
+                .open_age(&webchat_session_id("default", WEBCHAT_CONVERSATION))
                 .is_none(),
             "a refused turn leaves no claim behind"
         );
@@ -11208,7 +11636,7 @@ mod tests {
             routes
                 .shared
                 .open_turns
-                .open_age(WEBCHAT_CONVERSATION)
+                .open_age(&webchat_session_id("default", WEBCHAT_CONVERSATION))
                 .is_none(),
             "none of these reached the claim"
         );
@@ -11237,7 +11665,7 @@ mod tests {
             routes
                 .shared
                 .open_turns
-                .open_age(WEBCHAT_CONVERSATION)
+                .open_age(&webchat_session_id("default", WEBCHAT_CONVERSATION))
                 .is_none(),
             "a refused send takes no claim"
         );
@@ -11280,11 +11708,11 @@ mod tests {
             "a telegram user's words",
         ));
         let (other_id, _rx2) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-ba9876543210"),
+            &webchat_session_id("default", "c-ba9876543210"),
             "summarise slack",
         ));
         let (mine_id, _rx3) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
 
@@ -11330,7 +11758,7 @@ mod tests {
     async fn the_decision_ack_goes_to_the_conversation_being_viewed() {
         let routes = Routes::open();
         let (request_id, _rx) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
         let (mine_tx, mut mine_rx) = tokio::sync::mpsc::channel(8);
@@ -11372,7 +11800,7 @@ mod tests {
     async fn a_decision_needs_an_origin_and_one_of_two_words() {
         let routes = Routes::open();
         let (request_id, _rx) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
 
@@ -11434,7 +11862,7 @@ mod tests {
         let held = routes
             .shared
             .factory
-            .wake("default", &webchat_session_id("c-0123456789ab"))
+            .wake("default", &webchat_session_id("default", "c-0123456789ab"))
             .expect("wake");
         let guard = held.lock().await;
 
@@ -11473,11 +11901,11 @@ mod tests {
     async fn the_listing_is_scoped_to_the_conversation_it_names() {
         let routes = Routes::open();
         let (mine_id, _rx1) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
         let (other_id, _rx2) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-ba9876543210"),
+            &webchat_session_id("default", "c-ba9876543210"),
             "summarise slack",
         ));
         let (_telegram, _rx3) = routes.shared.pending_approvals.register(pending(
@@ -11565,7 +11993,7 @@ mod tests {
         let held = routes
             .shared
             .open_turns
-            .try_open("c-0123456789ab")
+            .try_open(&webchat_session_id("default", "c-0123456789ab"))
             .expect("the claim");
 
         let resp = routes.call(&request("GET /api/sessions", "")).await;
@@ -12127,12 +12555,117 @@ mod tests {
         }
     }
 
+    /// A chat names its agent: one the gateway does not run is refused
+    /// before anything is claimed or recorded, and the agents route lists
+    /// the ones it does, with the fallback a chat that names none reaches.
+    #[tokio::test]
+    async fn a_chat_names_an_agent_the_gateway_runs() {
+        let routes = Routes::open();
+        let resp = routes
+            .call(&request(
+                "POST /api/chat",
+                r#"{"message":"hi","conversation":"c-0123456789ab","agent":"nobody"}"#,
+            ))
+            .await;
+        let (head, body) = answered(&resp);
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        assert_eq!(body["error"], "no agent by that name");
+        assert!(
+            routes
+                .shared
+                .open_turns
+                .open_age(&webchat_session_id("nobody", "c-0123456789ab"))
+                .is_none()
+        );
+        let resp = routes.call(&request("GET /api/agents", "")).await;
+        let (_, body) = answered(&resp);
+        assert_eq!(body["fallback"], "default");
+        let ids: Vec<&str> = body["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"default"), "{body}");
+        assert_eq!(body["agents"][0]["chat"], true);
+        assert!(
+            body["agents"][0]["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "webchat")
+        );
+        let resp = routes.call(&request("GET /api/status?a=nobody", "")).await;
+        assert!(answered(&resp).0.starts_with("HTTP/1.1 400"));
+    }
+
+    /// A scheduled run's approval is listed with its id, for the command
+    /// that decides it; it is not counted as another channel to decide on.
+    #[test]
+    fn a_cron_approval_is_listed_with_its_id() {
+        let queue = PendingApprovalQueue::new();
+        let (id, _rx) = queue.register(pending("default/cron/daily", "the job"));
+        let v = approvals_snapshot_for(&queue, None);
+        assert_eq!(v["cron"][0]["request_id"], id);
+        assert_eq!(v["other_channels"]["count"], 0);
+    }
+
+    /// Home holds one box with the picker, what waits on you (WebChat
+    /// approvals with time left and Open, other channels to decide
+    /// there, a cron approval's command) and the agents. "+ new" opens
+    /// it. The Agents page has a card per agent and the commands to add
+    /// one. Every request about a chat carries its agent.
+    #[test]
+    fn home_and_the_agents_page_start_and_list_chats_by_agent() {
+        let script = page_script();
+        assert!(HTML.contains(
+            r#"<section id="home" class="gateway-page" aria-label="Home" hidden></section>"#
+        ));
+        assert!(HTML.contains(r#"<button id="rail-agents" class="rail-row rail-link" type="button"><div class="rail-title">Agents</div></button>"#));
+        assert!(
+            script
+                .contains("railNew.addEventListener('click', () => { location.hash = 'home'; });")
+        );
+        assert!(script.contains(
+            "for (const a of chatAgents()) {\n    const opt = el('option', null, a.id);"
+        ));
+        assert!(script.contains("startChatWith(pick.value, t);"));
+        assert!(script.contains("draftAgents.set(key, agent);"));
+        assert!(script.contains("waiting.appendChild(el('h2', null, 'Waiting on you'));"));
+        assert!(script.contains("' on ' + channel + ' · decide there'"));
+        assert!(
+            script
+                .contains("codeBlock(null, 'wirken permissions pending approve ' + c.request_id)")
+        );
+        assert!(script.contains("leftWords(deadline) + ', then it is denied'"));
+        assert!(script.contains("add.appendChild(codeBlock(null, 'wirken agents add'));"));
+        assert!(script.contains("add.appendChild(codeBlock(null, 'wirken preset list'));"));
+        assert!(
+            script.contains("agentCard(a, true, (id) => startChatWith(id, null))"),
+            "Message on the Agents page opens a new chat with that agent"
+        );
+        assert!(script.contains(
+            "const firstPage = PAGES[location.hash] || (conversationFromHash() ? null : 'home');"
+        ));
+        assert!(
+            !script.contains("|| 'default'"),
+            "the page names no agent of its own"
+        );
+        assert!(
+            script.contains("function logIdFor(key) { return agentFor(key) + '/webchat/' + key; }")
+        );
+        assert!(
+            !script.contains("AGENT_ID"),
+            "no agent is written into the page"
+        );
+    }
+
     /// A read-only shell request in the sandbox, raised in `conversation`.
     fn inspection_request(
         conversation: &str,
         verb: &str,
     ) -> wirken_gateway::pending_approvals::PendingRequest {
-        let mut r = pending(&webchat_session_id(conversation), "look around");
+        let mut r = pending(&webchat_session_id("default", conversation), "look around");
         r.action_key = format!("shell:{verb}");
         r.requested_tier = "tier2".into();
         r.exec_runtime = Some("docker".into());
@@ -12158,7 +12691,7 @@ mod tests {
     async fn a_chat_grant_is_checked_recorded_and_turned_off() {
         let routes = Routes::open();
         let conv = "c-0123456789ab";
-        let session = webchat_session_id(conv);
+        let session = webchat_session_id("default", conv);
         let store = routes.shared.factory.permission_store().unwrap();
         let ls = wirken_gateway::permissions::Action::ShellExec {
             pattern: "ls".into(),
@@ -12307,7 +12840,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let (id, rx) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
         let resp = routes
@@ -12326,7 +12859,7 @@ mod tests {
         }
 
         let (id, rx) = routes.shared.pending_approvals.register(pending(
-            &webchat_session_id("c-0123456789ab"),
+            &webchat_session_id("default", "c-0123456789ab"),
             "roll staging back",
         ));
         let resp = routes

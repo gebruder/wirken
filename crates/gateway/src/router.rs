@@ -2,6 +2,10 @@ use std::sync::RwLock;
 
 use crate::error::GatewayError;
 
+/// The agent a message reaches on a channel no binding names: the one
+/// `wirken run` always builds.
+pub const UNBOUND_AGENT: &str = "default";
+
 /// A routing binding: maps a channel + optional conversation pattern to an agent.
 #[derive(Debug, Clone)]
 pub struct RouteBinding {

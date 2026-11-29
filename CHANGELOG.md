@@ -10,16 +10,6 @@ tagged.
 
 ## [Unreleased]
 
-- `wirken agents set <ID> --role "SENTENCE"` stores a one-line role for an agent
-  and `--clear-role` removes it; `agents list` shows it. The gateway reads the
-  role, else the agent's preset description, without starting the agent
-  (`role_sets_reads_survives_update_and_clears`,
-  `role_refuses_empty_long_and_multiline_values`,
-  `agents_set_parses_role_and_clear_role`,
-  `role_or_preset_description_prefers_the_stored_role`,
-  `role_or_preset_description_falls_back_to_the_preset_description`,
-  `role_or_preset_description_is_none_without_either`).
-
 ### Operator notes
 
 - An installed Zirkel preset loads again only after `wirken preset install
@@ -55,6 +45,15 @@ tagged.
 
 ### Added
 
+- `wirken agents set <ID> --role "SENTENCE"` stores a one-line role for an agent
+  and `--clear-role` removes it; `agents list` shows it. The gateway reads the
+  role, else the agent's preset description, without starting the agent
+  (`role_sets_reads_survives_update_and_clears`,
+  `role_refuses_empty_long_and_multiline_values`,
+  `agents_set_parses_role_and_clear_role`,
+  `role_or_preset_description_prefers_the_stored_role`,
+  `role_or_preset_description_falls_back_to_the_preset_description`,
+  `role_or_preset_description_is_none_without_either`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.
@@ -145,6 +144,26 @@ tagged.
   longer locks while the agent works or an approval is open; it still locks
   while the audit writer is halted or a turn is open in another tab
   (`a_message_sent_during_a_turn_waits_its_turn`).
+- A WebChat chat belongs to one agent. `/api/chat` and every route about a
+  chat take the agent, checked against the agents the gateway runs; a request
+  that names none reaches the agent unbound channels reach. The sessions store
+  records the agent, so two agents' chats with one key are two sessions, and
+  a session-scoped grant is live only for its own agent's chat. A WebChat
+  session stored before is the default agent's
+  (`two_agents_conversations_with_one_id_are_two_sessions`,
+  `a_store_from_before_the_agent_column_gains_it`,
+  `a_chat_names_an_agent_the_gateway_runs`).
+- WebChat has a Home page at `#home`, which "+ new" and a load naming no chat
+  open: one message box with
+  an agent picker, what is waiting on you (WebChat approvals with the time
+  left, other channels' as "N on <channel> · decide there", a scheduled run's
+  with `wirken permissions pending approve <id>` to copy), and the agents. An
+  Agents page at `#agents` has a card per agent with its role, model, tools,
+  network and channels, Message to start a chat with it, and the commands that
+  add one. `GET /api/agents` lists
+  them without waking any
+  (`home_and_the_agents_page_start_and_list_chats_by_agent`,
+  `a_cron_approval_is_listed_with_its_id`).
 
 ### Fixed
 
