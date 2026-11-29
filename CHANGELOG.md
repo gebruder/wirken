@@ -216,6 +216,9 @@ tagged.
 
 ### Fixed
 
+- WebChat's context figure counts a turn's model calls only: a compaction
+  summary's call is not the chat's context
+  (`the_events_route_reports_the_context_against_the_budget`).
 - WebChat reads a request whole however its bytes arrive, its body up to 1 MiB.
   A larger one is answered 413 and the page says the message is too long to
   send (`a_request_is_read_whole_and_one_too_large_is_refused`).

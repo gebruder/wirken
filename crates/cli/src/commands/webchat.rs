@@ -6333,7 +6333,10 @@ pub fn session_events(
     // session holds now. A compaction after it leaves it unknown until
     // the next reply.
     let mut context_tokens: Option<u64> = None;
-    let mut last_provider = String::new();
+    // Each request's provider, and whether it was a turn's call and not
+    // a side call such as a compaction summary, whose prompt is not the
+    // conversation.
+    let mut requests: HashMap<String, (String, bool)> = HashMap::new();
 
     for row in &rows {
         head_seq = Some(row.seq);
@@ -6396,9 +6399,10 @@ pub fn session_events(
                 provider,
                 model,
                 request_id,
+                purpose,
                 ..
             } => {
-                last_provider.clone_from(provider);
+                requests.insert(request_id.clone(), (provider.clone(), purpose.is_turn()));
                 Some(json!({
                     "kind": "llm_request", "provider": provider, "model": model, "request_id": request_id,
                 }))
@@ -6424,15 +6428,17 @@ pub fn session_events(
                 ..
             } => {
                 llm_calls += 1;
-                // Anthropic counts cached prompt tokens apart from
-                // input_tokens; the other providers count them inside it.
-                let cached = if last_provider == "anthropic" {
-                    u64::from(*cache_read_input_tokens)
-                } else {
-                    0
-                };
-                context_tokens =
-                    Some(u64::from(*inp) + u64::from(*cache_creation_input_tokens) + cached);
+                if let Some((provider, true)) = requests.get(request_id) {
+                    // Anthropic counts cached prompt tokens apart from
+                    // input_tokens; the other providers count them inside it.
+                    let cached = if provider == "anthropic" {
+                        u64::from(*cache_read_input_tokens)
+                    } else {
+                        0
+                    };
+                    context_tokens =
+                        Some(u64::from(*inp) + u64::from(*cache_creation_input_tokens) + cached);
+                }
                 input_tokens += u64::from(*inp);
                 output_tokens += u64::from(*out);
                 match total_cost_usd_micros {
@@ -13512,7 +13518,12 @@ mod tests {
 
         let log = routes.shared.factory.session_log();
         let handle = log.handle_for(SessionId::new(session.clone()));
-        let call = |provider: &str, id: &str, input: u32, created: u32, read: u32| {
+        let call_for = |purpose: wirken_audit::LlmCallPurpose,
+                        provider: &str,
+                        id: &str,
+                        input: u32,
+                        created: u32,
+                        read: u32| {
             [
                 SessionEvent::LlmRequest {
                     provider: provider.into(),
@@ -13525,7 +13536,7 @@ mod tests {
                     credential_id: None,
                     sender_id: None,
                     request_bytes: None,
-                    purpose: Default::default(),
+                    purpose,
                     step: None,
                 },
                 SessionEvent::LlmResponse {
@@ -13549,6 +13560,9 @@ mod tests {
                     estimated_cost_usd_micros: None,
                 },
             ]
+        };
+        let call = |provider: &str, id: &str, input: u32, created: u32, read: u32| {
+            call_for(Default::default(), provider, id, input, created, read)
         };
         for event in call("openai", "r1", 1_000, 0, 200) {
             log.append(&handle, TrustLevel::System, event).unwrap();
@@ -13579,6 +13593,25 @@ mod tests {
         assert_eq!(
             body["context_tokens"], 1_000,
             "Anthropic counts cached tokens apart"
+        );
+
+        // A compaction summary is a side call: its prompt is the trimmed
+        // messages, not the chat.
+        for event in call_for(
+            wirken_audit::LlmCallPurpose::CompactionSummary,
+            "anthropic",
+            "r3",
+            600,
+            0,
+            0,
+        ) {
+            log.append(&handle, TrustLevel::System, event).unwrap();
+        }
+        let resp = routes.call(&request(&events(&session), "")).await;
+        assert_eq!(
+            answered(&resp).1["context_tokens"],
+            1_000,
+            "a summary call is not the chat's context"
         );
     }
 
