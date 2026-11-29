@@ -28,6 +28,9 @@ tagged.
 - WebChat drops `GET /api/sessions/{id}`, a transcript route that took any
   channel's session id. The page reads a session through
   `/api/sessions/{id}/events`, which serves webchat sessions only.
+- WebChat checks a chat request's origin before its rate limit, so a request
+  from another origin spends none of the page's quota
+  (`a_refused_origin_spends_no_rate_limit_token`).
 
 ### Fixed
 

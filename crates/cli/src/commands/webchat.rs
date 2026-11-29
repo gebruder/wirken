@@ -3098,24 +3098,14 @@ fn route_sessions(req: &Request<'_>, shared: &Shared) -> Response {
 /// written and before any stream is opened. What comes back on the
 /// accepted path is a claimed turn for [`run_turn`] to stream.
 async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
-    // Rate-limit before any other work. A spinning client (runaway
-    // browser tab, naive CSRF, scripted abuse) would otherwise drive
-    // unbounded LLM spend on the operator's API key. Burst-tolerant
-    // via GCRA.
-    if let Err(retry_after) = shared.rate_limit.check() {
-        return Response::Complete(json_rate_limited(
-            r#"{"error":"rate limit exceeded"}"#,
-            retry_after,
-        ));
-    }
-
     // CSRF defence: a browser request must carry an `Origin` header
     // matching the WebChat origin. A page on attacker.com that POSTs
     // to http://127.0.0.1:18790/api/chat would carry
     // `Origin: https://attacker.com`; without this check the
     // browser's same-origin policy blocks the SSE response read but
     // the agent still runs the prompt and bills the operator's API
-    // key.
+    // key. It comes before the rate limit, so a refused origin spends
+    // none of this page's quota.
     //
     // `WIRKEN_WEBCHAT_ALLOW_NO_ORIGIN=1` opts out for non-browser
     // scripts that don't send Origin (curl, shell pipelines). When
@@ -3123,6 +3113,16 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     // `Origin` header is still validated when present.
     if let Some(resp) = api_preflight(req.raw, shared.port, true) {
         return Response::Complete(resp);
+    }
+
+    // Rate-limit before any other work. A spinning client (runaway
+    // browser tab, scripted abuse) would otherwise drive unbounded LLM
+    // spend on the operator's API key. Burst-tolerant via GCRA.
+    if let Err(retry_after) = shared.rate_limit.check() {
+        return Response::Complete(json_rate_limited(
+            r#"{"error":"rate limit exceeded"}"#,
+            retry_after,
+        ));
     }
 
     let json: serde_json::Value = serde_json::from_str(req.body()).unwrap_or_default();
@@ -9506,6 +9506,27 @@ mod tests {
                 .open_age(WEBCHAT_CONVERSATION)
                 .is_none(),
             "a refused send takes no claim"
+        );
+    }
+
+    /// A refused origin is answered before the rate limit, so a page
+    /// on another origin cannot spend this page's quota.
+    #[tokio::test]
+    async fn a_refused_origin_spends_no_rate_limit_token() {
+        let routes = Routes::open();
+        for _ in 0..WEBCHAT_MAX_POSTS_PER_MIN {
+            let resp = routes
+                .call(&request_from(
+                    "https://attacker.example",
+                    "POST /api/chat",
+                    r#"{"message":"hi"}"#,
+                ))
+                .await;
+            assert_eq!(answered(&resp).1["error"], "forbidden origin");
+        }
+        assert!(
+            routes.shared.rate_limit.check().is_ok(),
+            "the quota is untouched"
         );
     }
 
