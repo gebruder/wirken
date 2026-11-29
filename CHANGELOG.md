@@ -19,6 +19,10 @@ tagged.
 
 ### Security
 
+- `curve25519-dalek`, under the signing keys through `ed25519-dalek` 3, moves to
+  5.1.0, past RUSTSEC-2026-0620: scalar multiplication on the AVX-512 backend.
+  No Wirken build selects that backend; a source build with
+  `-C target-cpu=native` on an AVX-512 CPU would have.
 - An agent built from the Zirkel preset attaches the librarian only, so the
   preset gives it `sqlite_query` and no other tool. The aggregator is marked
   `orchestrator-only` and agent construction skips such skills; `wirken zirkel
