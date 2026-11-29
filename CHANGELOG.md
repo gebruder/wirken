@@ -68,6 +68,18 @@ tagged.
   the last line of its newest WebChat chat and when. A running tool is named
   without its arguments and another channel's text is not served. It wakes no
   agent (`the_activity_route_reads_each_agent_without_waking_it`).
+- Each agent has a mark in WebChat: a tile and glyph, with its state in a pip
+  at the corner (none idle, hollow thinking, filled working, a bright pip in a
+  ring waiting on you, an outline with a square pip stopped). The states read
+  without motion; motion runs only when the system allows it. The default agent
+  keeps the square with linked loops, and any other agent takes a shape and a
+  colour from its id. The rail lists the agents as contacts above Chats, with
+  their mark, last line and time, and the Home and Agents cards carry the mark.
+  The working line is the agent's mark, what it is doing ("Thinking", "Running
+  grep", "Waiting on you", "Working in another tab") and for how long, in place
+  of the turn line's strings
+  (`marks_carry_the_state_and_the_rail_lists_the_agents`,
+  `the_working_line_is_the_mark_and_what_the_agent_does`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.

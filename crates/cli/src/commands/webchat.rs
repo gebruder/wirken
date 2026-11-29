@@ -254,6 +254,11 @@ const HTML: &str = r#"<!DOCTYPE html>
     --radius-md: 8px;
     --radius-lg: 14px;
     --mono: ui-monospace, Menlo, monospace;
+    /* Agent marks: the glyph ink and the tile colours. */
+    --ink: #14131c;
+    --a-default: #8f7ff0;
+    --a-teal: #2fb5a6;
+    --a-amber: #e0913a;
   }
   @media (prefers-color-scheme: light) {
     :root {
@@ -272,6 +277,11 @@ const HTML: &str = r#"<!DOCTYPE html>
       --danger-soft: rgba(179,38,30,.08);
       --sunk: rgba(23,24,29,.06);
       --shadow: rgba(23,24,29,.14);
+      /* The marks keep their colours in both themes. */
+      --ink: #14131c;
+      --a-default: #8f7ff0;
+      --a-teal: #2fb5a6;
+      --a-amber: #e0913a;
     }
   }
   /* Shades of the tokens above, the same in both sets. */
@@ -409,7 +419,7 @@ const HTML: &str = r#"<!DOCTYPE html>
   .wait-item .wait-text { flex: 1; min-width: 0; }
   .wait-item .hedge { color: var(--muted); font-size: 12px; }
   .agent-card { padding: 14px 16px; border-radius: var(--radius-md); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); margin-bottom: 10px; }
-  .agent-card h2 { font-size: 15px; font-weight: 600; display: flex; gap: 10px; align-items: baseline; }
+  .agent-card h2, .gw-section .agent-card h2 { font-size: 15px; font-weight: 600; text-transform: none; letter-spacing: 0; color: var(--fg); margin-bottom: 0; display: flex; gap: 10px; align-items: center; }
   .agent-card .role { color: var(--fg-2); margin: 4px 0 10px; }
   .agent-card .kv { padding: 0; background: none; box-shadow: none; }
   .agent-card .btn { margin-top: 10px; }
@@ -532,17 +542,47 @@ const HTML: &str = r#"<!DOCTYPE html>
   .decision { align-self: flex-start; font-size: 12.5px; color: var(--muted); padding: 4px 0; }
   .decision .glyph { display: inline-block; width: 14px; text-align: center; color: var(--accent); }
 
-  #turnline { display: flex; gap: 8px; align-items: center; padding: 0 24px 8px; font-size: 12.5px; color: var(--muted); flex: none; }
+  #turnline { display: flex; gap: 10px; align-items: center; padding: 0 24px 8px; font-size: 13.5px; color: var(--fg); flex: none; }
+  #turnage { font-size: 12.5px; color: var(--muted); }
   .btn-stop { padding: 2px 10px; font-size: 12px; margin-left: 4px; }
-  .dots { display: inline-flex; gap: 3px; }
-  .dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent); }
-  .dots i:nth-child(2) { opacity: .5; } .dots i:nth-child(3) { opacity: .25; }
+  /* A mark is the agent's tile with its glyph; the state is the pip at
+     its corner, so every state reads still: none idle, hollow thinking,
+     filled working, a bright pip in a ring waiting on you, an outline
+     with a square pip stopped. Motion is added only where the system
+     allows it. */
+  .mark { flex: none; position: relative; display: inline-flex; border-radius: 30%; }
+  .mark.round { border-radius: 50%; }
+  .mark svg { display: block; }
+  .mark .pip { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border-radius: 50%; box-shadow: 0 0 0 2.5px var(--panel); }
+  .mark.thinking .pip { background: var(--panel); border: 2px solid var(--accent); }
+  .mark.working .pip { background: var(--accent); }
+  .mark.waiting { box-shadow: 0 0 0 2px var(--fg); }
+  .mark.waiting .pip { right: -4px; bottom: -4px; width: 11px; height: 11px; background: var(--fg); }
+  .mark.stopped .pip { border-radius: 2px; background: var(--muted); }
+  .mark.big .pip { width: 17px; height: 17px; }
+  .mark.big.waiting .pip { width: 19px; height: 19px; }
+  .mark.thinking .glyph { opacity: .5; }
+  .mark.working .step + .step { opacity: .28; }
+  .mark .spin { transform-origin: 20px 20px; transform: rotate(120deg); }
   @media (prefers-reduced-motion: no-preference) {
-    .dots.pulse i { animation: pulse 1.2s infinite ease-in-out; }
-    .dots.pulse i:nth-child(2) { animation-delay: .2s; } .dots.pulse i:nth-child(3) { animation-delay: .4s; }
-    @keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+    .mark.thinking .glyph { animation: mark-breathe 2.4s ease-in-out infinite; }
+    .mark.working .step { animation: mark-step 1.4s ease-in-out infinite; }
+    .mark.working .step + .step { animation-delay: -0.7s; }
+    .mark.working .spin { animation: mark-spin 2.4s linear infinite; }
+    .mark.waiting { animation: mark-halo 1.8s ease-out infinite; }
+    @keyframes mark-breathe { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+    @keyframes mark-step { 0%, 100% { opacity: .28; } 50% { opacity: 1; } }
+    @keyframes mark-spin { from { transform: rotate(120deg); } to { transform: rotate(480deg); } }
+    @keyframes mark-halo { 0% { box-shadow: 0 0 0 2px var(--fg); } 80%, 100% { box-shadow: 0 0 0 8px transparent; } }
     .approval, .block, #notice, .rail-row { transition: opacity 140ms ease-out; }
   }
+  /* The agents as contacts, above the chats. */
+  .contact { display: flex; gap: 10px; align-items: center; }
+  .contact-words { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .contact-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .contact-top .rail-title { font-weight: 600; }
+  .contact-top .rail-meta { margin-top: 0; }
+  .contact-line { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* Notices sit directly above the composer: not-sent, connection lost. */
   #notice { margin: 0 24px 8px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; display: flex; gap: 10px; align-items: center; flex: none; }
@@ -637,6 +677,7 @@ const HTML: &str = r#"<!DOCTYPE html>
 <div id="shell">
   <nav id="rail" aria-label="Chats, archives and the gateway">
     <div class="rail-top"><button id="wordmark" type="button" aria-expanded="false" aria-controls="about">wirken</button><button id="rail-new" class="rail-new" type="button" title="Start a new conversation">+ new</button></div>
+    <div id="rail-contacts" class="rail-section" aria-label="Agents"></div>
     <div class="rail-section"><div class="rail-label">Chats</div><div id="rail-conversations"></div><div id="rail-foot" class="rail-foot"></div></div>
     <div id="rail-archives-section" class="rail-section" hidden><div class="rail-label">Archives</div><div id="rail-archives"></div></div>
     <div class="rail-nav">
@@ -650,7 +691,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <div id="chat-view">
     <section id="conversation" aria-live="polite" aria-label="Conversation"><div id="thread"></div></section>
     <div id="queue" aria-label="Messages waiting their turn" hidden></div>
-    <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span><button id="stop-turn" class="btn btn-stop" type="button" hidden>Stop</button></div>
+    <div id="turnline" hidden><span id="turnmark"></span><span id="turntext"></span><span id="turnage"></span><button id="stop-turn" class="btn btn-stop" type="button" hidden>Stop</button></div>
     <div id="notice" role="status" hidden></div>
     <div id="grants-bar" hidden></div>
     <form id="composer">
@@ -691,6 +732,8 @@ const conversation = document.getElementById('conversation');
 const thread = document.getElementById('thread');
 const turnline = document.getElementById('turnline');
 const turntext = document.getElementById('turntext');
+const turnmark = document.getElementById('turnmark');
+const turnage = document.getElementById('turnage');
 const stopTurn = document.getElementById('stop-turn');
 const notice = document.getElementById('notice');
 const grantsBar = document.getElementById('grants-bar');
@@ -703,6 +746,7 @@ const readonlyText = document.getElementById('readonly-text');
 const backToLive = document.getElementById('back-to-live');
 const rail = document.getElementById('rail');
 const railConversations = document.getElementById('rail-conversations');
+const railContacts = document.getElementById('rail-contacts');
 const railArchives = document.getElementById('rail-archives');
 const railNew = document.getElementById('rail-new');
 const railFoot = document.getElementById('rail-foot');
@@ -993,11 +1037,222 @@ async function stopThisTurn() {
   pollEventsFor(5000);
 }
 stopTurn.addEventListener('click', stopThisTurn);
-function setTurn(text) {
-  if (text === null) { turnline.hidden = true; stopTurn.hidden = true; setText(turntext, ''); return; }
+// --- Marks: each agent's tile, its state in the pip at its corner ---
+// The agent unbound channels reach keeps the square with linked loops.
+// Any other agent gets one of the other drawn shapes and a colour from
+// its id, so it keeps the same mark.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MARK_SHAPES = ['round', 'cut'];
+const MARK_COLOURS = ['var(--a-teal)', 'var(--a-amber)'];
+const MARK_WORDS = { idle: 'idle', thinking: 'thinking', working: 'working', waiting: 'waiting on you', stopped: 'stopped' };
+function idHash(id) {
+  let h = 2166136261;
+  for (const c of String(id)) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return h;
+}
+function markLook(id) {
+  if (fallbackAgent !== null && id === fallbackAgent) return { shape: 'square', colour: 'var(--a-default)' };
+  const h = idHash(id);
+  return { shape: MARK_SHAPES[h % 2], colour: MARK_COLOURS[(h >>> 1) % 2] };
+}
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const k of Object.keys(attrs)) node.setAttribute(k, String(attrs[k]));
+  return node;
+}
+// state is idle, thinking, working, waiting or stopped.
+function markNode(id, state, size) {
+  const look = markLook(id);
+  const stopped = state === 'stopped';
+  const node = el('span', 'mark ' + state + (look.shape === 'round' ? ' round' : '') + (size >= 48 ? ' big' : ''));
+  node.dataset.mark = id;
+  node.setAttribute('role', 'img');
+  node.setAttribute('aria-label', id + ', ' + MARK_WORDS[state]);
+  const svg = svgEl('svg', { width: size, height: size, viewBox: '0 0 40 40', 'aria-hidden': 'true' });
+  const tile = look.shape === 'square' ? svgEl('rect', { width: 40, height: 40, rx: 12 })
+    : look.shape === 'round' ? svgEl('circle', { cx: 20, cy: 20, r: 20 })
+    : svgEl('path', { d: 'M12 0H27L40 13V28a12 12 0 01-12 12H12A12 12 0 010 28V12A12 12 0 0112 0z' });
+  // Stopped empties the tile to its outline, drawn in the tile's colour.
+  if (stopped) {
+    tile.setAttribute('fill', 'none');
+    tile.setAttribute('stroke-width', '2.6');
+    tile.style.stroke = look.colour;
+    const inset = svgEl('g', { transform: 'translate(1.6 1.6) scale(.92)' });
+    inset.appendChild(tile);
+    svg.appendChild(inset);
+  } else {
+    tile.style.fill = look.colour;
+    svg.appendChild(tile);
+  }
+  const ink = stopped ? look.colour : 'var(--ink)';
+  const glyph = svgEl('g', { class: 'glyph' });
+  if (look.shape === 'round') {
+    const ring = svgEl('circle', { cx: 20, cy: 20, r: 8.5, fill: 'none', 'stroke-width': 3 });
+    ring.style.stroke = ink;
+    const point = svgEl('circle', { cx: 26, cy: 14, r: 3.4, class: 'spin' });
+    point.style.fill = ink;
+    glyph.appendChild(ring);
+    glyph.appendChild(point);
+  } else {
+    glyph.setAttribute('fill', 'none');
+    glyph.setAttribute('stroke-width', '3');
+    glyph.setAttribute(look.shape === 'square' ? 'stroke-linejoin' : 'stroke-linecap', 'round');
+    glyph.style.stroke = ink;
+    const parts = look.shape === 'square'
+      ? [svgEl('rect', { x: 9, y: 9, width: 14, height: 14, rx: 3 }), svgEl('rect', { x: 17, y: 17, width: 14, height: 14, rx: 3 })]
+      : [svgEl('path', { d: 'M10 16c3.3-4 6.7-4 10 0s6.7 4 10 0' }), svgEl('path', { d: 'M10 25c3.3-4 6.7-4 10 0s6.7 4 10 0' })];
+    for (const part of parts) { part.setAttribute('class', 'step'); glyph.appendChild(part); }
+  }
+  svg.appendChild(glyph);
+  node.appendChild(svg);
+  if (state !== 'idle') node.appendChild(el('span', 'pip'));
+  return node;
+}
+
+// --- What each agent is doing, from the activity route ---
+// null until the first answer: the contacts say unknown, not idle.
+let activity = null;
+const ACTIVITY_POLL_MS = 3000;
+function activityOf(id) {
+  if (!activity) return null;
+  return activity.find((a) => a.id === id) || null;
+}
+function markState(a) {
+  if (!a) return 'idle';
+  if (a.stopped === true) return 'stopped';
+  if (a.approvals_open > 0) return 'waiting';
+  if (a.tool_running) return 'working';
+  if (a.model_call_open) return 'thinking';
+  return 'idle';
+}
+async function loadActivity() {
+  try {
+    const res = await fetch('/api/activity');
+    activity = res.ok ? ((await res.json()).agents || []) : null;
+  } catch (e) { activity = null; }
+  renderContacts();
+  drawTurn();
+  // The cards on Home and the Agents page keep their marks current.
+  for (const m of document.querySelectorAll('.agent-card .mark')) {
+    const state = markState(activityOf(m.dataset.mark));
+    if (!m.classList.contains(state)) m.replaceWith(markNode(m.dataset.mark, state, 30));
+  }
+}
+
+// --- The working line: the agent's mark, what it is doing, how long ---
+// The state comes from the chat itself: a card open here is waiting on
+// you, a call whose row has no result is a tool running, else the model.
+let turnShown = null;    // null hidden; 'open', 'waiting' or 'elsewhere'
+let turnSince = 0;       // when this page saw the turn open
+let turnTicker = null;
+let turnMarkDrawn = '';  // the mark drawn, redrawn only when it changes
+function setTurn(state) {
+  if (state === null) {
+    turnShown = null;
+    turnSince = 0;
+    turnMarkDrawn = '';
+    turnline.hidden = true;
+    stopTurn.hidden = true;
+    clear(turnmark);
+    setText(turntext, '');
+    setText(turnage, '');
+    if (turnTicker) { clearInterval(turnTicker); turnTicker = null; }
+    return;
+  }
+  if (!turnSince) turnSince = Date.now();
+  turnShown = state;
   turnline.hidden = false;
   stopTurn.hidden = !(turnOpen || elsewhereTurn);
-  setText(turntext, text);
+  drawTurn();
+  if (!turnTicker) turnTicker = setInterval(drawTurn, 1000);
+}
+// The tool the chat is running: the first call of a round with no
+// result, an exec named by its command's first word.
+function runningTool() {
+  for (const entry of toolRows.values()) {
+    if (entry.result || !entry.glyph.classList.contains('running')) continue;
+    if (entry.call.name === 'exec') {
+      const verb = compactArgs(entry.call).trim().split(/\s+/)[0];
+      if (verb) return verb;
+    }
+    return entry.call.name;
+  }
+  return null;
+}
+function turnNow() {
+  if (turnShown === 'elsewhere') {
+    return { state: markState(activityOf(currentAgent())), words: 'Working in another tab' };
+  }
+  if (turnShown === 'waiting' || approvalCurrent) return { state: 'waiting', words: 'Waiting on you' };
+  const tool = runningTool();
+  if (tool) return { state: 'working', words: 'Running ' + tool };
+  return { state: 'thinking', words: 'Thinking' };
+}
+function drawTurn() {
+  if (turnShown === null) return;
+  const now = turnNow();
+  const agent = currentAgent();
+  if (turnMarkDrawn !== agent + ':' + now.state) {
+    clear(turnmark);
+    turnmark.appendChild(markNode(agent, now.state, 22));
+    turnMarkDrawn = agent + ':' + now.state;
+  }
+  setText(turntext, now.words);
+  const age = turnShown === 'elsewhere' && elsewhereTurn
+    ? elsewhereTurn.age + Math.floor((Date.now() - elsewhereTurn.seenAt) / 1000)
+    : Math.floor((Date.now() - turnSince) / 1000);
+  setText(turnage, ageWords(age));
+}
+
+// --- The agents as contacts, above the chats ---
+// Drawn again only when what a contact shows changes, so a mark's
+// motion is not restarted by every poll.
+let contactsDrawn = null;
+function contactLine(state, now) {
+  if (state === 'stopped') return 'Stopped';
+  if (state === 'waiting') return 'Is asking you something';
+  if (state === 'working') return 'Running ' + (now.tool || 'a tool');
+  if (state === 'thinking') return 'Thinking';
+  return now.last_line || '';
+}
+function renderContacts() {
+  const list = chatAgents().map((a) => {
+    const now = activityOf(a.id);
+    const state = markState(now);
+    return {
+      id: a.id,
+      state,
+      known: now !== null,
+      line: now ? contactLine(state, now) : '',
+      when: !now ? '' : (state === 'idle' || state === 'stopped') ? (now.last_at ? sinceWords(now.last_at) : '') : 'now',
+    };
+  });
+  const drawn = JSON.stringify(list);
+  if (drawn === contactsDrawn) return;
+  contactsDrawn = drawn;
+  clear(railContacts);
+  for (const c of list) {
+    const row = el('button', 'rail-row contact');
+    row.type = 'button';
+    row.appendChild(markNode(c.id, c.state, 30));
+    const words = el('span', 'contact-words');
+    const top = el('span', 'contact-top');
+    top.appendChild(el('span', 'rail-title', c.id));
+    top.appendChild(el('span', 'rail-meta', c.when));
+    words.appendChild(top);
+    const line = el('span', 'contact-line', c.line);
+    if (!c.known) line.appendChild(unknownNode());
+    words.appendChild(line);
+    row.appendChild(words);
+    row.addEventListener('click', () => openAgent(c.id));
+    railContacts.appendChild(row);
+  }
+}
+// A contact opens the agent's newest chat, or a new one with it.
+function openAgent(id) {
+  const row = railRows.find((r) => String(r.log_id).split('/')[0] === id);
+  if (row) openConversation(keyOf(row.log_id));
+  else startChatWith(id, null);
 }
 // The field is sized to what it shows, the placeholder included: a
 // locked sentence that does not fit one line gets a second, never a
@@ -1344,7 +1599,7 @@ function renderApproval(ev) {
 
   thread.appendChild(card);
   scrollToEnd();
-  setTurn('turn open · agent holding on your decision');
+  setTurn('waiting');
   setComposerHint(askingHint());
 
   const ticker = setInterval(() => {
@@ -1429,7 +1684,7 @@ function ackApproval(requestId, result) {
       renderApproval(approvalQueue.shift());
       renderApprovalQueueLine();
     } else if (turnOpen) {
-      setTurn('turn open');
+      setTurn('open');
       setComposerHint(workingHint());
     } else {
       setTurn(null);
@@ -1553,7 +1808,7 @@ async function sendText(text) {
   if (emptyState) emptyState.remove();
   turnOpen = true;
   setComposerHint(workingHint());
-  setTurn('thinking');
+  setTurn('open');
   const userNode = addUser(text);
   startEventPolling();
   const key = currentKey;
@@ -1632,10 +1887,10 @@ async function sendText(text) {
             if (!liveAssistant) liveAssistant = addAssistant('');
             liveReceived += event.text;
             renderMarkdown(liveAssistant, liveReceived);
-            setTurn(approvalCurrent ? 'turn open · agent holding on your decision' : 'turn open');
+            setTurn(approvalCurrent ? 'waiting' : 'open');
             scrollToEnd();
           } else if (event.type === 'thinking') {
-            if (!liveAssistant && !approvalCurrent) setTurn('turn open · the model is thinking');
+            if (!liveAssistant && !approvalCurrent) setTurn('open');
           } else if (event.type === 'error') {
             terminal = true;
             const msg = String(event.text || '');
@@ -2008,6 +2263,8 @@ function renderEvent(ev, live) {
   }
   renderTurnSummary(turn);
   if (!details.hidden && detailsTab === 'turn') renderTurnPane();
+  // A call row or its result changes what the working line says.
+  drawTurn();
 }
 // A decision row settles whatever stood for it: the open card, the
 // line the ack drew, or nothing yet. The row is what makes it recorded.
@@ -2016,7 +2273,7 @@ function settleDecision(actionKey, line, glyph, live) {
     const card = document.getElementById('approval-' + approvalCurrent.request_id);
     if (card) card.replaceWith(addDecision(line, glyph));
     approvalCurrent = null;
-    if (turnOpen) { setTurn('turn open'); setComposerHint(workingHint()); }
+    if (turnOpen) { setTurn('open'); setComposerHint(workingHint()); }
     return;
   }
   const existing = decisionLines.get(actionKey);
@@ -2703,8 +2960,7 @@ function setElsewhereTurn(ageSeconds) {
 function renderElsewhereTurn() {
   if (!elsewhereTurn) return;
   lockComposer(ELSEWHERE_PLACEHOLDER);
-  const age = elsewhereTurn.age + Math.floor((Date.now() - elsewhereTurn.seenAt) / 1000);
-  setTurn('turn open · elsewhere · ' + ageWords(age));
+  setTurn('elsewhere');
   // Text already in the composer stays there. Nothing sends it: the
   // line says only that.
   if (input.value.trim()) showNotice(null, 'held — not sent', null);
@@ -3523,7 +3779,9 @@ async function renderHome() {
 // --- Agents: a card per agent ---
 function agentCard(a, full, message) {
   const card = el('div', 'agent-card');
-  const h = el('h2', null, a.id);
+  const h = el('h2');
+  h.appendChild(markNode(a.id, markState(activityOf(a.id)), 30));
+  h.appendChild(document.createTextNode(a.id));
   if (a.stopped === true) h.appendChild(el('span', 'hedge', 'stopped'));
   card.appendChild(h);
   card.appendChild(a.role ? el('div', 'role', a.role) : el('div', 'role hedge', 'No role set.'));
@@ -3602,10 +3860,13 @@ window.addEventListener('hashchange', routeFromHash);
 railNew.addEventListener('click', () => { location.hash = 'home'; });
 // The agents first, then the chats, so a chat opened by link is read
 // under its own agent.
-loadAgents().then(() => loadRail()).then(() => loadTranscript(currentLogId())).then(() => {
+// The marks, what each agent is doing, are polled on their own: a read
+// that wakes no agent.
+loadAgents().then(() => { loadActivity(); return loadRail(); }).then(() => loadTranscript(currentLogId())).then(() => {
   loadStatus();
   setInterval(loadStatus, STATUS_POLL_MS);
 });
+setInterval(loadActivity, ACTIVITY_POLL_MS);
 // A load with no chat named opens Home over the legacy conversation.
 const firstPage = PAGES[location.hash] || (conversationFromHash() ? null : 'home');
 if (firstPage) setPageOpen(firstPage);
@@ -7464,8 +7725,17 @@ mod tests {
     /// deployment target.
     #[test]
     fn the_page_makes_no_external_requests() {
-        assert!(!HTML.contains("https://"), "no external URL in the page");
-        assert!(!HTML.contains("http://"), "no external URL in the page");
+        // The SVG namespace is a name the DOM is given, never fetched.
+        let ns = "const SVG_NS = 'http://www.w3.org/2000/svg';";
+        assert_eq!(
+            HTML.matches("SVG_NS").count(),
+            2,
+            "declared once, used once"
+        );
+        assert!(HTML.contains("document.createElementNS(SVG_NS, tag)"));
+        let page = HTML.replace(ns, "");
+        assert!(!page.contains("https://"), "no external URL in the page");
+        assert!(!page.contains("http://"), "no external URL in the page");
         assert!(
             HTML.contains("rel=\"icon\" href=\"data:image/svg+xml;base64,"),
             "the favicon is inline"
@@ -10334,15 +10604,109 @@ mod tests {
         assert!(rows[1]["last_activity"].as_str().unwrap().ends_with('Z'));
     }
 
-    /// A model that thinks before it answers says so on the turn's
-    /// status, until its first words or a card take over.
+    /// The working line is the agent's mark and what it is doing: a
+    /// card open here is waiting on you, a call with no result is that
+    /// tool running, an exec named by its command, else the model is
+    /// thinking. The turn line's old strings are gone.
     #[test]
-    fn the_page_says_the_model_is_thinking() {
+    fn the_working_line_is_the_mark_and_what_the_agent_does() {
         let script = page_script();
-        assert!(script.contains("} else if (event.type === 'thinking') {"));
-        assert!(script.contains(
-            "if (!liveAssistant && !approvalCurrent) setTurn('turn open · the model is thinking');"
+        assert!(HTML.contains(
+            r#"<div id="turnline" hidden><span id="turnmark"></span><span id="turntext"></span><span id="turnage"></span><button id="stop-turn""#
         ));
+        assert!(script.contains("} else if (event.type === 'thinking') {"));
+        assert!(script.contains("if (!liveAssistant && !approvalCurrent) setTurn('open');"));
+        let now = script
+            .split_once("function turnNow() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(now.contains(
+            "if (turnShown === 'waiting' || approvalCurrent) return { state: 'waiting', words: 'Waiting on you' };"
+        ));
+        assert!(now.contains("if (tool) return { state: 'working', words: 'Running ' + tool };"));
+        assert!(now.contains("return { state: 'thinking', words: 'Thinking' };"));
+        assert!(script.contains("const verb = compactArgs(entry.call).trim().split(/\\s+/)[0];"));
+        assert!(script.contains("turnmark.appendChild(markNode(agent, now.state, 22));"));
+        for gone in [
+            "'turn open · agent holding on your decision'",
+            "'turn open · the model is thinking'",
+            "'turn open · elsewhere · '",
+            "class=\"dots pulse\"",
+        ] {
+            assert!(!HTML.contains(gone), "{gone}");
+        }
+    }
+
+    /// A mark is the agent's tile and glyph with its state in a pip:
+    /// none idle, hollow thinking, filled working, a bright pip in a ring
+    /// waiting, an outline with a square pip stopped. Each state reads
+    /// still; motion runs only where the system allows it. The agent
+    /// unbound channels reach keeps the square with linked loops; another
+    /// takes a shape and a colour from its id. The rail lists the agents
+    /// as contacts above the chats, polled from the activity route.
+    #[test]
+    fn marks_carry_the_state_and_the_rail_lists_the_agents() {
+        let script = page_script();
+        for rule in [
+            ".mark.thinking .pip { background: var(--panel); border: 2px solid var(--accent); }",
+            ".mark.working .pip { background: var(--accent); }",
+            ".mark.waiting { box-shadow: 0 0 0 2px var(--fg); }",
+            ".mark.waiting .pip { right: -4px; bottom: -4px; width: 11px; height: 11px; background: var(--fg); }",
+            ".mark.stopped .pip { border-radius: 2px; background: var(--muted); }",
+            "--a-default: #8f7ff0;",
+            "--a-teal: #2fb5a6;",
+            "--a-amber: #e0913a;",
+        ] {
+            assert!(HTML.contains(rule), "{rule}");
+        }
+        let still = HTML.split_once(".mark.stopped .pip").unwrap().1;
+        let moving = still
+            .split_once("@media (prefers-reduced-motion: no-preference) {")
+            .unwrap();
+        assert!(
+            !moving.0.contains("animation"),
+            "no mark moves outside the motion query"
+        );
+        assert!(moving.1.contains(".mark.waiting { animation: mark-halo"));
+        assert!(script.contains(
+            "if (fallbackAgent !== null && id === fallbackAgent) return { shape: 'square', colour: 'var(--a-default)' };"
+        ));
+        assert!(script.contains(
+            "return { shape: MARK_SHAPES[h % 2], colour: MARK_COLOURS[(h >>> 1) % 2] };"
+        ));
+        assert!(script.contains("if (state !== 'idle') node.appendChild(el('span', 'pip'));"));
+        let state = script
+            .split_once("function markState(a) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        let order: Vec<usize> = [
+            "'stopped'",
+            "'waiting'",
+            "'working'",
+            "'thinking'",
+            "return 'idle';",
+        ]
+        .iter()
+        .map(|w| state.rfind(w).unwrap_or_else(|| panic!("{w}")))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{state}");
+        assert!(HTML.contains(
+            "<div id=\"rail-contacts\" class=\"rail-section\" aria-label=\"Agents\"></div>\n    <div class=\"rail-section\"><div class=\"rail-label\">Chats</div>"
+        ));
+        assert!(script.contains("const res = await fetch('/api/activity');"));
+        assert!(script.contains("setInterval(loadActivity, ACTIVITY_POLL_MS);"));
+        assert!(script.contains("row.appendChild(markNode(c.id, c.state, 30));"));
+        assert!(script.contains("if (state === 'waiting') return 'Is asking you something';"));
+        assert!(
+            !script.contains("fetch('/api/capabilities?a=' + encodeURIComponent(c.id)"),
+            "a contact never wakes its agent"
+        );
     }
 
     /// The Gateway page is the About panel as a page at #gateway: it
@@ -10489,7 +10853,6 @@ mod tests {
         assert!(script.contains("const TURN_OPEN_ERROR = 'turn open';"));
         assert!(script.contains("if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }"));
         assert!(script.contains("const ELSEWHERE_PLACEHOLDER = 'A turn is open in another tab — it will appear here when it ends';"));
-        assert!(script.contains("setTurn('turn open · elsewhere · ' + ageWords(age));"));
         let render = script
             .split_once("function renderElsewhereTurn() {")
             .unwrap()
@@ -10497,12 +10860,21 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
+        assert!(render.contains("setTurn('elsewhere');"));
+        let draw = script
+            .split_once("function drawTurn() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
         assert!(
-            render.contains(
+            draw.contains(
                 "elsewhereTurn.age + Math.floor((Date.now() - elsewhereTurn.seenAt) / 1000)"
             ),
             "aged from the claim"
         );
+        assert!(script.contains("words: 'Working in another tab'"));
         assert!(render.contains("lockComposer(ELSEWHERE_PLACEHOLDER)"));
         assert!(
             script.contains("if (halted || elsewhereTurn) return;"),
