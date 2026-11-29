@@ -3635,6 +3635,9 @@ pub struct StatusInputs {
     /// The default agent's provider config when `wirken run` flags
     /// replaced the one in provider.json for this run.
     pub provider_override: Option<serde_json::Value>,
+    /// The gateway's channel router, so an adapter row can name the
+    /// agent its channel's messages go to.
+    pub router: Arc<wirken_gateway::router::Router>,
 }
 
 /// First 8 bytes of an Ed25519 public key as 16 hex characters. The
@@ -3979,6 +3982,13 @@ pub async fn status_snapshot(
                 "state": status.label(),
                 "state_recorded_at": status.recorded_at.map(|t| t.to_rfc3339()),
                 "pubkey_fingerprint": pubkey_fingerprint(&a.public_key),
+                // The agent a message on this channel wakes: the
+                // channel's binding, else `default`, as the inbound
+                // loop resolves it.
+                "routes_to": inputs
+                    .router
+                    .resolve(&a.channel, "*")
+                    .unwrap_or_else(|_| "default".into()),
                 "pid": Value::Null,
                 "restarts": Value::Null,
             })
@@ -6014,6 +6024,7 @@ mod tests {
             alarm_key_loaded: false,
             siem,
             provider_override: None,
+            router: Arc::new(wirken_gateway::router::Router::new()),
         }
     }
 
@@ -6022,6 +6033,42 @@ mod tests {
             data_dir: dir.to_path_buf(),
             ..wirken_gateway::config::GatewayConfig::default()
         }
+    }
+
+    /// An adapter row names the agent its channel routes to: the
+    /// channel's binding, else `default`, as the inbound loop does.
+    #[tokio::test]
+    async fn an_adapter_row_names_the_agent_its_channel_routes_to() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = cfg_at(dir.path());
+        let inputs = status_inputs_for(dir.path(), None);
+        {
+            let registry = inputs.registry.lock().await;
+            registry
+                .register("telegram", &[7u8; 32], "telegram")
+                .unwrap();
+            registry.register("signal", &[8u8; 32], "signal").unwrap();
+        }
+        inputs.router.bind(wirken_gateway::router::RouteBinding {
+            channel: "telegram".into(),
+            conversation_pattern: "*".into(),
+            agent_id: "work".into(),
+        });
+
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
+        let routes: std::collections::BTreeMap<String, String> = snap["adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["channel"].as_str().unwrap().to_string(),
+                    a["routes_to"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(routes["telegram"], "work");
+        assert_eq!(routes["signal"], "default");
     }
 
     /// An adapter's state comes from the audit log. The registry's flag

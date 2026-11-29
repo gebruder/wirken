@@ -42,6 +42,9 @@ tagged.
 - WebChat's `GET /api/status` reports `agent.stopped`: whether the operator has
   stopped the agent, or null when the permission store cannot be read
   (`status_snapshot_reports_whether_the_agent_is_stopped`).
+- Each adapter in WebChat's `GET /api/status` carries `routes_to`, the agent
+  its channel's messages go to: the channel's binding, else `default`
+  (`an_adapter_row_names_the_agent_its_channel_routes_to`).
 
 ### Fixed
 

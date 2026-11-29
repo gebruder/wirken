@@ -2369,6 +2369,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         alarm_key_loaded: webchat_alarm_key_loaded,
         siem: webchat_siem,
         provider_override: provider_override.clone(),
+        router: router.clone(),
     };
     let webchat_audit = audit.clone();
     let webchat_sessions = sessions.clone();
