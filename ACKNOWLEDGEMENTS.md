@@ -66,6 +66,13 @@ found, reported, proposed, designed.
 - 1.16.0: proposed provenance tracking for untrusted content (#37), which
   the read-conditioned sandbox egress verdicts are a slice of.
 
+## Bundled works
+
+- WebChat is set in Inter, by Rasmus Andersson and the Inter Project
+  Authors, under the SIL Open Font License 1.1. A Latin subset of Inter 4.1
+  is compiled into the binary; its licence is
+  [crates/cli/assets/inter/OFL.txt](crates/cli/assets/inter/OFL.txt).
+
 ## Adding a line
 
 A credit is written in the CHANGELOG entry of the release that carries the

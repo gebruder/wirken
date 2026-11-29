@@ -34,6 +34,13 @@ tagged.
 
 ### Added
 
+- WebChat is set in Inter, served from the binary at
+  `/assets/inter-latin.woff2`, and follows the system's light or dark
+  setting. Every colour on the page is a token from one dark set and one light
+  set. A value the gateway does not hold is marked by a dotted underline, not a
+  colour; a solid underline opens a row, and the About foot says which is which
+  (`every_colour_the_page_draws_is_a_token`,
+  `the_typeface_is_served_from_the_binary`).
 - Every approval gate registers its deadline with the pending queue and waits
   until that instant. WebChat's `approval_request` event carries
   `timeout_secs`, and `GET /api/approvals` reports `timeout_seconds` and
