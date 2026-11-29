@@ -2952,16 +2952,12 @@ fn route_page() -> Response {
     ))
 }
 
-/// The two `GET /api/sessions/{id}` routes, told apart by the parsers
-/// that know their shapes. A target under that prefix matching
-/// neither names no route.
+/// `GET /api/sessions/{id}/events`, the one route under that prefix.
+/// A target its parser does not take names no route.
 fn route_session(req: &Request<'_>, shared: &Shared) -> Response {
-    if let Some((session_id, after)) = parse_session_events_path(req.first_line) {
-        route_session_events(req, shared, &session_id, after)
-    } else if let Some(session_id) = parse_session_path(req.first_line) {
-        route_session_transcript(req, shared, &session_id)
-    } else {
-        not_found()
+    match parse_session_events_path(req.first_line) {
+        Some((session_id, after)) => route_session_events(req, shared, &session_id, after),
+        None => not_found(),
     }
 }
 
@@ -2985,21 +2981,6 @@ fn route_session_events(
     }
     let body = session_events(&shared.cfg, session_id, after);
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
-    Response::Complete(json_ok(&body))
-}
-
-/// `GET /api/sessions/{id}` — transcript for one session, rendered
-/// into the messages pane. Safe read: the Host check closes
-/// DNS-rebinding, and Origin is validated only when the browser sends
-/// one (it omits it on a same-origin GET).
-fn route_session_transcript(req: &Request<'_>, shared: &Shared, session_id: &str) -> Response {
-    if let Some(resp) = api_preflight(req.raw, shared.port, false) {
-        return Response::Complete(resp);
-    }
-    let body = match super::session::session_transcript(&shared.cfg, session_id) {
-        Ok(turns) => serde_json::to_string(&turns).unwrap_or_else(|_| "[]".into()),
-        Err(_) => "[]".to_string(),
-    };
     Response::Complete(json_ok(&body))
 }
 
@@ -5544,36 +5525,6 @@ fn parse_imported_path(first_line: &str) -> Option<ImportedRoute> {
     }
 }
 
-/// Parse `GET /api/sessions/{id}` and return the composite session id
-/// (`{agent}/{channel}/{conversation}`). The page URL-encodes the id
-/// with `encodeURIComponent`, so its `/` separators arrive as `%2F`;
-/// this decodes them back. Returns None for the bare `GET /api/sessions`
-/// list route, an empty id, a malformed `%`-escape, or any id with an
-/// empty or `..` path segment (traversal) or a control byte.
-fn parse_session_path(first_line: &str) -> Option<String> {
-    let rest = first_line.strip_prefix("GET /api/sessions/")?;
-    // Split on the first space so an empty path (`/api/sessions/ `)
-    // yields an empty token rather than skipping to the HTTP version.
-    let raw = rest.split(' ').next()?;
-    if raw.is_empty() {
-        return None;
-    }
-    let decoded = percent_decode(raw)?;
-    // The composite id is exactly `<agent>/<channel>/<conversation>`:
-    // non-empty segments only. Reject empty segments (leading, trailing,
-    // or doubled slash), `..` traversal, and control bytes.
-    if decoded.is_empty() {
-        return None;
-    }
-    if decoded.split('/').any(|seg| seg.is_empty() || seg == "..") {
-        return None;
-    }
-    if decoded.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    Some(decoded)
-}
-
 /// Minimal percent-decoder for the `%XX` sequences `encodeURIComponent`
 /// produces. Returns None on a malformed escape or non-UTF-8 result.
 /// `+` is left as a literal `+` (this is a path segment, not a query
@@ -5625,8 +5576,8 @@ mod tests {
         approval_belongs_to_conversation, approval_belongs_to_webchat, approvals_snapshot_for,
         capabilities_snapshot, conversation_rows, credentials_snapshot, events_route_allowed,
         is_webchat_host, is_webchat_origin, json_conflict, parse_approval_path,
-        parse_imported_path, parse_session_events_path, parse_session_path, percent_decode, route,
-        session_events, skill_frontmatter, skill_signature_word, status_snapshot, tool_tier_entry,
+        parse_imported_path, parse_session_events_path, percent_decode, route, session_events,
+        skill_frontmatter, skill_signature_word, status_snapshot, tool_tier_entry,
         verify_result_json, webchat_session_id,
     };
 
@@ -5700,17 +5651,6 @@ mod tests {
             "http://attacker.com/?127.0.0.1:18790",
             18790
         ));
-    }
-
-    #[test]
-    fn session_path_parses_and_decodes_composite_id() {
-        // The page URL-encodes the composite id, so the `/` separators
-        // arrive as `%2F` and the parser decodes them back.
-        let line = "GET /api/sessions/default%2Fwebchat%2Fwebchat-default HTTP/1.1";
-        assert_eq!(
-            parse_session_path(line).as_deref(),
-            Some("default/webchat/webchat-default")
-        );
     }
 
     /// The page script, so a test can assert about it. The page is a
@@ -7511,38 +7451,6 @@ mod tests {
             parse_imported_path("GET /api/imported/sources/src%2/conversations HTTP/1.1"),
             None
         );
-    }
-
-    #[test]
-    fn session_path_rejects_list_route_and_non_get() {
-        // The bare list route has no id and must not match the {id} form.
-        assert!(parse_session_path("GET /api/sessions HTTP/1.1").is_none());
-        assert!(parse_session_path("POST /api/sessions/abc HTTP/1.1").is_none());
-    }
-
-    #[test]
-    fn session_path_rejects_empty_id() {
-        assert!(parse_session_path("GET /api/sessions/ HTTP/1.1").is_none());
-    }
-
-    #[test]
-    fn session_path_rejects_trailing_and_empty_segments() {
-        // Trailing slash -> empty final segment.
-        assert!(parse_session_path("GET /api/sessions/default%2Fwebchat%2F HTTP/1.1").is_none());
-        // Doubled slash -> empty middle segment.
-        assert!(parse_session_path("GET /api/sessions/a%2F%2Fb HTTP/1.1").is_none());
-    }
-
-    #[test]
-    fn session_path_rejects_traversal() {
-        assert!(parse_session_path("GET /api/sessions/..%2F..%2Fetc HTTP/1.1").is_none());
-        assert!(parse_session_path("GET /api/sessions/a%2F..%2Fb HTTP/1.1").is_none());
-    }
-
-    #[test]
-    fn session_path_rejects_malformed_percent_escape() {
-        assert!(parse_session_path("GET /api/sessions/a%2 HTTP/1.1").is_none());
-        assert!(parse_session_path("GET /api/sessions/a%zz HTTP/1.1").is_none());
     }
 
     #[test]
@@ -10079,6 +9987,9 @@ mod tests {
             "POST /api/approvals/",
             "POST /api/approvals/one/two",
             "GET /api/sessions/",
+            "GET /api/sessions/default%2Fwebchat%2Fc-0123456789ab",
+            "GET /api/sessions/default%2Ftelegram%2F42",
+            "GET /api/sessions/default%2Ftelegram%2F42/events?after=x",
             "GET /api/imported",
         ] {
             let resp = routes.call(&request(line, "")).await;
@@ -10117,11 +10028,6 @@ mod tests {
     /// Every `/api` route, with a valid body.
     fn every_api_route() -> Vec<(&'static str, &'static str, &'static str)> {
         vec![
-            (
-                "GET",
-                "/api/sessions/default%2Fwebchat%2Fc-0123456789ab",
-                "",
-            ),
             (
                 "GET",
                 "/api/sessions/default%2Fwebchat%2Fc-0123456789ab/events",

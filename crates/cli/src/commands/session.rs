@@ -120,49 +120,6 @@ pub fn active_session_rows(
         .collect())
 }
 
-/// A single displayable turn from a session transcript: a user or
-/// assistant message. Tool calls, tool results, LLM request/response
-/// accounting, and every other event kind are not displayable turns and
-/// are skipped by [`session_transcript`].
-#[derive(Serialize)]
-pub struct TranscriptTurn {
-    pub role: &'static str,
-    pub content: String,
-}
-
-/// Read the displayable transcript for a composite session-log id
-/// (`{agent}/{channel}/{conversation}`) through the same session-log
-/// lookup path `wirken sessions verify` uses. Only user and assistant
-/// messages are returned, in sequence order; every other event kind is
-/// skipped rather than stringified.
-pub fn session_transcript(
-    cfg: &wirken_gateway::config::GatewayConfig,
-    composite_id: &str,
-) -> Result<Vec<TranscriptTurn>> {
-    use wirken_audit::{SessionEvent, SessionId, SqliteSessionLog};
-
-    let log = SqliteSessionLog::open(&cfg.audit_db_path()).context("Failed to open session log")?;
-    let handle = log.handle_for(SessionId::new(composite_id.to_string()));
-    let events = log
-        .get_since(&handle, 0)
-        .context("Failed to read session events")?;
-
-    Ok(events
-        .into_iter()
-        .filter_map(|ev| match ev.event {
-            SessionEvent::UserMessage { content, .. } => Some(TranscriptTurn {
-                role: "user",
-                content,
-            }),
-            SessionEvent::AssistantMessage { content, .. } => Some(TranscriptTurn {
-                role: "assistant",
-                content,
-            }),
-            _ => None,
-        })
-        .collect())
-}
-
 pub async fn list(channel: Option<String>, parent: Option<String>) -> Result<()> {
     let cfg = config();
 

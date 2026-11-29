@@ -25,6 +25,9 @@ tagged.
   run` still applies its policy. A preset whose skills are all
   orchestrator-only is refused at construction
   (`an_agent_built_from_the_zirkel_preset_attaches_librarian_and_sqlite_query_alone`).
+- WebChat drops `GET /api/sessions/{id}`, a transcript route that took any
+  channel's session id. The page reads a session through
+  `/api/sessions/{id}/events`, which serves webchat sessions only.
 
 ### Fixed
 
