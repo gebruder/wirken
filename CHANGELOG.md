@@ -84,6 +84,12 @@ tagged.
   the gateway refused, newest first, read off the `gateway-inbound` lane as
   `wirken senders refused` reads it. It admits nobody
   (`the_refused_senders_route_reads_the_inbound_lane`).
+- An empty WebChat chat introduces its agent: its mark, name and role, then
+  where it runs and what is recorded. Up to three starters from the agent's own
+  skills fill the message box with the skill's slash command and send nothing.
+  A sender refused on a channel that routes to the agent shows as a card with
+  the channel, the full id, when, and `wirken senders add <channel> <id> --label
+  …` to copy (`an_empty_chat_introduces_its_agent`).
 - WebChat has Stop beside the working line. `POST /api/stop` denies the
   chat's pending approvals, its sub-agent lanes' included, as the login, then
   ends the turn of the chat's session and of its sub-agent lanes and no other.

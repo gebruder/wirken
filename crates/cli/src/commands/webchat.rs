@@ -441,6 +441,17 @@ const HTML: &str = r#"<!DOCTYPE html>
   .cutoff { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
   .cutoff .link { font-size: 11.5px; }
   .empty-state { align-self: center; margin: auto; max-width: 52ch; text-align: center; font-size: 14.5px; line-height: 1.6; color: var(--muted); }
+  .intro { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .intro-name { font-size: 18px; font-weight: 600; color: var(--fg); }
+  .intro-role { font-size: 14px; color: var(--fg-2); }
+  .starters { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; text-align: left; }
+  .starter { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; padding: 9px 12px; border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--line); background: var(--card); color: var(--fg); font-size: 13.5px; }
+  .starter:hover { background: var(--accent-faint); }
+  .starter-skill { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .refused-card { margin-top: 16px; padding: 12px 14px; border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--line); background: var(--card); text-align: left; }
+  .refused-head { color: var(--fg); font-weight: 500; margin-bottom: 4px; }
+  .refused-card code { font-family: var(--mono); color: var(--fg); }
+  .refused-card .code { margin-top: 8px; }
 
   /* Tool rows: one line per call, glyph column, expand on click. */
   .tools { align-self: flex-start; max-width: 82%; width: 100%; display: flex; flex-direction: column; gap: 6px; }
@@ -1008,11 +1019,82 @@ function addDecision(text, glyph) {
   scrollToEnd();
   return line;
 }
+// An empty chat introduces its agent: the mark, the name and the role,
+// where it runs and what is recorded, up to three starters from its own
+// skills, and anyone a channel routed to it refused.
 function showEmptyState() {
   clear(thread);
-  thread.appendChild(el('div', 'empty-state',
-    'Agent ' + currentAgent() + ' answers here. This page is served to this machine only. ' +
+  const agent = currentAgent();
+  const info = agents.find((a) => a.id === agent) || null;
+  const box = el('div', 'empty-state');
+  const who = el('div', 'intro');
+  who.appendChild(markNode(agent, markState(activityOf(agent)), 48));
+  const words = el('div', 'intro-words');
+  words.appendChild(el('div', 'intro-name', agent));
+  words.appendChild(info && info.role ? el('div', 'intro-role', info.role) : el('div', 'intro-role hedge', 'No role set.'));
+  who.appendChild(words);
+  box.appendChild(who);
+  box.appendChild(el('p', null,
+    'Agent ' + agent + ' answers here. This page is served to this machine only. ' +
     'Every message, tool call and decision is written to the audit record first.'));
+  const skills = ((info && info.skills) || []).slice(0, STARTERS_SHOWN);
+  if (skills.length) {
+    const starters = el('div', 'starters');
+    for (const sk of skills) starters.appendChild(starterButton(sk));
+    box.appendChild(starters);
+  }
+  thread.appendChild(box);
+  loadRefused(agent, box);
+}
+const STARTERS_SHOWN = 3;
+// A starter fills the message box with the skill's slash command and
+// sends nothing.
+function starterButton(skill) {
+  const b = el('button', 'starter');
+  b.type = 'button';
+  b.appendChild(el('span', 'starter-text', skill.description || skill.name));
+  b.appendChild(el('span', 'starter-skill', '/' + skill.name));
+  b.addEventListener('click', () => {
+    if (input.disabled) return;
+    input.value = '/' + skill.name + ' ';
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+  });
+  return b;
+}
+// One word to a shell: as it is when it is plain, else single-quoted.
+function shellWord(s) {
+  const v = String(s);
+  return /^[A-Za-z0-9@%+=:,./_-]+$/.test(v) ? v : "'" + v.replace(/'/g, "'\\''") + "'";
+}
+// Someone a channel routed to this agent refused, as a card with the
+// command that admits them. The page admits nobody.
+async function loadRefused(agent, box) {
+  let body = null;
+  try {
+    const res = await fetch('/api/senders/refused');
+    if (res.ok) body = await res.json();
+  } catch (e) { body = null; }
+  if (!body || !box.isConnected) return;
+  const info = agents.find((a) => a.id === agent);
+  const routed = new Set((info && info.channels) || []);
+  const seen = new Set();
+  for (const r of body.senders || []) {
+    if (r.reason !== 'not_allowed' || !routed.has(r.channel)) continue;
+    const k = r.channel + '\n' + r.sender_id;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const card = el('div', 'refused-card');
+    card.appendChild(el('div', 'refused-head', 'Someone wrote to ' + agent + ' on ' + r.channel + ' and was not let in'));
+    const line = el('div', 'hedge');
+    line.appendChild(document.createTextNode('From '));
+    line.appendChild(el('code', null, r.sender_id));
+    line.appendChild(document.createTextNode(' at ' + hhmm(new Date(r.at)) + ', ' + fmtDate(r.at) +
+      '. A channel starts with nobody admitted. If that id is yours, run this at a terminal on this machine.'));
+    card.appendChild(line);
+    card.appendChild(codeBlock(null, 'wirken senders add ' + r.channel + ' ' + shellWord(r.sender_id) + ' --label …'));
+    box.appendChild(card);
+  }
 }
 
 // --- Turn line, composer lock, notices ---
@@ -13186,6 +13268,45 @@ mod tests {
             .call(&request("POST /api/senders/refused", "{}"))
             .await;
         assert!(!answered(&resp).0.starts_with("HTTP/1.1 200"));
+    }
+
+    /// An empty chat introduces its agent with its mark, name and role,
+    /// then the page's three sentences; up to three starters from the
+    /// agent's own skills fill the message box and send nothing; a
+    /// sender a channel routed to it refused is a card with the full id
+    /// and the command that admits them.
+    #[test]
+    fn an_empty_chat_introduces_its_agent() {
+        let script = page_script();
+        let empty = script
+            .split_once("function showEmptyState() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            empty.contains("who.appendChild(markNode(agent, markState(activityOf(agent)), 48));")
+        );
+        assert!(empty.contains("words.appendChild(el('div', 'intro-name', agent));"));
+        assert!(empty.contains(
+            "'Agent ' + agent + ' answers here. This page is served to this machine only. ' +\n    'Every message, tool call and decision is written to the audit record first.'"
+        ));
+        assert!(script.contains("const STARTERS_SHOWN = 3;"));
+        let starter = script
+            .split_once("function starterButton(skill) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(starter.contains("input.value = '/' + skill.name + ' ';"));
+        assert!(!starter.contains("send"), "a starter sends nothing");
+        assert!(script.contains("const res = await fetch('/api/senders/refused');"));
+        assert!(script.contains(
+            "codeBlock(null, 'wirken senders add ' + r.channel + ' ' + shellWord(r.sender_id) + ' --label …')"
+        ));
+        assert!(script.contains("line.appendChild(el('code', null, r.sender_id));"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command
