@@ -2775,10 +2775,11 @@ struct Shared {
     sse_registry: Arc<SseApprovalRegistry>,
     status_inputs: StatusInputs,
     detector: Arc<InjectionDetector>,
-    /// Set once the audit writer refuses a row. The writer never
-    /// recovers inside a process (its flush loop has exited), so the
-    /// flag only ever goes from false to true. The status route
-    /// reports it; the chat route refuses turns while it is set.
+    /// Set when the audit writer refuses a turn's inbound row. The
+    /// writer never recovers inside a process (its flush loop has
+    /// exited), so the flag only ever goes from false to true. The
+    /// status route reports it. The chat route does not read it: each
+    /// turn is refused by the writer's own error on that row.
     writer_halted: Arc<AtomicBool>,
     /// Per-process rate limiter on the chat POST path. GCRA from
     /// `wirken-gateway::rate_limit`; lock-free hot path. See
