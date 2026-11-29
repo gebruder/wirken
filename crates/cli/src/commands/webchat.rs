@@ -498,6 +498,7 @@ const HTML: &str = r#"<!DOCTYPE html>
   .decision .glyph { display: inline-block; width: 14px; text-align: center; color: var(--accent); }
 
   #turnline { display: flex; gap: 8px; align-items: center; padding: 0 24px 8px; font-size: 12.5px; color: var(--muted); flex: none; }
+  .btn-stop { padding: 2px 10px; font-size: 12px; margin-left: 4px; }
   .dots { display: inline-flex; gap: 3px; }
   .dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent); }
   .dots i:nth-child(2) { opacity: .5; } .dots i:nth-child(3) { opacity: .25; }
@@ -603,7 +604,7 @@ const HTML: &str = r#"<!DOCTYPE html>
     <h1 class="sr-only">wirken webchat</h1>
     <div id="chat-view">
     <section id="conversation" aria-live="polite" aria-label="Conversation"><div id="thread"></div></section>
-    <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span></div>
+    <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span><button id="stop-turn" class="btn btn-stop" type="button" hidden>Stop</button></div>
     <div id="notice" role="status" hidden></div>
     <div id="grants-bar" hidden></div>
     <form id="composer">
@@ -642,6 +643,7 @@ const conversation = document.getElementById('conversation');
 const thread = document.getElementById('thread');
 const turnline = document.getElementById('turnline');
 const turntext = document.getElementById('turntext');
+const stopTurn = document.getElementById('stop-turn');
 const notice = document.getElementById('notice');
 const grantsBar = document.getElementById('grants-bar');
 const composer = document.getElementById('composer');
@@ -724,6 +726,8 @@ function sinceWords(iso) {
   return s < 60 ? 'just now' : ageWords(s);
 }
 const REFUSAL_PREFIX = 'sandbox error: ';
+// How the gateway words a turn this chat's Stop ended.
+const TURN_CANCELLED_PREFIX = 'turn cancelled by ';
 
 // The sole path from a value to the DOM. A browser renders textContent
 // as characters, so text written by anyone else (an archive, a tool, an
@@ -899,9 +903,29 @@ function showEmptyState() {
 // --- Turn line, composer lock, notices ---
 let turnOpen = false;
 let halted = false;
+// Stop sits beside the working line while a turn of this chat is open,
+// in this tab or another: the cancel is the chat's, not the stream's.
+let stopLine = null;
+async function stopThisTurn() {
+  stopTurn.disabled = true;
+  try {
+    const res = await fetch('/api/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation: currentKey }),
+    });
+    const reply = res.ok ? await res.json() : null;
+    // Said once the request is sent; "recorded" waits for the row.
+    if (reply && reply.result === 'stopped' && !stopLine) stopLine = addDecision('stop sent · ' + hhmm(), '○');
+  } catch (e) { /* the turn line stays; the next poll says what happened */ }
+  stopTurn.disabled = false;
+  pollEventsFor(5000);
+}
+stopTurn.addEventListener('click', stopThisTurn);
 function setTurn(text) {
-  if (text === null) { turnline.hidden = true; setText(turntext, ''); return; }
+  if (text === null) { turnline.hidden = true; stopTurn.hidden = true; setText(turntext, ''); return; }
   turnline.hidden = false;
+  stopTurn.hidden = !(turnOpen || elsewhereTurn);
   setText(turntext, text);
 }
 // The field is sized to what it shows, the placeholder included: a
@@ -1438,7 +1462,10 @@ async function send() {
           } else if (event.type === 'error') {
             terminal = true;
             const msg = String(event.text || '');
-            if (msg.startsWith(REFUSAL_PREFIX)) addRefusal(msg.slice(REFUSAL_PREFIX.length));
+            // A turn this chat's Stop ended: the line is drawn from its
+            // row, not as the agent stopping.
+            if (msg.startsWith(TURN_CANCELLED_PREFIX)) { /* drawn from the row */ }
+            else if (msg.startsWith(REFUSAL_PREFIX)) addRefusal(msg.slice(REFUSAL_PREFIX.length));
             else if (msg.includes(USAGE_LIMIT_CODE)) addUsageLimit();
             else addAgentError(msg);
           } else if (event.type === 'approval_request') {
@@ -1738,6 +1765,13 @@ function renderEvent(ev, live) {
       settleDecision(ev.action_key, line, glyph, live);
       break;
     }
+    case 'turn_cancelled': {
+      const who = ev.cancelled_by && ev.cancelled_by === viewerActor() ? 'you' : (ev.cancelled_by || 'unknown');
+      const line = 'stopped by ' + who + ' · ' + hhmm(new Date(ev.ts)) +
+        (ev.approvals_denied ? ' · ' + ev.approvals_denied + (ev.approvals_denied === 1 ? ' approval' : ' approvals') + ' denied' : '') + ' · recorded';
+      if (stopLine) { stopLine.replaceWith(addDecision(line, '○')); stopLine = null; } else addDecision(line, '○');
+      break;
+    }
     case 'session_grant_revoked':
       addDecision('turned off for this chat · ' + grantWords(ev.action_key) + ' · by ' + (ev.revoked_by || 'unknown') + ' · recorded', '○');
       break;
@@ -1913,6 +1947,7 @@ function turnRowWords(ev) {
       return 'refused by ' + (ev.denial_source || 'the gate') + ' · ' + (ev.action_key || ev.tool);
     case 'permission_renewed': return 'grant renewed · ' + ev.action_key;
     case 'session_grant_revoked': return 'turned off for this chat · ' + ev.action_key;
+    case 'turn_cancelled': return 'Stopped by ' + (ev.cancelled_by || 'unknown');
     case 'permission_grant_expired': return 'grant expired · ' + ev.action_key;
     case 'permission_grant_pruned': return 'grant pruned · ' + ev.action_key;
     case 'sandbox_egress_verdict': return 'egress ' + (ev.allowed ? 'allowed' : 'refused') + ' · ' + ev.host + ':' + ev.port;
@@ -3476,6 +3511,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("POST", path) if path.starts_with("/api/chat") => route_chat(req, shared).await,
         ("POST", path) if path.starts_with("/api/verify") => route_verify(req, shared).await,
         ("POST", "/api/grants/revoke") => route_revoke_grant(req, shared, &caller),
+        ("POST", "/api/stop") => route_stop(req, shared, &caller),
         ("POST", path) if path.starts_with("/api/approvals/") => {
             match parse_approval_path(req.first_line) {
                 Some(request_id) => route_decision(req, shared, request_id, &caller).await,
@@ -4301,6 +4337,61 @@ async fn route_decision(
         AckResult::Expired => "expired",
     };
     Response::Complete(json_ok(&format!(r#"{{"result":"{ack_str}"}}"#)))
+}
+
+/// `POST /api/stop`: end the chat's turn. The chat's pending approvals,
+/// its sub-agent lanes' included, are denied first as this login, so
+/// each has its denial row before the turn ends; then the turn of the
+/// chat's session and of its sub-agent lanes is cancelled. The agent is
+/// not stopped and the chat keeps its grants. The route takes no agent
+/// lock: the cancel reaches the running turn through its own watch.
+fn route_stop(
+    req: &Request<'_>,
+    shared: &Shared,
+    caller: &super::webchat_auth::Caller,
+) -> Response {
+    if let Some(resp) = api_preflight(req.raw, shared.port, true) {
+        return Response::Complete(resp);
+    }
+    let json: serde_json::Value = serde_json::from_str(req.body()).unwrap_or_default();
+    let conversation = match conversation_key(json["conversation"].as_str()) {
+        Ok(conversation) => conversation,
+        Err(_) => return Response::Complete(json_bad_request(BAD_CONVERSATION_KEY)),
+    };
+    let session = webchat_session_id(&conversation);
+    let actor = caller.actor();
+    let sub_lanes = format!("{session}#sub-");
+    let mut denied: u32 = 0;
+    for entry in shared.pending_approvals.list() {
+        if entry.session_id != session && !entry.session_id.starts_with(&sub_lanes) {
+            continue;
+        }
+        let decision = PendingDecision::Deny {
+            reason: Some("turn stopped".to_string()),
+            actor: Some(wirken_gateway::pending_approvals::DecisionActor::new(
+                actor.clone(),
+            )),
+        };
+        if shared
+            .pending_approvals
+            .resolve(&entry.request_id, decision)
+            == ResolveResult::Accepted
+        {
+            denied += 1;
+        }
+    }
+    let listening = wirken_agent::stop::cancel_session_turns(
+        "default",
+        &session,
+        wirken_agent::stop::TurnCancel {
+            cancelled_by: actor,
+            approvals_denied: denied,
+        },
+    );
+    let result = if listening > 0 { "stopped" } else { "no_turn" };
+    Response::Complete(json_ok(&format!(
+        r#"{{"result":"{result}","approvals_denied":{denied}}}"#
+    )))
 }
 
 /// `POST /api/grants/revoke`: turn off one grant for one chat. The body
@@ -5280,6 +5371,14 @@ pub fn session_events(
                 "scope": serde_json::to_value(scope).unwrap_or(Value::Null),
                 "approved_via": serde_json::to_value(approved_via).unwrap_or(Value::Null),
             })),
+            SessionEvent::TurnCancelled {
+                cancelled_by,
+                approvals_denied,
+            } => Some(json!({
+                "kind": "turn_cancelled",
+                "cancelled_by": cancelled_by,
+                "approvals_denied": approvals_denied,
+            })),
             SessionEvent::SessionGrantRevoked {
                 action_key,
                 revoked_by,
@@ -5507,7 +5606,6 @@ pub fn session_events(
             SessionEvent::OperatorCommandRefused { .. } => None,
             SessionEvent::SessionLivenessUnavailable { .. } => None,
             SessionEvent::AgentStopped { .. } => None,
-            SessionEvent::TurnCancelled { .. } => None,
             SessionEvent::AgentResumed { .. } => None,
             // The hook's verdict is already the outcome on the tool row it
             // gated.
@@ -10376,6 +10474,159 @@ mod tests {
             "{line} HTTP/1.1\r\n{headers}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// A model provider that takes every request and never answers, so a
+    /// turn waits on its model call until something ends it.
+    async fn provider_that_never_answers() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        base_url
+    }
+
+    /// Stop ends the chat's turn: the chat's pending approvals, a
+    /// sub-agent lane's included, are denied as the login first, the
+    /// turn ends with the cancel's words on the stream, a TurnCancelled
+    /// row names who stopped it and how many were denied, the agent is
+    /// not stopped, and the chat takes another turn.
+    #[tokio::test]
+    async fn stop_ends_the_chats_turn_and_nothing_else() {
+        use tokio::io::AsyncReadExt;
+        let mut llm = wirken_agent::llm::LlmConfig::ollama("local");
+        llm.base_url = provider_that_never_answers().await;
+        let routes = Routes::open_with(llm);
+        let conv = "c-0123456789ab";
+        let session = webchat_session_id(conv);
+        let send = request(
+            "POST /api/chat",
+            &format!(r#"{{"message":"hello","conversation":"{conv}"}}"#),
+        );
+        let Response::Turn(turn) = routes.call(&send).await else {
+            panic!("the turn was not accepted");
+        };
+        let page = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut browser = tokio::net::TcpStream::connect(page.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server_end, _) = page.accept().await.unwrap();
+        let shared = routes.shared.clone();
+        let running = tokio::spawn(async move {
+            super::run_turn(*turn, &mut server_end, &shared).await;
+            drop(server_end);
+        });
+        // The turn is waiting on the model once its request row is there.
+        let log = routes.shared.factory.session_log();
+        let handle = log.handle_for(SessionId::new(session.clone()));
+        for _ in 0..200 {
+            let asked = log
+                .get_since(&handle, 0)
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r.event, wirken_audit::SessionEvent::LlmRequest { .. }));
+            if asked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let (_pending, decided) = routes
+            .shared
+            .pending_approvals
+            .register(pending(&format!("{session}#sub-1"), "a child's ask"));
+        let (_other, other_rx) = routes.shared.pending_approvals.register(pending(
+            &webchat_session_id("c-ba9876543210"),
+            "another chat",
+        ));
+
+        let resp = routes
+            .call(&request(
+                "POST /api/stop",
+                &format!(r#"{{"conversation":"{conv}"}}"#),
+            ))
+            .await;
+        let (_, body) = answered(&resp);
+        assert_eq!(body["result"], "stopped");
+        assert_eq!(body["approvals_denied"], 1);
+        assert!(matches!(
+            decided.await.unwrap(),
+            wirken_gateway::pending_approvals::PendingDecision::Deny { .. }
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), running)
+            .await
+            .expect("the turn ends")
+            .unwrap();
+        let mut shown = String::new();
+        browser.read_to_string(&mut shown).await.unwrap();
+        assert!(
+            shown.contains("turn cancelled by webchat:bearer"),
+            "{shown}"
+        );
+
+        let rows: Vec<wirken_audit::SessionEvent> = log
+            .get_since(&handle, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        assert!(
+            rows.iter().any(|e| matches!(e,
+            wirken_audit::SessionEvent::TurnCancelled { cancelled_by, approvals_denied: 1 }
+                if cancelled_by == "webchat:bearer")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            routes.shared.factory.stopped_state("default"),
+            Some(false),
+            "the agent is not stopped"
+        );
+        assert!(
+            routes
+                .shared
+                .pending_approvals
+                .list()
+                .iter()
+                .any(|e| e.session_id == webchat_session_id("c-ba9876543210")),
+            "another chat's approval stays"
+        );
+        drop(other_rx);
+        assert!(
+            matches!(routes.call(&send).await, Response::Turn(_)),
+            "the chat takes another turn"
+        );
+
+        let resp = routes
+            .call(&request(
+                "POST /api/stop",
+                &format!(r#"{{"conversation":"{conv}"}}"#),
+            ))
+            .await;
+        assert_eq!(answered(&resp).1["result"], "no_turn");
+    }
+
+    /// Stop sits beside the working line; a stopped turn is drawn from
+    /// its row, "stopped by" with "recorded", not as the agent stopping.
+    #[test]
+    fn the_page_stops_a_turn_and_draws_it_from_the_row() {
+        let script = page_script();
+        assert!(HTML.contains(
+            r#"<button id="stop-turn" class="btn btn-stop" type="button" hidden>Stop</button>"#
+        ));
+        assert!(script.contains("stopTurn.hidden = !(turnOpen || elsewhereTurn);"));
+        assert!(script.contains("fetch('/api/stop', {"));
+        assert!(
+            script.contains(
+                "if (msg.startsWith(TURN_CANCELLED_PREFIX)) { /* drawn from the row */ }"
+            )
+        );
+        assert!(
+            script.contains("const line = 'stopped by ' + who + ' · ' + hhmm(new Date(ev.ts)) +")
+        );
+        assert!(script.contains("+ ' denied' : '') + ' · recorded';"));
     }
 
     /// A model provider that answers every request with 404, as Ollama
