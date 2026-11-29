@@ -102,9 +102,12 @@ pub fn active_session_rows(
     Ok(sessions
         .into_iter()
         .map(|session| {
-            let agent_id = binding_map
-                .get(&session.channel)
-                .cloned()
+            // The conversation's own agent where the channel names one
+            // (WebChat), else the channel's binding.
+            let agent_id = session
+                .agent_id
+                .clone()
+                .or_else(|| binding_map.get(&session.channel).cloned())
                 .unwrap_or_else(|| "default".to_string());
             SessionRow {
                 log_id: format!(

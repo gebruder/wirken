@@ -3787,13 +3787,13 @@ fn session_is_live(store: &std::sync::Mutex<SessionStore>, session_id: &str) -> 
     // session-scoped grant, so there is nothing for this to be wrong
     // about.
     let mut parts = session_id.splitn(3, '/');
-    let (Some(_agent), Some(channel), Some(conversation)) =
+    let (Some(agent), Some(channel), Some(conversation)) =
         (parts.next(), parts.next(), parts.next())
     else {
         return true;
     };
     match store.lock() {
-        Ok(store) => store.is_live(channel, conversation),
+        Ok(store) => store.is_live_for(channel, conversation, Some(agent)),
         Err(_) => false,
     }
 }
