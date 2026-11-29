@@ -3060,6 +3060,7 @@ async fn route_status(req: &Request<'_>, shared: &Shared) -> Response {
         shared.port,
         &shared.status_inputs,
         shared.writer_halted.load(Ordering::Relaxed),
+        shared.factory.stopped_state("default"),
     )
     .await;
     let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
@@ -3662,6 +3663,16 @@ fn micros_to_json(v: Option<u64>) -> serde_json::Value {
     }
 }
 
+/// The agent object with `stopped`: whether the operator has stopped
+/// the agent (`wirken agents stop`), or null when the permission store
+/// cannot be read.
+fn with_stopped(mut agent: serde_json::Value, stopped: Option<bool>) -> serde_json::Value {
+    if let Some(obj) = agent.as_object_mut() {
+        obj.insert("stopped".into(), serde_json::json!(stopped));
+    }
+    agent
+}
+
 /// One snapshot of the gateway's posture. Every value is a field read,
 /// a file read, an environment read, or an in-memory list: nothing
 /// here wakes an agent, scans the chain, or probes Docker. A value the
@@ -3676,6 +3687,7 @@ pub async fn status_snapshot(
     port: u16,
     inputs: &StatusInputs,
     writer_halted: bool,
+    agent_stopped: Option<bool>,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     use wirken_agent::sandbox::SandboxMode;
@@ -3977,7 +3989,7 @@ pub async fn status_snapshot(
         "generated_at": wirken_time::now().to_rfc3339(),
         "gateway": { "version": env!("CARGO_PKG_VERSION"), "loopback_only": true,
         "session_expiry_secs": cfg.session_expiry_secs, "port": port },
-        "agent": agent,
+        "agent": with_stopped(agent, agent_stopped),
         "egress": egress,
         "sandbox": sandbox,
         "budget": budget,
@@ -6043,7 +6055,7 @@ mod tests {
             .unwrap();
         }
 
-        let snap = status_snapshot(&cfg, 18790, &inputs, false).await;
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
         let adapter = &snap["adapters"][0];
         assert_eq!(adapter["adapter_id"], "telegram");
         assert_eq!(adapter["state"], "connected");
@@ -6063,7 +6075,14 @@ mod tests {
         )
         .unwrap();
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(snap["agent"]["plan"], true);
         assert_eq!(
             snap["agent"]["manage_usage_url"],
@@ -6080,7 +6099,14 @@ mod tests {
             r#"{"provider":"openai","model":"m","base_url":"https://api.openai.com/v1"}"#,
         )
         .unwrap();
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(snap["agent"]["plan"], false);
         assert!(snap["agent"]["manage_usage_url"].is_null());
     }
@@ -6088,12 +6114,36 @@ mod tests {
     /// A value the gateway does not hold is null, never a default that
     /// reads as an answer. On an empty data directory the snapshot
     /// says exactly what is there: a sandbox file, and nothing else.
+    /// `agent.stopped` is the operator's stop, and null when the store
+    /// that holds it cannot be read: unknown, not running.
+    #[tokio::test]
+    async fn status_snapshot_reports_whether_the_agent_is_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = cfg_at(dir.path());
+        let inputs = status_inputs_for(dir.path(), None);
+        for (state, expected) in [
+            (Some(true), serde_json::json!(true)),
+            (Some(false), serde_json::json!(false)),
+            (None, serde_json::Value::Null),
+        ] {
+            let snap = status_snapshot(&cfg, 18790, &inputs, false, state).await;
+            assert_eq!(snap["agent"]["stopped"], expected, "{state:?}");
+        }
+    }
+
     #[tokio::test]
     async fn status_snapshot_reports_only_what_the_gateway_holds() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("sandbox.json"), r#"{"mode":"off"}"#).unwrap();
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
 
         assert_eq!(snap["gateway"]["port"], 18790);
         assert_eq!(snap["sandbox"]["mode"], "off");
@@ -6134,7 +6184,14 @@ mod tests {
         let cfg = cfg_at(dir.path());
         let root = |snap: &serde_json::Value| snap["posture"]["skill_registry_root"].clone();
 
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(root(&snap), serde_json::json!({ "state": "compiled" }));
         assert_eq!(snap["posture"]["skill_registry_root_pinned"], true);
 
@@ -6144,12 +6201,26 @@ mod tests {
             &wirken_gateway::skill_registry::hex_encode_public(&key.to_bytes()),
         )
         .unwrap();
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(root(&snap), serde_json::json!({ "state": "pinned" }));
         assert_eq!(snap["posture"]["skill_registry_root_pinned"], true);
 
         std::fs::write(dir.path().join("registry-root.pub"), "not a key\n").unwrap();
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(
             root(&snap),
             serde_json::json!({
@@ -6183,7 +6254,7 @@ mod tests {
             "base_url": "http://localhost:11434/v1",
         }));
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &inputs, false).await;
+        let snap = status_snapshot(&cfg, 18790, &inputs, false, Some(false)).await;
         assert_eq!(snap["agent"]["model"], "glm-5.3:cloud");
         assert_eq!(snap["agent"]["source"], "run flags");
     }
@@ -6210,7 +6281,14 @@ mod tests {
             typed_pipe: true,
         });
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), siem), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), siem),
+            false,
+            Some(false),
+        )
+        .await;
         let text = serde_json::to_string(&snap).unwrap();
         for forbidden in [
             "sk-live-secret",
@@ -6306,14 +6384,28 @@ mod tests {
     async fn an_unreadable_alarm_log_is_unknown_not_zero() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(
             snap["audit"]["alarms"],
             serde_json::json!([]),
             "no file is no alarms"
         );
         std::fs::create_dir(dir.path().join("audit-alarms.log")).unwrap();
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert!(
             snap["audit"]["alarms"].is_null(),
             "an unreadable log is unknown"
@@ -6360,7 +6452,14 @@ mod tests {
         // in a value the function produces.
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         let hatches = snap["escape_hatches"]
             .as_object()
             .expect("the snapshot reports escape hatches");
@@ -8382,7 +8481,14 @@ mod tests {
     async fn the_status_carries_the_quiet_window_for_the_rail_footnote() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = cfg_at(dir.path());
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         assert_eq!(
             snap["gateway"]["session_expiry_secs"],
             cfg.session_expiry_secs
@@ -8794,7 +8900,14 @@ mod tests {
             Some("0000000000000000bbbbbbbbbbbbbbbb"),
         ))
         .unwrap();
-        let snap = status_snapshot(&cfg, 18790, &status_inputs_for(dir.path(), None), false).await;
+        let snap = status_snapshot(
+            &cfg,
+            18790,
+            &status_inputs_for(dir.path(), None),
+            false,
+            Some(false),
+        )
+        .await;
         let alarms = snap["audit"]["alarms"].as_array().expect("alarms listed");
         assert_eq!(alarms.len(), 2);
         let old = &alarms[0];

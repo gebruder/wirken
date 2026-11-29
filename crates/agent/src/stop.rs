@@ -8,10 +8,14 @@ use wirken_gateway::permissions::PermissionStore;
 /// Whether `agent_id` is stopped. A store that cannot be read, or a
 /// lock a panic poisoned, reads as stopped.
 pub fn is_stopped(perms: &Arc<Mutex<PermissionStore>>, agent_id: &str) -> bool {
-    match perms.lock() {
-        Ok(store) => store.is_stopped(agent_id).unwrap_or(true),
-        Err(_) => true,
-    }
+    stopped_state(perms, agent_id).unwrap_or(true)
+}
+
+/// Whether `agent_id` is stopped, or `None` when the store cannot be
+/// read or its lock was poisoned. For a report: a gate asks
+/// [`is_stopped`], which reads that case as stopped.
+pub fn stopped_state(perms: &Arc<Mutex<PermissionStore>>, agent_id: &str) -> Option<bool> {
+    perms.lock().ok()?.is_stopped(agent_id).ok()
 }
 
 /// What the model reads when a sub-agent it spawned is stopped.
@@ -66,8 +70,32 @@ pub(crate) async fn until_stopped<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{cancel_turns, until_stopped};
+    use super::{cancel_turns, is_stopped, stopped_state, until_stopped};
     use crate::error::AgentError;
+
+    /// A report reads a stopped agent as stopped and a store it cannot
+    /// read as unknown; the gate reads that case as stopped.
+    #[test]
+    fn a_report_reads_an_unreadable_store_as_unknown() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            wirken_gateway::permissions::PermissionStore::open(&dir.path().join("p.db")).unwrap();
+        let perms = Arc::new(Mutex::new(store));
+        assert_eq!(stopped_state(&perms, "a"), Some(false));
+        perms.lock().unwrap().stop_agent("a", "operator").unwrap();
+        assert_eq!(stopped_state(&perms, "a"), Some(true));
+        assert_eq!(stopped_state(&perms, "b"), Some(false));
+
+        let poisoned = perms.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert_eq!(stopped_state(&perms, "b"), None);
+        assert!(is_stopped(&perms, "b"));
+    }
 
     #[tokio::test]
     async fn a_cancel_ends_only_that_agents_turns() {

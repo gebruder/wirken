@@ -804,6 +804,15 @@ impl AgentFactory {
         }
     }
 
+    /// [`Self::is_stopped`] for a report: `None` when the store cannot
+    /// be read, where the gate reads stopped.
+    pub fn stopped_state(&self, agent_id: &str) -> Option<bool> {
+        match &self.permissions {
+            ToolGate::Store(perms) => crate::stop::stopped_state(perms, agent_id),
+            ToolGate::ReplayOnly => Some(false),
+        }
+    }
+
     fn refuse_if_stopped(&self, agent_id: &str) -> Result<(), AgentError> {
         if self.is_stopped(agent_id) {
             return Err(AgentError::AgentStopped {

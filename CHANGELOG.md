@@ -39,6 +39,9 @@ tagged.
   `timeout_secs`, and `GET /api/approvals` reports `timeout_seconds` and
   `remaining_seconds` from the deadline, on `elsewhere` entries too
   (`an_entry_carries_the_deadline_its_gate_set`).
+- WebChat's `GET /api/status` reports `agent.stopped`: whether the operator has
+  stopped the agent, or null when the permission store cannot be read
+  (`status_snapshot_reports_whether_the_agent_is_stopped`).
 
 ### Fixed
 
