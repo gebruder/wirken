@@ -6302,7 +6302,10 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                     &request_id,
                     &user_id,
                     wirken_audit::ApprovalRefusalReason::UnauthorizedActor,
-                    Some(adapter_id),
+                    Some(wirken_gateway::permissions::RefusedVia::Adapter {
+                        adapter_id,
+                        channel: authenticated_channel.as_str(),
+                    }),
                 );
                 return Ok(());
             }
@@ -6329,7 +6332,10 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                     &request_id,
                     &user_id,
                     reason,
-                    Some(adapter_id),
+                    Some(wirken_gateway::permissions::RefusedVia::Adapter {
+                        adapter_id,
+                        channel: authenticated_channel.as_str(),
+                    }),
                 );
                 return Ok(());
             }
@@ -6573,7 +6579,10 @@ fn terminal_decision_actor(
             request_id,
             &caller,
             reason,
-            Some(conn.adapter_id),
+            Some(wirken_gateway::permissions::RefusedVia::Surface {
+                adapter_id: conn.adapter_id,
+                channel: conn.authenticated_channel.as_str(),
+            }),
         );
         return None;
     }
@@ -10440,14 +10449,19 @@ mod approver_removed_mid_run_tests {
         /// U1 allows `request_id` from `conversation` on this Signal
         /// adapter.
         async fn decide(&mut self, request_id: &str, conversation: &str) {
+            self.decide_as("U1", request_id, conversation).await;
+        }
+
+        /// `user` allows `request_id` from `conversation`.
+        async fn decide_as(&mut self, user: &str, request_id: &str, conversation: &str) {
             let mut decision = capnp::message::Builder::new_default();
             {
                 let mut d = decision
                     .init_root::<frame::Builder<'_>>()
                     .init_approval_decision();
                 d.set_request_id(request_id);
-                d.set_actor_user_id("U1");
-                d.set_actor_display("davi");
+                d.set_actor_user_id(user);
+                d.set_actor_display(user);
                 d.set_conversation_id(conversation);
                 d.init_decision().set_allow(());
             }
@@ -10615,6 +10629,46 @@ mod approver_removed_mid_run_tests {
                 vec![s("permission_denied"), None, None],
             ]
         );
+        h.finish().await;
+    }
+
+    /// A refused press is on the session the request was raised on, on
+    /// the channel it came through, with the presser on the actor
+    /// column: `wirken audit log --channel` and `--session` both find
+    /// it.
+    #[tokio::test]
+    async fn a_refused_discord_press_is_found_by_channel_and_session() {
+        const SESSION: &str = "default/discord/44556677889900112";
+        let mut h = Harness::start_on("discord", DISCORD_APPROVALS, Vec::new()).await;
+        let (id, _rx) = h.queue.register(pending(SESSION, Some(DISCORD_APPROVALS)));
+        h.decide_as("U2", &id, DISCORD_APPROVALS).await;
+        assert_eq!(
+            h.refusals(1).await,
+            vec![(s("U2"), s("unauthorized_actor"))]
+        );
+        let log = wirken_audit::AuditLog::open(&h.sessions_db).unwrap();
+        for filter in [
+            wirken_audit::AuditQuery {
+                channel: s("discord"),
+                ..Default::default()
+            },
+            wirken_audit::AuditQuery {
+                session: s(SESSION),
+                ..Default::default()
+            },
+        ] {
+            let query = wirken_audit::AuditQuery {
+                action: s("permission_approval_refused"),
+                ..filter
+            };
+            let rows = log.query(&query).unwrap();
+            assert_eq!(rows.len(), 1, "{query:?}");
+            let row = &rows[0].event;
+            assert_eq!(row.actor_id, "U2", "the presser is the actor");
+            assert_eq!(row.channel.as_deref(), Some("discord"));
+            assert_eq!(row.session.as_deref(), Some(SESSION));
+            assert_eq!(row.detail["caller"], "U2");
+        }
         h.finish().await;
     }
 

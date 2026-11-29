@@ -2147,6 +2147,8 @@ mod identity_tests {
             caller: "U7".into(),
             reason: crate::ApprovalRefusalReason::UnauthorizedActor,
             adapter_id: Some("signal".into()),
+            actor_id: Some("U7".into()),
+            channel: Some("signal".into()),
         };
         assert_eq!(extract_decider(&approved).as_deref(), Some("U1"));
         assert_eq!(
@@ -2209,6 +2211,8 @@ mod identity_tests {
                 caller: LABEL.into(),
                 reason: crate::ApprovalRefusalReason::WrongChannel,
                 adapter_id: Some("slack".into()),
+                actor_id: None,
+                channel: Some("slack".into()),
             },
             // `revoked_by` on a revocation.
             SessionEvent::PermissionRevoked {
@@ -2493,6 +2497,8 @@ mod identity_tests {
                     caller: "webchat".into(),
                     reason: crate::ApprovalRefusalReason::WrongChannel,
                     adapter_id: adapter(),
+                    actor_id: None,
+                    channel: None,
                 },
                 Some("slack"),
                 None,

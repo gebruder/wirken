@@ -34,6 +34,12 @@ tagged.
 - `wirken skills verify --strict` passes a bundle whose signer is delegated by
   the registry root in effect, the operator's or else the compiled one, and
   reports it as `DELEGATED` (`skills_verify_strict_reads_the_delegation`).
+- A `permission_approval_refused` row is written on the session that raised
+  the request and carries the channel the attempt came through; one an adapter
+  relayed carries the presser's platform user id as `actor_id`. `wirken audit
+  log --channel`, `--session` and `--actor` find it
+  (`a_refused_discord_press_is_found_by_channel_and_session`). Found in a live
+  Discord run by @olive-mm.
 
 ## [3.6.2] - 2026-11-27
 

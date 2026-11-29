@@ -1889,6 +1889,24 @@ pub fn emit_operator_approval(
     Ok(())
 }
 
+/// Where a refused approval attempt arrived from.
+#[derive(Debug, Clone, Copy)]
+pub enum RefusedVia<'a> {
+    /// A channel adapter relayed a platform user's press or command.
+    /// The caller is that user's platform id, and the row carries it on
+    /// the actor column.
+    Adapter {
+        adapter_id: &'a str,
+        channel: &'a str,
+    },
+    /// A gateway surface (webchat, the terminal) whose caller is its
+    /// own label for who asked, not a platform id.
+    Surface {
+        adapter_id: &'a str,
+        channel: &'a str,
+    },
+}
+
 /// Record an approval attempt that failed the authority check.
 ///
 /// Written to the session that raised the request when the queue
@@ -1907,20 +1925,33 @@ pub fn emit_approval_refused(
     request_id: &str,
     caller: &str,
     reason: wirken_audit::ApprovalRefusalReason,
-    adapter_id: Option<&str>,
+    via: Option<RefusedVia<'_>>,
 ) {
     let detail = queue.show(request_id);
     let session = detail
         .as_ref()
-        .map(|d| d.agent_id.clone())
+        .map(|d| d.session_id.clone())
         .unwrap_or_else(|| OPERATOR_PERMISSIONS_SESSION.to_string());
     let handle = log.handle_for(wirken_audit::SessionId::new(session.clone()));
+    let (adapter_id, channel, actor_id) = match via {
+        Some(RefusedVia::Adapter {
+            adapter_id,
+            channel,
+        }) => (Some(adapter_id), Some(channel), Some(caller)),
+        Some(RefusedVia::Surface {
+            adapter_id,
+            channel,
+        }) => (Some(adapter_id), Some(channel), None),
+        None => (None, None, None),
+    };
     let event = wirken_audit::SessionEvent::PermissionApprovalRefused {
         request_id: request_id.to_string(),
         action_key: detail.map(|d| d.action_key),
         caller: caller.to_string(),
         reason,
         adapter_id: adapter_id.map(str::to_string),
+        actor_id: actor_id.map(str::to_string),
+        channel: channel.map(str::to_string),
     };
     if let Err(e) = log.append(&handle, wirken_audit::TrustLevel::System, event) {
         tracing::error!(

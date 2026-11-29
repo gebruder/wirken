@@ -19,7 +19,9 @@ use wirken_audit::{
     SqliteSessionLog,
 };
 use wirken_gateway::pending_approvals::{PendingApprovalQueue, PendingRequest};
-use wirken_gateway::permissions::{OPERATOR_PERMISSIONS_SESSION, emit_approval_refused};
+use wirken_gateway::permissions::{
+    OPERATOR_PERMISSIONS_SESSION, RefusedVia, emit_approval_refused,
+};
 
 const SESSION: &str = "default/webchat/c-0123456789ab";
 
@@ -45,7 +47,7 @@ fn fixture() -> Fixture {
 
 fn pending(queue: &PendingApprovalQueue) -> String {
     let (id, _rx) = queue.register(PendingRequest {
-        agent_id: SESSION.to_string(),
+        agent_id: "default".to_string(),
         tool_name: "exec".to_string(),
         action_key: "shell:ls".to_string(),
         requested_tier: "tier2".to_string(),
@@ -69,8 +71,10 @@ fn rows(log: &SqliteSessionLog, session: &str) -> Vec<SessionEvent> {
         .collect()
 }
 
-/// The row lands on the session that raised the request, names the
-/// key, the caller and the reason, and is covered by a chain head.
+/// The row lands on the session that raised the request, not one named
+/// by its agent, names the key, the caller and the reason, carries the
+/// presser on the actor column and the channel, and is covered by a
+/// chain head.
 #[test]
 fn a_refused_attempt_lands_beside_the_request_it_targeted() {
     let f = fixture();
@@ -80,9 +84,16 @@ fn a_refused_attempt_lands_beside_the_request_it_targeted() {
         f.log.as_ref(),
         &f.queue,
         &request_id,
-        "telegram:99887766",
+        "99887766",
         ApprovalRefusalReason::UnauthorizedActor,
-        Some("telegram"),
+        Some(RefusedVia::Adapter {
+            adapter_id: "telegram",
+            channel: "telegram",
+        }),
+    );
+    assert!(
+        rows(f.log.as_ref(), "default").is_empty(),
+        "nothing lands on a session named by the agent alone"
     );
     let handle = f.log.handle_for(SessionId::new(SESSION.to_string()));
     f.log
@@ -98,20 +109,30 @@ fn a_refused_attempt_lands_beside_the_request_it_targeted() {
                 caller,
                 reason,
                 adapter_id,
-            } => Some((request_id, action_key, caller, reason, adapter_id)),
+                actor_id,
+                channel,
+            } => Some((
+                request_id, action_key, caller, reason, adapter_id, actor_id, channel,
+            )),
             _ => None,
         })
         .expect("the refusal is on the chain");
-    let (rid, key, caller, reason, adapter) = found;
+    let (rid, key, caller, reason, adapter, actor, channel) = found;
     assert_eq!(rid, request_id, "the row names the request");
     assert_eq!(
         key.as_deref(),
         Some("shell:ls"),
         "and the action it was raised for"
     );
-    assert_eq!(caller, "telegram:99887766", "and who tried");
+    assert_eq!(caller, "99887766", "and who tried");
     assert_eq!(reason, ApprovalRefusalReason::UnauthorizedActor);
     assert_eq!(adapter.as_deref(), Some("telegram"));
+    assert_eq!(
+        actor.as_deref(),
+        Some("99887766"),
+        "the presser is the actor"
+    );
+    assert_eq!(channel.as_deref(), Some("telegram"));
 
     let sigs = f
         .log
@@ -133,9 +154,12 @@ fn an_attempt_against_an_unknown_request_still_lands() {
         f.log.as_ref(),
         &f.queue,
         "no-such-request",
-        "telegram:99887766",
+        "99887766",
         ApprovalRefusalReason::UnauthorizedActor,
-        Some("telegram"),
+        Some(RefusedVia::Adapter {
+            adapter_id: "telegram",
+            channel: "telegram",
+        }),
     );
 
     let found = rows(f.log.as_ref(), OPERATOR_PERMISSIONS_SESSION)

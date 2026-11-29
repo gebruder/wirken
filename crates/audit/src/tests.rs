@@ -3513,6 +3513,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             caller: String::new(),
             reason: ApprovalRefusalReason::UnauthorizedActor,
             adapter_id: None,
+            actor_id: None,
+            channel: None,
         },
         SessionEvent::BinaryInstalled {
             from_version: String::new(),

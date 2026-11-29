@@ -50,7 +50,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `permission_denied` | `agent_id` | Tier or org-policy denial. Carries `tool`, `action_key`, `denial_source`, and `tier` when the source is `Tier`. |
 | `permission_approved` / `permission_renewed` / `permission_grant_expired` / `permission_grant_pruned` | `agent_id` | Grant lifecycle. See [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
 | `permission_revoked` | `agent_id` | An operator removed a grant. Carries `revoked_by` and the `tier` and `expires_at` the row held. |
-| `permission_approval_refused` | `adapter_id` | A decision arrived from a caller the gate would not take it from. Carries `request_id`, `caller` and `reason`; see [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
+| `permission_approval_refused` | `adapter_id`, `actor_id`, `channel` | A decision arrived from a caller the gate would not take it from. Written on the session that raised the request, or on the operator lane when the id matches no pending request. Carries `request_id`, `caller` and `reason`; see [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
 | `skill_permission_denied` | `agent_id` | A per-skill profile denied an axis. For an `http_request`, carries `method` and `host` on every axis. See [egress](egress.md#the-http_request-gate). |
 | `sandbox_egress_verdict` / `sandbox_egress_unsupported` | `agent_id`, `channel`, `adapter_id`, `sender_id`, `mcp_server` | One row per sandbox egress request, allowed or not, from an `exec` or a contained MCP server. `method` is `CONNECT` for a tunnel or the verb of a plain HTTP request. See [egress](egress.md#audit). |
 | `exec_runtime_at_start` | none | One row per gateway start, on the `gateway-sandbox` session: the sandbox `mode`, the `runtime` an `exec` container is started with (`runsc`, or the daemon's default as it names it), whether it is `available`, the `reason` when it is not, and the `sidecar_runtime`. See [sandbox properties](sandbox-properties.md#no-silent-fallback). |
@@ -177,11 +177,24 @@ exact line the approval prompt showed.
 
 `permission_approval_refused` records a decision the gate would not take
 from that caller, so an attempt to decide another channel's request leaves
-a row whether or not it succeeded:
+a row whether or not it succeeded. The row is on the session that raised the
+request, so `wirken audit log --session <id>` lists it beside the request,
+and `channel` is the channel the attempt came through, which
+`--channel` filters on:
 
 ```json
-{"kind":"permission_approval_refused","request_id":"9b8f1c0a-1234-4abc-9def-0123456789ab","action_key":"shell:rm","caller":"webchat:3f2a9c1d","reason":"wrong_channel","adapter_id":"webchat"}
+{"kind":"permission_approval_refused","request_id":"9b8f1c0a-1234-4abc-9def-0123456789ab","action_key":"shell:rm","caller":"webchat:3f2a9c1d","reason":"wrong_channel","adapter_id":"webchat","channel":"webchat"}
 ```
+
+A press or command a channel adapter relayed also carries `actor_id`, the
+presser's platform user id, which is the actor column `--actor` filters on:
+
+```json
+{"kind":"permission_approval_refused","request_id":"9b8f1c0a-1234-4abc-9def-0123456789ab","action_key":"shell::pipeline:","caller":"123456789012345678","reason":"unauthorized_actor","adapter_id":"discord","actor_id":"123456789012345678","channel":"discord"}
+```
+
+Older rows carry neither field; one for a pending request is on a session
+named by the agent id alone.
 
 Source: `crates/audit/src/session_log.rs:480-1701` (`SessionEvent`).
 

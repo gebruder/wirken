@@ -1303,6 +1303,16 @@ pub enum SessionEvent {
         /// Adapter the attempt arrived through, when there is one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adapter_id: Option<String>,
+        /// The presser's platform user id, when a channel adapter
+        /// relayed the attempt: the audit log's actor column. `None`
+        /// for a surface whose caller is a label, and on rows written
+        /// before the field was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_id: Option<String>,
+        /// Channel the attempt arrived on: the audit log's channel
+        /// column. `None` on rows written before the field was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     /// `wirken update` replaced the running binary with a release, or
     /// `wirken update --rollback` restored the binary an update had

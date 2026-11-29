@@ -3538,7 +3538,10 @@ async fn route_decision(
             &request_id,
             &actor,
             wirken_audit::ApprovalRefusalReason::WrongChannel,
-            Some("webchat"),
+            Some(wirken_gateway::permissions::RefusedVia::Surface {
+                adapter_id: "webchat",
+                channel: "webchat",
+            }),
         );
         return Response::Complete(json_forbidden("approvals are decided on their own channel"));
     }
@@ -3560,7 +3563,10 @@ async fn route_decision(
             &request_id,
             &viewing,
             wirken_audit::ApprovalRefusalReason::WrongConversation,
-            Some("webchat"),
+            Some(wirken_gateway::permissions::RefusedVia::Surface {
+                adapter_id: "webchat",
+                channel: "webchat",
+            }),
         );
         return Response::Complete(json_forbidden(DECISION_WRONG_CONVERSATION));
     }
