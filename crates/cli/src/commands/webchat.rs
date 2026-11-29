@@ -2094,6 +2094,10 @@ let eventsTimer = null;
 const EVENTS_POLL_MS = 1000;
 const toolRows = new Map();      // call id -> entry
 const decisionLines = new Map(); // action key -> decision line node
+// A grant for the chat writes the grant, then the call's own approval.
+// The grant's line stands for both: action keys whose call approval is
+// still to come.
+const chatGrantCalls = new Set();
 
 async function loadTranscript(id) {
   setReadOnly(id === currentLogId() ? null : OTHER_SESSION_NOTICE);
@@ -2111,6 +2115,7 @@ async function loadTranscript(id) {
   clear(thread);
   toolRows.clear();
   decisionLines.clear();
+  chatGrantCalls.clear();
   turns = [];
   lastSeq = -1;
   recordSummary = page;
@@ -2304,6 +2309,8 @@ function renderEvent(ev, live) {
       break;
     }
     case 'permission_approved': {
+      if (ev.scope !== 'session' && chatGrantCalls.delete(ev.action_key)) break;
+      if (ev.scope === 'session') chatGrantCalls.add(ev.action_key);
       const line = 'approved by ' + (ev.approved_by || 'unknown') + ' · ' + hhmm(new Date(ev.ts)) +
         (ev.scope === 'session' ? ' · for this chat · ' + grantWords(ev.action_key) : '') + ' · recorded';
       settleDecision(ev.action_key, line, '✓', live);
@@ -13883,6 +13890,26 @@ mod tests {
             .0;
         assert!(refresh.contains("const res = await fetch(approvalsUrl(key));"));
         assert!(refresh.contains("approvals = next;\n  renderRail();"));
+    }
+
+    /// A grant for the chat writes two rows for one call, the grant and
+    /// the call's approval, and the chat draws one line for them: the
+    /// grant's.
+    #[test]
+    fn a_grant_for_the_chat_draws_one_line_for_its_call() {
+        let script = page_script();
+        let case = script
+            .split_once("case 'permission_approved': {")
+            .unwrap()
+            .1
+            .split_once("break;\n    }")
+            .unwrap()
+            .0;
+        assert!(case.contains(
+            "if (ev.scope !== 'session' && chatGrantCalls.delete(ev.action_key)) break;"
+        ));
+        assert!(case.contains("if (ev.scope === 'session') chatGrantCalls.add(ev.action_key);"));
+        assert!(script.contains("decisionLines.clear();\n  chatGrantCalls.clear();"));
     }
 
     /// A scheduled run's approval is listed with its id, for the command

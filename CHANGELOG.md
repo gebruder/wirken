@@ -217,6 +217,8 @@ tagged.
 
 ### Fixed
 
+- A call a WebChat grant for the chat allowed has one decision line, the
+  grant's (`a_grant_for_the_chat_draws_one_line_for_its_call`).
 - A WebChat rail row stops saying "asking" as soon as the gateway acknowledges
   the decision (`an_acknowledged_decision_refreshes_the_rail`).
 - An agent with skills loaded is offered `spawn_subagent` when it has an allowed
