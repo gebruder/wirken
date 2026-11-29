@@ -236,7 +236,7 @@ The surfaces, and what each adds after the card:
   channel's way of deciding: buttons on Telegram, `!approve <code>` /
   `!deny <code> [reason]` on Signal, the code being the first four hex
   characters of the request id. Discord receives it with Approve and
-  Deny buttons, disabled after the first press. These are the channels
+  Deny buttons, disabled once the gateway accepts a decision. These are the channels
   `wirken run` attaches a channel approval gate to.
 - A session on any other channel, Slack included, prompts on the CLI
   surface: the request appears in `wirken permissions pending list` and is

@@ -168,13 +168,22 @@ wirken approvers add discord <user_id> --display "Name"     # who may decide
 Both take Discord's numeric ids (Developer Mode, then Copy ID). With no
 approval channel set, or the adapter not connected, the call is refused. A
 request nobody decides within `WIRKEN_DISCORD_APPROVAL_TIMEOUT_S` (300 seconds
-by default) is refused. Every presser gets the same reply; the gateway drops a
-press from anyone not on the approver list, or from any channel other than the
-one the card was posted in, and records it. The approval row's `approved_by` is
-the presser's Discord user id. The first press redraws the card with both
-buttons disabled, and the adapter sends no second decision for a card it has
-already decided: a press from a client still showing the buttons live gets an
-ephemeral reply that the request was decided, and nothing is forwarded.
+by default) is refused.
+
+The gateway answers every press, and the adapter changes the card only on an
+accepted decision. A press from anyone not on the approver list, or from any
+channel other than the one the card was posted in, is refused and recorded
+([audit-cli.md](audit-cli.md)); the card stays live, the request stays open,
+and the presser alone gets an ephemeral reply: "You are not an approver for
+this request." or "This request cannot be decided from this channel." An
+approver's press after it decides the request as usual. The accepted press
+redraws the card with both buttons disabled and tells the presser "Approved"
+or "Denied"; the approval row's `approved_by` is the presser's Discord user
+id. A later press from a client still showing the buttons live gets an
+ephemeral reply that the request was decided, and nothing is forwarded. A
+press on a request that is no longer pending is told so. When the gateway
+does not answer a press within 10 seconds, the presser is told and the card
+stays live.
 
 ## Slack
 

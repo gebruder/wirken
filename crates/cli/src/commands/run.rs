@@ -5700,12 +5700,18 @@ fn parse_frame(
                     .to_str()
                     .map_err(|e| anyhow::anyhow!("conversation_id not utf8: {e}"))?
                     .to_string();
+                let press_id = d
+                    .get_press_id()?
+                    .to_str()
+                    .map_err(|e| anyhow::anyhow!("press_id not utf8: {e}"))?
+                    .to_string();
                 InboundAction::ApprovalDecision {
                     request_id,
                     decision,
                     user_id,
                     user_display,
                     conversation_id,
+                    press_id,
                 }
             }
             frame::ApprovalRequestFailed(f) => {
@@ -6267,7 +6273,9 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
             user_id,
             user_display,
             conversation_id,
+            press_id,
         } => {
+            use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
             // A terminal is not on the approver list; it decides as the
             // operator key, on its own turn's requests only.
             let terminal_actor = match conn.terminal {
@@ -6307,6 +6315,7 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                         channel: authenticated_channel.as_str(),
                     }),
                 );
+                answer_press(writer, &press_id, &request_id, Outcome::NotApprover).await;
                 return Ok(());
             }
             // The decision must come from the request's channel and the
@@ -6337,6 +6346,7 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                         channel: authenticated_channel.as_str(),
                     }),
                 );
+                answer_press(writer, &press_id, &request_id, Outcome::Misplaced).await;
                 return Ok(());
             }
             // The verified user id is the actor; the display name, from the
@@ -6368,13 +6378,14 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                 }
             };
             let result = pending_approvals.resolve(&request_id, pending);
-            match result {
+            let outcome = match result {
                 wirken_gateway::pending_approvals::ResolveResult::Accepted => {
                     tracing::info!(
                         adapter_id = adapter_id,
                         request_id = %request_id,
                         "channel approval resolved"
                     );
+                    Outcome::Accepted
                 }
                 wirken_gateway::pending_approvals::ResolveResult::UnknownKey => {
                     tracing::warn!(
@@ -6383,8 +6394,10 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                         "channel approval: unknown or already-resolved request id; \
                          agent timeout may have fired or another action won the race"
                     );
+                    Outcome::Closed
                 }
-            }
+            };
+            answer_press(writer, &press_id, &request_id, outcome).await;
         }
 
         InboundAction::ApprovalRequestFailed { request_id, reason } => {
@@ -6542,6 +6555,35 @@ fn adapter_decision_misplaced(
     }
 }
 
+/// Tell the adapter what became of the decision it sent with
+/// `press_id`, after any row the decision wrote. Nothing is sent for a
+/// decision that carried no press id.
+async fn answer_press(
+    writer: &Mutex<IpcFrameWriter>,
+    press_id: &str,
+    request_id: &str,
+    outcome: wirken_ipc::wirken_capnp::approval_decision_result::Outcome,
+) {
+    if press_id.is_empty() {
+        return;
+    }
+    let mut msg = capnp::message::Builder::new_default();
+    {
+        let mut r = msg
+            .init_root::<frame::Builder<'_>>()
+            .init_approval_decision_result();
+        r.set_press_id(press_id);
+        r.set_request_id(request_id);
+        r.set_outcome(outcome);
+    }
+    if let Err(e) = writer.lock().await.write_message(&msg).await {
+        tracing::warn!(
+            request_id = %request_id,
+            "could not tell the adapter what became of its approval decision: {e}"
+        );
+    }
+}
+
 fn terminal_decision_actor(
     conn: &Conn<'_>,
     peer: &TerminalPeer,
@@ -6636,6 +6678,9 @@ enum InboundAction {
         user_display: String,
         /// The conversation the decision arrived in; may be empty.
         conversation_id: String,
+        /// Set when the adapter wants the outcome back; see
+        /// [`answer_press`].
+        press_id: String,
     },
     /// Adapter could not deliver the outbound approval message.
     /// Gateway resolves the queue with `Timeout` and the audit row
@@ -10454,6 +10499,18 @@ mod approver_removed_mid_run_tests {
 
         /// `user` allows `request_id` from `conversation`.
         async fn decide_as(&mut self, user: &str, request_id: &str, conversation: &str) {
+            self.press(user, request_id, conversation, "").await;
+        }
+
+        /// The same, asking for the gateway's answer under `press_id`
+        /// unless it is empty.
+        async fn press(
+            &mut self,
+            user: &str,
+            request_id: &str,
+            conversation: &str,
+            press_id: &str,
+        ) {
             let mut decision = capnp::message::Builder::new_default();
             {
                 let mut d = decision
@@ -10462,10 +10519,43 @@ mod approver_removed_mid_run_tests {
                 d.set_request_id(request_id);
                 d.set_actor_user_id(user);
                 d.set_actor_display(user);
+                d.set_press_id(press_id);
                 d.set_conversation_id(conversation);
                 d.init_decision().set_allow(());
             }
             self.writer.write_message(&decision).await.unwrap();
+        }
+
+        /// The gateway's next answer to a press: its press id, request
+        /// id and outcome.
+        async fn press_answer(
+            &mut self,
+        ) -> (
+            String,
+            String,
+            wirken_ipc::wirken_capnp::approval_decision_result::Outcome,
+        ) {
+            let reader = &mut self.reader;
+            tokio::time::timeout(TURN_DEADLINE, async {
+                loop {
+                    let msg = reader.read_message().await.unwrap();
+                    if let frame::ApprovalDecisionResult(r) = msg
+                        .get_root::<frame::Reader<'_>>()
+                        .unwrap()
+                        .which()
+                        .unwrap()
+                    {
+                        let r = r.unwrap();
+                        return (
+                            r.get_press_id().unwrap().to_string().unwrap(),
+                            r.get_request_id().unwrap().to_string().unwrap(),
+                            r.get_outcome().unwrap(),
+                        );
+                    }
+                }
+            })
+            .await
+            .expect("the gateway answers the press")
         }
 
         /// Wait for `n` refusal rows; return `(caller, reason)` of each.
@@ -10629,6 +10719,69 @@ mod approver_removed_mid_run_tests {
                 vec![s("permission_denied"), None, None],
             ]
         );
+        h.finish().await;
+    }
+
+    /// A non-approver presses, then an approver: the gateway answers
+    /// the first press refused and leaves the request open, and the
+    /// approver's press resolves it with the approver's decision.
+    #[tokio::test]
+    async fn a_non_approvers_press_leaves_the_request_to_the_approvers() {
+        use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+        let mut h = Harness::start_on("discord", DISCORD_APPROVALS, Vec::new()).await;
+        let (id, mut rx) = h.queue.register(pending(
+            "default/discord/44556677889900112",
+            Some(DISCORD_APPROVALS),
+        ));
+
+        h.press("U2", &id, DISCORD_APPROVALS, "press-1").await;
+        assert_eq!(
+            h.press_answer().await,
+            ("press-1".to_string(), id.clone(), Outcome::NotApprover)
+        );
+        assert!(h.queue.show(&id).is_some(), "the request is still open");
+        assert!(rx.try_recv().is_err());
+
+        h.press("U1", &id, DISCORD_APPROVALS, "press-2").await;
+        assert_eq!(
+            h.press_answer().await,
+            ("press-2".to_string(), id.clone(), Outcome::Accepted)
+        );
+        match tokio::time::timeout(TURN_DEADLINE, rx)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            wirken_gateway::pending_approvals::PendingDecision::Allow { actor } => {
+                assert_eq!(actor.map(|a| a.id).as_deref(), Some("U1"))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        h.press("U1", &id, DISCORD_APPROVALS, "press-3").await;
+        assert_eq!(
+            h.press_answer().await,
+            ("press-3".to_string(), id.clone(), Outcome::Closed),
+            "a press after the decision finds the request closed"
+        );
+        h.finish().await;
+    }
+
+    /// A press from another conversation is answered as misplaced.
+    #[tokio::test]
+    async fn a_misplaced_press_is_answered_as_such() {
+        use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+        let mut h = Harness::start_on("discord", DISCORD_APPROVALS, Vec::new()).await;
+        let (id, _rx) = h.queue.register(pending(
+            "default/discord/44556677889900112",
+            Some(DISCORD_APPROVALS),
+        ));
+        h.press("U1", &id, "99887766554433221", "press-1").await;
+        assert_eq!(
+            h.press_answer().await,
+            ("press-1".to_string(), id.clone(), Outcome::Misplaced)
+        );
+        assert!(h.queue.show(&id).is_some());
         h.finish().await;
     }
 

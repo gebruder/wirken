@@ -40,6 +40,15 @@ tagged.
   log --channel`, `--session` and `--actor` find it
   (`a_refused_discord_press_is_found_by_channel_and_session`). Found in a live
   Discord run by @olive-mm.
+- A Discord approval card is disabled only when the gateway accepts a
+  decision. A press from someone not on the approver list, or from another
+  channel, leaves the card live for an approver, and the presser is told
+  "You are not an approver for this request." or "This request cannot be
+  decided from this channel.", visible to them alone. The gateway answers a
+  press that carries the new `pressId` with an `ApprovalDecisionResult` frame
+  (`a_non_approvers_press_leaves_the_request_to_the_approvers`,
+  `a_press_the_gateway_refuses_leaves_the_card_live_for_an_approver`). Found
+  in a live Discord run by @olive-mm.
 
 ## [3.6.2] - 2026-11-27
 

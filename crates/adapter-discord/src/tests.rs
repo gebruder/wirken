@@ -369,6 +369,7 @@ fn approval_decision_allow_round_trips() {
         555_000_111_222,
         "davi",
         "conv-1",
+        "1234567890123456789",
     );
     let reader = msg.get_root_as_reader::<frame::Reader<'_>>().unwrap();
     match reader.which().unwrap() {
@@ -381,6 +382,11 @@ fn approval_decision_allow_round_trips() {
             );
             assert_eq!(d.get_actor_display().unwrap().to_str().unwrap(), "davi");
             assert_eq!(d.get_conversation_id().unwrap().to_str().unwrap(), "conv-1");
+            assert_eq!(
+                d.get_press_id().unwrap().to_str().unwrap(),
+                "1234567890123456789",
+                "the interaction id asks for the gateway's answer"
+            );
             match d.get_decision().unwrap().which().unwrap() {
                 wirken_ipc::wirken_capnp::approval_decision_kind::Allow(_) => {}
                 _ => panic!("expected Allow"),
@@ -393,7 +399,7 @@ fn approval_decision_allow_round_trips() {
 #[test]
 fn approval_decision_deny_round_trips() {
     let mut msg = capnp::message::Builder::new_default();
-    convert::build_approval_decision(&mut msg, "r", false, 99, "", "conv-1");
+    convert::build_approval_decision(&mut msg, "r", false, 99, "", "conv-1", "p-1");
     let reader = msg.get_root_as_reader::<frame::Reader<'_>>().unwrap();
     match reader.which().unwrap() {
         frame::ApprovalDecision(d) => {
@@ -587,9 +593,105 @@ fn the_approval_message_is_the_shared_card() {
 }
 
 #[test]
-fn every_presser_gets_the_same_acknowledgement() {
+fn an_accepted_decision_is_acknowledged_by_its_button() {
     assert_eq!(crate::adapter::acknowledgement(true), "Approved");
     assert_eq!(crate::adapter::acknowledgement(false), "Denied");
+}
+
+/// Each answer the gateway can give reads back from its frame.
+#[test]
+fn the_gateway_answer_to_a_press_round_trips() {
+    use crate::adapter::PressOutcome;
+    use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+    for (wire, outcome) in [
+        (Outcome::Accepted, PressOutcome::Accepted),
+        (Outcome::NotApprover, PressOutcome::NotApprover),
+        (Outcome::Misplaced, PressOutcome::Misplaced),
+        (Outcome::Closed, PressOutcome::Closed),
+    ] {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut r = msg
+                .init_root::<frame::Builder<'_>>()
+                .init_approval_decision_result();
+            r.set_press_id("p-1");
+            r.set_request_id("req-1");
+            r.set_outcome(wire);
+        }
+        let answer = convert::parse_approval_decision_result(&serialize_and_read(&msg)).unwrap();
+        assert_eq!(
+            answer,
+            convert::PressAnswer {
+                press_id: "p-1".into(),
+                request_id: "req-1".into(),
+                outcome,
+            }
+        );
+    }
+}
+
+/// What the presser is told for each answer. Only the presser sees it.
+#[test]
+fn a_refused_press_tells_the_presser_why() {
+    use crate::adapter::{PressOutcome, press_reply};
+    assert_eq!(press_reply(Some(PressOutcome::Accepted), true), "Approved");
+    assert_eq!(press_reply(Some(PressOutcome::Accepted), false), "Denied");
+    assert_eq!(
+        press_reply(Some(PressOutcome::NotApprover), true),
+        "You are not an approver for this request."
+    );
+    assert_eq!(
+        press_reply(Some(PressOutcome::Misplaced), true),
+        "This request cannot be decided from this channel."
+    );
+    assert_eq!(
+        press_reply(Some(PressOutcome::Closed), false),
+        "This request is no longer open."
+    );
+    assert_eq!(press_reply(None, true), crate::adapter::NO_ANSWER);
+}
+
+/// A non-approver presses first, then an approver: the refused press
+/// leaves the card live, so the approver's press is forwarded and its
+/// accepted decision is the one that locks the card.
+#[test]
+fn a_press_the_gateway_refuses_leaves_the_card_live_for_an_approver() {
+    use crate::adapter::{PressOutcome, PressStart, Presses};
+    let mut presses = Presses::default();
+
+    let PressStart::Forward(mut refused) = presses.start("req-1", "press-1") else {
+        panic!("the first press is forwarded");
+    };
+    presses.answer("press-1", "req-1", PressOutcome::NotApprover);
+    assert_eq!(refused.try_recv().unwrap(), PressOutcome::NotApprover);
+
+    let PressStart::Forward(mut accepted) = presses.start("req-1", "press-2") else {
+        panic!("the card is still live after a refused press");
+    };
+    presses.answer("press-2", "req-1", PressOutcome::Accepted);
+    assert_eq!(accepted.try_recv().unwrap(), PressOutcome::Accepted);
+
+    assert!(
+        matches!(presses.start("req-1", "press-3"), PressStart::Decided),
+        "an accepted decision locks the card"
+    );
+}
+
+/// A press whose answer never came is forgotten, and an answer that
+/// arrives after it still locks the card when it was accepted.
+#[test]
+fn a_late_answer_still_locks_an_accepted_card() {
+    use crate::adapter::{PressOutcome, PressStart, Presses};
+    let mut presses = Presses::default();
+    let PressStart::Forward(_waiting) = presses.start("req-1", "press-1") else {
+        panic!("forwarded");
+    };
+    presses.forget("press-1");
+    presses.answer("press-1", "req-1", PressOutcome::Accepted);
+    assert!(matches!(
+        presses.start("req-1", "press-2"),
+        PressStart::Decided
+    ));
 }
 
 /// The row a press redraws differs from the posted one in `disabled`
@@ -622,14 +724,17 @@ fn a_decided_card_is_redrawn_with_both_buttons_disabled_and_the_same_ids() {
     assert_eq!(without_disabled(posted), without_disabled(redrawn));
 }
 
-/// The first press on a card decides it; a second press on the same
-/// card is a no-op for the adapter. The set is bounded, so the oldest
-/// card is forgotten past the cap rather than the set growing with
-/// the process.
+/// A card the gateway accepted a decision for is decided once; a later
+/// press on it is a no-op for the adapter. The set is bounded, so the
+/// oldest card is forgotten past the cap rather than the set growing
+/// with the process.
 #[test]
 fn a_second_press_on_a_decided_card_is_a_no_op() {
     let mut decided = crate::adapter::DecidedCards::default();
-    assert!(decided.insert("req-1"), "the first press decides");
+    assert!(
+        decided.insert("req-1"),
+        "the accepted decision locks the card"
+    );
     assert!(!decided.insert("req-1"), "the second press sends nothing");
     assert!(decided.insert("req-2"), "another card is its own decision");
     for i in 0..2000 {

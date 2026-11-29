@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use serenity::Client;
 use serenity::all::{
-    ButtonStyle, ChannelId, Context, CreateActionRow, CreateButton, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    EventHandler, GatewayIntents, Interaction, Message as DcMessage, MessageId, Ready,
+    ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+    CreateMessage, EditInteractionResponse, EventHandler, GatewayIntents, Interaction,
+    Message as DcMessage, MessageId, Ready,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use wirken_adapter_core::approval::{self, ApprovalPayload, Decision};
 use wirken_adapter_core::approval_card::CardStyle;
@@ -51,10 +52,12 @@ impl DiscordAdapter {
         // We need a serenity Http client to send messages. We'll get it after the
         // bot connects, so we start with a placeholder and swap it in.
         let http: Arc<Mutex<Option<Arc<serenity::http::Http>>>> = Arc::new(Mutex::new(None));
+        let presses = Arc::new(Mutex::new(Presses::default()));
         let outbound_http = http.clone();
         let outbound_writer = writer.clone();
+        let outbound_presses = presses.clone();
         let outbound_handle = tokio::spawn(async move {
-            handle_outbound(reader, outbound_http, outbound_writer).await;
+            handle_outbound(reader, outbound_http, outbound_writer, outbound_presses).await;
         });
 
         // Spawn heartbeat
@@ -68,7 +71,7 @@ impl DiscordAdapter {
             writer: writer.clone(),
             bot_id: Arc::new(Mutex::new(0)),
             http_slot: http.clone(),
-            decided: Arc::new(Mutex::new(DecidedCards::default())),
+            presses,
         };
 
         // Intents: guild messages, DM messages, message content
@@ -94,17 +97,24 @@ struct Handler {
     writer: Arc<Mutex<IpcFrameWriter>>,
     bot_id: Arc<Mutex<u64>>,
     http_slot: Arc<Mutex<Option<Arc<serenity::http::Http>>>>,
-    /// Cards a press has already decided in this process.
-    decided: Arc<Mutex<DecidedCards>>,
+    /// Presses waiting for the gateway's answer, and the cards it has
+    /// accepted a decision for. Shared with the outbound task, which
+    /// reads the answers.
+    presses: Arc<Mutex<Presses>>,
 }
 
 /// How many decided request ids the adapter keeps. Far more than are
 /// ever open at once; past it the oldest is forgotten, and the
-/// gateway drops a repeat decision on its own in any case.
+/// gateway answers a repeat decision as closed in any case.
 const DECIDED_CARDS_CAP: usize = 1024;
 
-/// Request ids this adapter has forwarded a decision for. A second
-/// press on the same card is answered and sends nothing.
+/// How long a press waits for the gateway's answer. The gateway
+/// answers as soon as it reads the decision, so this is reached only
+/// when the gateway is gone or stalled.
+const PRESS_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Request ids the gateway has accepted a decision for. A later press
+/// on the same card is answered and sends nothing.
 #[derive(Default)]
 pub(crate) struct DecidedCards {
     order: std::collections::VecDeque<String>,
@@ -124,6 +134,71 @@ impl DecidedCards {
             self.set.remove(&oldest);
         }
         true
+    }
+
+    pub(crate) fn contains(&self, request_id: &str) -> bool {
+        self.set.contains(request_id)
+    }
+}
+
+/// What the gateway did with one press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressOutcome {
+    /// The decision resolved the request.
+    Accepted,
+    /// The presser is not on the approver list; the request stays open.
+    NotApprover,
+    /// The press came from another channel than the request's prompt;
+    /// the request stays open.
+    Misplaced,
+    /// No pending request has the card's id.
+    Closed,
+}
+
+/// Where a press stands before anything is sent.
+pub(crate) enum PressStart {
+    /// The gateway already accepted a decision for this card.
+    Decided,
+    /// Forward the press; the gateway's answer arrives here.
+    Forward(oneshot::Receiver<PressOutcome>),
+}
+
+/// Presses forwarded to the gateway and waiting for its answer, keyed
+/// by interaction id, and the cards an accepted decision has locked.
+/// Only an accepted decision locks a card: a press the gateway refuses
+/// leaves it live for an approver.
+#[derive(Default)]
+pub(crate) struct Presses {
+    decided: DecidedCards,
+    waiting: std::collections::HashMap<String, oneshot::Sender<PressOutcome>>,
+}
+
+impl Presses {
+    /// A press on `request_id`'s card; `press_id` is unique to it.
+    pub(crate) fn start(&mut self, request_id: &str, press_id: &str) -> PressStart {
+        if self.decided.contains(request_id) {
+            return PressStart::Decided;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiting.insert(press_id.to_string(), tx);
+        PressStart::Forward(rx)
+    }
+
+    /// The gateway's answer to `press_id`. An accepted decision locks
+    /// the card here, as the answer is read, so a press that starts
+    /// after it finds the card decided.
+    pub(crate) fn answer(&mut self, press_id: &str, request_id: &str, outcome: PressOutcome) {
+        if outcome == PressOutcome::Accepted {
+            self.decided.insert(request_id);
+        }
+        if let Some(tx) = self.waiting.remove(press_id) {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    /// A press that stopped waiting.
+    pub(crate) fn forget(&mut self, press_id: &str) {
+        self.waiting.remove(press_id);
     }
 }
 
@@ -168,18 +243,20 @@ impl EventHandler for Handler {
 
     /// Component-interaction press (approval buttons). Decodes the
     /// `custom_id` under the cross-adapter encoding from
-    /// `wirken_adapter_core::approval`, forwards an
-    /// `ApprovalDecision` IPC frame to the gateway, and ephemerally
-    /// acknowledges to the clicker. Discord requires acknowledgement
-    /// within 3s of receipt; the work in this path (decode + IPC
-    /// write + ack) is well under budget.
+    /// `wirken_adapter_core::approval`, forwards an `ApprovalDecision`
+    /// IPC frame carrying the interaction id as its `pressId`, and
+    /// defers the interaction while the gateway answers. Discord
+    /// requires an answer within 3s of receipt; the deferral is that
+    /// answer, and the replies below are follow-ups.
     ///
-    /// Authorization is gateway-side. The adapter forwards every
-    /// press; an unauthorized presser sees the same ephemeral
-    /// acknowledgement as an authorized one, and the gateway
-    /// silently drops their decision. This mirrors Telegram's
-    /// posture and avoids leaking approver-allowlist membership
-    /// information through differential UI feedback.
+    /// Authorization is gateway-side; the adapter forwards every press
+    /// on a card the gateway has not accepted a decision for. On an
+    /// accepted decision the card is redrawn with both buttons disabled
+    /// and the presser told what they chose. A press the gateway
+    /// refuses leaves the card live, and the presser alone is told why:
+    /// that they are not an approver, or that the request cannot be
+    /// decided from this channel. That reply says whether the presser
+    /// is on the approver list, to the presser.
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         let component = match interaction {
             Interaction::Component(c) => c,
@@ -198,36 +275,27 @@ impl EventHandler for Handler {
                 // Acknowledge anyway so the operator's client clears
                 // the spinner; a stuck spinner is worse than the
                 // dropped press.
-                let _ = component
-                    .create_response(
-                        &ctx.http,
-                        CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new()
-                                .content("This button is not recognised.")
-                                .ephemeral(true),
-                        ),
-                    )
-                    .await;
+                reply_ephemeral(&ctx, &component, "This button is not recognised.").await;
                 return;
             }
         };
 
-        // The first press decides the card. A later one, from a client
-        // that still shows the buttons live, sends nothing to the
-        // gateway and gets a reply that depends on the card alone.
-        if !self.decided.lock().await.insert(&payload.request_id) {
-            let _ = component
-                .create_response(
-                    &ctx.http,
-                    CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new()
-                            .content("This request has already been decided.")
-                            .ephemeral(true),
-                    ),
-                )
-                .await;
-            return;
-        }
+        // A card the gateway accepted a decision for sends nothing more:
+        // a press from a client that still shows the buttons live gets
+        // a reply that depends on the card alone.
+        let press_id = component.id.get().to_string();
+        let start = self
+            .presses
+            .lock()
+            .await
+            .start(&payload.request_id, &press_id);
+        let answer = match start {
+            PressStart::Decided => {
+                reply_ephemeral(&ctx, &component, "This request has already been decided.").await;
+                return;
+            }
+            PressStart::Forward(answer) => answer,
+        };
 
         let user_id = component.user.id.get();
         let user_display = component
@@ -245,53 +313,98 @@ impl EventHandler for Handler {
             user_id,
             &user_display,
             &component.channel_id.get().to_string(),
+            &press_id,
         );
-        {
-            let mut w = self.writer.lock().await;
-            if let Err(e) = w.write_message(&capnp_msg).await {
-                tracing::error!(
-                    "discord interaction: failed to send ApprovalDecision to gateway: {e}"
-                );
-            }
+        let sent = self.writer.lock().await.write_message(&capnp_msg).await;
+        if let Err(e) = sent {
+            tracing::error!("discord interaction: failed to send ApprovalDecision to gateway: {e}");
+            self.presses.lock().await.forget(&press_id);
+            reply_ephemeral(&ctx, &component, NO_ANSWER).await;
+            return;
         }
 
-        // Answer the interaction by redrawing the card with both
-        // buttons disabled. Only `components` is set, so the card's
-        // text stays as posted. The ids encode from the request id
-        // alone, so the redrawn row carries the same `custom_id`s.
-        let response = match approval_buttons(&payload.request_id, true) {
-            Ok(row) => CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new().components(vec![row]),
-            ),
-            // The id encoded when the card was posted, so this does
-            // not happen; if it did, the press still has to be
-            // acknowledged or the client shows a stuck spinner.
-            Err(e) => {
+        // Nothing changes on the card until the gateway answers.
+        let _ = component
+            .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+            .await;
+
+        let outcome = match tokio::time::timeout(PRESS_ANSWER_WAIT, answer).await {
+            Ok(Ok(outcome)) => Some(outcome),
+            _ => {
+                self.presses.lock().await.forget(&press_id);
                 tracing::warn!(
+                    request_id = %payload.request_id,
+                    "discord interaction: no answer from the gateway; card left live"
+                );
+                None
+            }
+        };
+
+        if outcome == Some(PressOutcome::Accepted) {
+            // Redraw the card with both buttons disabled. Only
+            // `components` is set, so the card's text stays as posted.
+            // The ids encode from the request id alone, so the redrawn
+            // row carries the same `custom_id`s.
+            match approval_buttons(&payload.request_id, true) {
+                Ok(row) => {
+                    let _ = component
+                        .edit_response(
+                            &ctx.http,
+                            EditInteractionResponse::new().components(vec![row]),
+                        )
+                        .await;
+                }
+                // The id encoded when the card was posted, so this
+                // does not happen.
+                Err(e) => tracing::warn!(
                     request_id = %payload.request_id,
                     error = %e,
                     "discord interaction: could not rebuild the button row; card left as is"
-                );
-                CreateInteractionResponse::Acknowledge
+                ),
             }
-        };
-        let _ = component.create_response(&ctx.http, response).await;
+        }
 
-        // The presser's own reply, as before, now as a follow-up to
-        // the redraw.
         let _ = component
             .create_followup(
                 &ctx.http,
                 CreateInteractionResponseFollowup::new()
-                    .content(acknowledgement(is_allow))
+                    .content(press_reply(outcome, is_allow))
                     .ephemeral(true),
             )
             .await;
     }
 }
 
-/// The reply a presser sees. It depends on the button only, so it says
-/// nothing about whether the presser is an approver.
+/// Answer an interaction with a reply only the presser sees.
+async fn reply_ephemeral(ctx: &Context, component: &ComponentInteraction, text: &str) {
+    let _ = component
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(text)
+                    .ephemeral(true),
+            ),
+        )
+        .await;
+}
+
+/// The reply to a press the gateway did not answer.
+pub(crate) const NO_ANSWER: &str = "The gateway did not answer. The request is still open.";
+
+/// The reply a presser sees once the gateway has answered, or `None`
+/// when it did not.
+pub(crate) fn press_reply(outcome: Option<PressOutcome>, is_allow: bool) -> &'static str {
+    match outcome {
+        Some(PressOutcome::Accepted) => acknowledgement(is_allow),
+        Some(PressOutcome::NotApprover) => "You are not an approver for this request.",
+        Some(PressOutcome::Misplaced) => "This request cannot be decided from this channel.",
+        Some(PressOutcome::Closed) => "This request is no longer open.",
+        None => NO_ANSWER,
+    }
+}
+
+/// The reply to an accepted decision. It depends on the button only.
 pub(crate) fn acknowledgement(is_allow: bool) -> &'static str {
     if is_allow { "Approved" } else { "Denied" }
 }
@@ -301,6 +414,7 @@ async fn handle_outbound(
     mut reader: IpcFrameReader,
     http: Arc<Mutex<Option<Arc<serenity::http::Http>>>>,
     writer: Arc<Mutex<IpcFrameWriter>>,
+    presses: Arc<Mutex<Presses>>,
 ) {
     loop {
         let msg = match reader.read_message().await {
@@ -340,6 +454,15 @@ async fn handle_outbound(
                         FrameAction::Skip
                     }
                 },
+                Ok(frame::ApprovalDecisionResult(_)) => {
+                    match convert::parse_approval_decision_result(&msg) {
+                        Ok(answer) => FrameAction::PressAnswer(answer),
+                        Err(e) => {
+                            tracing::error!("Failed to parse approval decision result: {e}");
+                            FrameAction::Skip
+                        }
+                    }
+                }
                 Ok(frame::Heartbeat(_)) => {
                     tracing::trace!("Received heartbeat from gateway");
                     FrameAction::Skip
@@ -407,6 +530,12 @@ async fn handle_outbound(
                 drop(http_guard);
                 send_approval_request(&http_client, &writer, fields).await;
             }
+            FrameAction::PressAnswer(answer) => {
+                presses
+                    .lock()
+                    .await
+                    .answer(&answer.press_id, &answer.request_id, answer.outcome);
+            }
             FrameAction::Skip => {}
         }
     }
@@ -415,6 +544,7 @@ async fn handle_outbound(
 enum FrameAction {
     SendMessage(convert::OutboundFields),
     SendApprovalRequest(convert::ApprovalRequestFields),
+    PressAnswer(convert::PressAnswer),
     Skip,
 }
 

@@ -357,9 +357,10 @@ struct ApprovalDecision {
   # (Telegram inline-keyboard press, Signal text command, …)
   # arrived. The gateway validates `actorUserId` against
   # `approver_registry::verify(adapter_id, user_id)` BEFORE
-  # resolving the queue entry. An unauthorized action is silently
-  # dropped at the gateway (queue stays open until timeout); the
-  # adapter does not consult registry state.
+  # resolving the queue entry. An unauthorized action is dropped at
+  # the gateway (queue stays open until timeout), and an adapter that
+  # set `pressId` is told so; the adapter does not consult registry
+  # state.
   requestId @0 :Text;
   decision @1 :ApprovalDecisionKind;
   # Adapter-native actor identifier. Authorized against
@@ -377,6 +378,33 @@ struct ApprovalDecision {
   # message's `conversationId`. Must match the prompt's conversation;
   # empty matches none.
   conversationId @4 :Text;
+  # Set by an adapter that wants the gateway's answer to this
+  # decision, as an `ApprovalDecisionResult` carrying the same value.
+  # Unique per press: Discord sends the interaction id. Empty asks for
+  # no answer.
+  pressId @5 :Text;
+}
+
+struct ApprovalDecisionResult {
+  # Gateway -> adapter. The answer to an `ApprovalDecision` that
+  # carried a `pressId`, sent after any row the decision wrote.
+  pressId @0 :Text;
+  requestId @1 :Text;
+  outcome @2 :Outcome;
+
+  enum Outcome {
+    accepted @0;
+    # The decision resolved the request.
+    notApprover @1;
+    # The actor is not on the channel's approver list. The request
+    # stays open.
+    misplaced @2;
+    # The decision came from another channel or conversation than the
+    # request's prompt. The request stays open.
+    closed @3;
+    # No pending request has this id: it was decided, timed out or
+    # withdrawn.
+  }
 }
 
 struct ApprovalRequestFailed {
@@ -540,5 +568,6 @@ struct Frame {
     terminalRequest @22 :TerminalRequest;
     terminalReply @23 :TerminalReply;
     inboundRefused @24 :InboundRefused;
+    approvalDecisionResult @25 :ApprovalDecisionResult;
   }
 }

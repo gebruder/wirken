@@ -177,6 +177,7 @@ pub fn build_approval_decision(
     user_id: u64,
     user_display: &str,
     conversation_id: &str,
+    press_id: &str,
 ) {
     let frame_builder = builder.init_root::<frame::Builder<'_>>();
     let mut decision = frame_builder.init_approval_decision();
@@ -184,6 +185,7 @@ pub fn build_approval_decision(
     decision.set_actor_user_id(user_id.to_string());
     decision.set_actor_display(user_display);
     decision.set_conversation_id(conversation_id);
+    decision.set_press_id(press_id);
     let mut kind = decision.init_decision();
     if is_allow {
         kind.set_allow(());
@@ -250,6 +252,47 @@ impl ApprovalRequestFields {
             trigger_message: present(&self.trigger_message),
             assistant_text: present(&self.assistant_text),
         }
+    }
+}
+
+/// The gateway's answer to one press, from an `ApprovalDecisionResult`
+/// frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PressAnswer {
+    pub(crate) press_id: String,
+    pub(crate) request_id: String,
+    pub(crate) outcome: crate::adapter::PressOutcome,
+}
+
+pub(crate) fn parse_approval_decision_result(
+    msg: &capnp::message::Reader<capnp::serialize::OwnedSegments>,
+) -> Result<PressAnswer, capnp::Error> {
+    use crate::adapter::PressOutcome;
+    use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+    let frame_reader = msg.get_root::<frame::Reader<'_>>()?;
+    match frame_reader.which()? {
+        frame::ApprovalDecisionResult(r) => {
+            let r = r?;
+            let text = |t: capnp::text::Reader<'_>, name: &str| {
+                t.to_str()
+                    .map(str::to_string)
+                    .map_err(|e| capnp::Error::failed(format!("{name} not utf8: {e}")))
+            };
+            let outcome = match r.get_outcome()? {
+                Outcome::Accepted => PressOutcome::Accepted,
+                Outcome::NotApprover => PressOutcome::NotApprover,
+                Outcome::Misplaced => PressOutcome::Misplaced,
+                Outcome::Closed => PressOutcome::Closed,
+            };
+            Ok(PressAnswer {
+                press_id: text(r.get_press_id()?, "press_id")?,
+                request_id: text(r.get_request_id()?, "request_id")?,
+                outcome,
+            })
+        }
+        _ => Err(capnp::Error::failed(
+            "expected ApprovalDecisionResult frame".into(),
+        )),
     }
 }
 
