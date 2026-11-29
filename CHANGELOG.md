@@ -141,6 +141,9 @@ tagged.
 
 ### Changed
 
+- A WebChat message to a stopped agent stays unsent, and its notice says the
+  agent is stopped and names `wirken agents resume <agent>`
+  (`a_message_to_a_stopped_agent_names_the_resume_command`).
 - WebChat's rail is always present: "+ new" at its top, Chats, Archives when
   there are any, and the Gateway row and the writer's state at its foot. A chat
   row keeps its count, age, " · turn open" and " · resumed"; a chat holding an

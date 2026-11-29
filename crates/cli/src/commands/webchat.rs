@@ -797,6 +797,7 @@ const draftAgents = new Map();   // key -> agent, for a chat with no record yet
 const LEGACY_CONVERSATION = 'webchat-default';
 const KEY_SHAPE = /^c-[0-9a-f]{12}$/;
 const TURN_OPEN_ERROR = 'turn open';
+const AGENT_STOPPED_ERROR = 'agent stopped';
 const ELSEWHERE_PLACEHOLDER = 'A turn is open in another tab — it will appear here when it ends';
 const DECISION_ELSEWHERE = 'This approval belongs to another conversation. Open it to decide.';
 const DRAFT_TITLE = 'New conversation';
@@ -1951,15 +1952,19 @@ async function sendText(text) {
       enqueue(text, true, { chip: 'Not sent', text: 'Turns are refused while the audit writer is halted' });
       return;
     }
+    let refusal = null;
     if (res.status === 409) {
       // The gateway says a turn is already open in this conversation:
       // another tab's, not a guess. The text waits its turn.
       let body = null;
       try { body = await res.json(); } catch (e) { body = null; }
       if (body && body.error === TURN_OPEN_ERROR) { enqueue(text, true, null); setElsewhereTurn(body.age_seconds); return; }
+      refusal = body && body.error;
     }
     let msg;
-    if (res.status === 429) {
+    if (refusal === AGENT_STOPPED_ERROR) {
+      msg = agent + ' is stopped. Resume it at a terminal on this machine: wirken agents resume ' + agent;
+    } else if (res.status === 429) {
       const ra = parseInt(res.headers.get('Retry-After') || '', 10);
       msg = 'Too many requests.' + (ra > 0 ? ' Try again in ' + ra + 's.' : ' Try again shortly.');
     } else if (res.status === 403) {
@@ -13546,6 +13551,30 @@ mod tests {
         assert!(script.contains("if (key === currentKey && chatAgent) return chatAgent;"));
         assert!(script.contains("chatAgent = agentFromHash();"));
         assert!(script.contains("location.hash = chatHash(key, agent);"));
+    }
+
+    /// A message to a stopped agent is not sent, and the notice says the
+    /// agent is stopped and names the command that resumes it, in the
+    /// gateway's own word for the refusal.
+    #[tokio::test]
+    async fn a_message_to_a_stopped_agent_names_the_resume_command() {
+        let routes = Routes::open();
+        let perms = routes.shared.factory.permission_store().expect("a store");
+        perms.lock().unwrap().stop_agent("default", "test").unwrap();
+        let resp = routes
+            .call(&request(
+                "POST /api/chat",
+                r#"{"message":"hi","conversation":"c-0123456789ab","agent":"default"}"#,
+            ))
+            .await;
+        let (head, body) = answered(&resp);
+        assert!(head.starts_with("HTTP/1.1 409"), "{head}");
+        assert_eq!(body["error"], "agent stopped");
+        let script = page_script();
+        assert!(script.contains("const AGENT_STOPPED_ERROR = 'agent stopped';"));
+        assert!(script.contains(
+            "msg = agent + ' is stopped. Resume it at a terminal on this machine: wirken agents resume ' + agent;"
+        ));
     }
 
     /// An allowed call is running: once its approval is allowed, the
