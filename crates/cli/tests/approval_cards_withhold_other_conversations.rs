@@ -103,10 +103,21 @@ fn asked(session_id: String) -> PermissionDenialContext {
 /// The card `channel`'s gate posts for a request raised in
 /// `conversation`, as its adapter reads and renders it.
 async fn card_for(channel: &Channel, conversation: &str) -> (ApprovalCard, String) {
+    card_in(channel, channel.approval_chat, None, conversation).await
+}
+
+/// The same with the approval chat set to `approval_chat`, and
+/// `account_uuid` beside it.
+async fn card_in(
+    channel: &Channel,
+    approval_chat: &str,
+    account_uuid: Option<&str>,
+    conversation: &str,
+) -> (ApprovalCard, String) {
     let dir = tempfile::tempdir().unwrap();
     let approvers = Arc::new(ApproverRegistry::open(&dir.path().join("approvers.db")).unwrap());
     approvers
-        .set_approval_conversation(channel.name, channel.approval_chat)
+        .set_approval_chat(channel.name, approval_chat, account_uuid)
         .unwrap();
     let queue = Arc::new(PendingApprovalQueue::new());
     let outbound = Arc::new(OutboundDispatcher::new());
@@ -210,4 +221,36 @@ async fn a_request_from_the_approval_chat_keeps_the_whole_card() {
         assert!(text.contains("lease file"), "{}: {text}", channel.name);
         assert!(!card.lines().iter().any(|l| l.value == WITHHELD_CONTEXT));
     }
+}
+
+/// A Signal approval chat set by its number and the same account's
+/// UUID: a request from that account arriving by UUID keeps the whole
+/// card, and another account's DM by UUID is still withheld.
+#[tokio::test]
+async fn a_signal_account_named_by_its_uuid_is_the_approval_chat() {
+    const NUMBER: &str = "+15550002222";
+    const UUID: &str = "5f1c0a3e-1111-4222-8333-444455556666";
+    let signal = CHANNELS.iter().find(|c| c.name == "signal").unwrap();
+
+    let (card, text) = card_in(signal, NUMBER, Some(UUID), UUID).await;
+    assert!(!card.context_withheld, "{text}");
+    assert!(text.contains("landlord"), "{text}");
+    assert!(text.contains("lease file"), "{text}");
+
+    let (card, text) = card_in(signal, NUMBER, None, UUID).await;
+    assert!(
+        card.context_withheld,
+        "without the UUID set, a UUID is another conversation: {text}"
+    );
+
+    let (card, text) = card_in(
+        signal,
+        NUMBER,
+        Some(UUID),
+        "0a0a0a0a-1111-4222-8333-444455556666",
+    )
+    .await;
+    assert!(card.context_withheld, "{text}");
+    assert!(!text.contains("landlord"), "{text}");
+    assert!(!text.contains("lease file"), "{text}");
 }

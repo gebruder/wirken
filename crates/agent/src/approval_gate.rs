@@ -90,22 +90,29 @@ pub trait ApprovalGate: Send + Sync {
     }
 }
 
-/// Whether a request raised on `session_id` came from `conversation`
-/// of `channel`: the session, or the session a sub-agent's descends
-/// from, is that conversation's. A session id that does not parse as
-/// one of `channel`'s is from somewhere else.
-pub fn raised_in(session_id: &str, channel: &str, conversation: &str) -> bool {
+/// Whether a request raised on `session_id` came from one of
+/// `conversations` of `channel`: the session, or the session a
+/// sub-agent's descends from, is that conversation's. Every entry names
+/// the same conversation, as a Signal DM is named by its account's
+/// number or by its UUID. A session id that does not parse as one of
+/// `channel`'s is from somewhere else.
+pub fn raised_in(session_id: &str, channel: &str, conversations: &[&str]) -> bool {
     let root = crate::factory::root_session_id(session_id);
     let mut parts = root.splitn(3, '/');
     let (Some(agent), Some(session_channel)) = (parts.next(), parts.next()) else {
         return false;
     };
     session_channel == channel
-        && root == crate::factory::session_id_for(agent, channel, conversation)
+        && conversations
+            .iter()
+            .any(|c| root == crate::factory::session_id_for(agent, channel, c))
 }
 
 /// The `ApprovalRequest` frame a channel gate sends `channel`'s
 /// adapter, to render as a card in `target_conversation`.
+/// `target_account_uuid` is the UUID set beside a Signal approval chat
+/// named by its number: a request from a session under that UUID is
+/// from the approval chat too.
 ///
 /// The one place a channel gate decides what the card carries. A
 /// request raised in another conversation than the card's leaves out
@@ -120,9 +127,13 @@ pub(crate) fn channel_approval_request(
     request_id: &str,
     channel: &str,
     target_conversation: &str,
+    target_account_uuid: Option<&str>,
     timeout: std::time::Duration,
 ) -> capnp::message::Builder<capnp::message::HeapAllocator> {
-    let same_conversation = raised_in(&ctx.session_id, channel, target_conversation);
+    let names: Vec<&str> = std::iter::once(target_conversation)
+        .chain(target_account_uuid)
+        .collect();
+    let same_conversation = raised_in(&ctx.session_id, channel, &names);
     fn shown(text: &Option<String>, same_conversation: bool) -> &str {
         match text.as_deref() {
             Some(text) if same_conversation => text,
@@ -169,19 +180,36 @@ mod tests {
 
     #[test]
     fn a_request_is_raised_in_its_sessions_conversation_only() {
-        assert!(raised_in("default/discord/111", "discord", "111"));
+        assert!(raised_in("default/discord/111", "discord", &["111"]));
         assert!(
-            raised_in("default/discord/111#sub-0#sub-1", "discord", "111"),
+            raised_in("default/discord/111#sub-0#sub-1", "discord", &["111"]),
             "a sub-agent's request is its root session's"
         );
-        assert!(!raised_in("default/discord/222", "discord", "111"));
-        assert!(!raised_in("default/telegram/111", "discord", "111"));
-        assert!(!raised_in("default/discord/111x", "discord", "111"));
-        assert!(!raised_in("__system__", "discord", "111"));
-        assert!(!raised_in("default/cron/111", "discord", "111"));
+        assert!(!raised_in("default/discord/222", "discord", &["111"]));
+        assert!(!raised_in("default/telegram/111", "discord", &["111"]));
+        assert!(!raised_in("default/discord/111x", "discord", &["111"]));
+        assert!(!raised_in("__system__", "discord", &["111"]));
+        assert!(!raised_in("default/cron/111", "discord", &["111"]));
         // A conversation id holding the marker is written encoded in
         // its session id, and still matches its own conversation.
-        assert!(raised_in("default/signal/g%23sub-1", "signal", "g#sub-1"));
+        assert!(raised_in(
+            "default/signal/g%23sub-1",
+            "signal",
+            &["g#sub-1"]
+        ));
+        // Either name of a Signal account is its DM.
+        let chat = ["+15550001111", "5f1c0a3e-1111-4222-8333-444455556666"];
+        assert!(raised_in("default/signal/+15550001111", "signal", &chat));
+        assert!(raised_in(
+            "default/signal/5f1c0a3e-1111-4222-8333-444455556666",
+            "signal",
+            &chat
+        ));
+        assert!(!raised_in(
+            "default/signal/0a0a0a0a-1111-4222-8333-444455556666",
+            "signal",
+            &chat
+        ));
     }
 }
 

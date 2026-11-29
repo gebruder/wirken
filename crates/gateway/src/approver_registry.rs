@@ -57,6 +57,14 @@ pub struct ApproverRegistry {
 /// SQLite lock wait; covers a checkpoint's write lock.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// An adapter's approval chat as set: the conversation, and the
+/// account UUID set beside a Signal number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalChat {
+    pub conversation_id: Option<String>,
+    pub account_uuid: Option<String>,
+}
+
 impl ApproverRegistry {
     /// Open or create the approver registry at `db_path`.
     pub fn open(db_path: &Path) -> Result<Self, GatewayError> {
@@ -74,6 +82,10 @@ impl ApproverRegistry {
              CREATE TABLE IF NOT EXISTS adapter_approval_conversations (
                  adapter_id TEXT PRIMARY KEY,
                  conversation_id TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS adapter_approval_conversation_uuids (
+                 adapter_id TEXT PRIMARY KEY,
+                 account_uuid TEXT NOT NULL
              );",
         )?;
         Ok(Self {
@@ -176,30 +188,102 @@ impl ApproverRegistry {
         adapter_id: &str,
         conversation_id: &str,
     ) -> Result<Option<String>, GatewayError> {
-        let conn = self.conn();
-        let previous: Option<String> = conn
-            .query_row(
-                "SELECT conversation_id FROM adapter_approval_conversations WHERE adapter_id = ?1",
-                params![adapter_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        conn.execute(
+        self.set_approval_chat(adapter_id, conversation_id, None)
+            .map(|previous| previous.conversation_id)
+    }
+
+    /// Set `adapter_id`'s approval conversation and, for a Signal DM
+    /// chat named by its number, the UUID of the same account, which
+    /// signal-cli reports in place of the number when it has none.
+    /// Replaces both: `None` clears a UUID set before. Returns what was
+    /// set before, in one transaction.
+    pub fn set_approval_chat(
+        &self,
+        adapter_id: &str,
+        conversation_id: &str,
+        account_uuid: Option<&str>,
+    ) -> Result<ApprovalChat, GatewayError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let previous = ApprovalChat {
+            conversation_id: tx
+                .query_row(
+                    "SELECT conversation_id FROM adapter_approval_conversations \
+                     WHERE adapter_id = ?1",
+                    params![adapter_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            account_uuid: tx
+                .query_row(
+                    "SELECT account_uuid FROM adapter_approval_conversation_uuids \
+                     WHERE adapter_id = ?1",
+                    params![adapter_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        tx.execute(
             "INSERT INTO adapter_approval_conversations (adapter_id, conversation_id) \
              VALUES (?1, ?2) \
              ON CONFLICT(adapter_id) DO UPDATE SET conversation_id = excluded.conversation_id",
             params![adapter_id, conversation_id],
         )?;
+        match account_uuid {
+            Some(uuid) => tx.execute(
+                "INSERT INTO adapter_approval_conversation_uuids (adapter_id, account_uuid) \
+                 VALUES (?1, ?2) \
+                 ON CONFLICT(adapter_id) DO UPDATE SET account_uuid = excluded.account_uuid",
+                params![adapter_id, uuid],
+            )?,
+            None => tx.execute(
+                "DELETE FROM adapter_approval_conversation_uuids WHERE adapter_id = ?1",
+                params![adapter_id],
+            )?,
+        };
+        tx.commit()?;
         Ok(previous)
     }
 
-    /// Remove `adapter_id`'s approval conversation.
+    /// Remove `adapter_id`'s approval conversation and its account UUID.
     pub fn clear_approval_conversation(&self, adapter_id: &str) -> Result<bool, GatewayError> {
-        let changes = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changes = tx.execute(
             "DELETE FROM adapter_approval_conversations WHERE adapter_id = ?1",
             params![adapter_id],
         )?;
+        tx.execute(
+            "DELETE FROM adapter_approval_conversation_uuids WHERE adapter_id = ?1",
+            params![adapter_id],
+        )?;
+        tx.commit()?;
         Ok(changes > 0)
+    }
+
+    /// The UUID set beside `adapter_id`'s approval conversation, or
+    /// `None` when none is set or the read failed.
+    pub fn approval_conversation_uuid(&self, adapter_id: &str) -> Option<String> {
+        match self
+            .conn()
+            .query_row(
+                "SELECT account_uuid FROM adapter_approval_conversation_uuids \
+                 WHERE adapter_id = ?1",
+                params![adapter_id],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!(
+                    adapter_id,
+                    error = %e,
+                    "approval conversation uuid could not be read; matching the number alone"
+                );
+                None
+            }
+        }
     }
 
     /// Approval conversation id for `adapter_id`, or `None` when

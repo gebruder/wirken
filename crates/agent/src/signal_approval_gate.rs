@@ -111,6 +111,10 @@ impl ApprovalGate for SignalApprovalGate {
             return ApprovalOutcome::Timeout;
         };
 
+        // A DM approval chat set by number can also be named by the
+        // account's UUID, which signal-cli reports when it has no number.
+        let account_uuid = self.approvers.approval_conversation_uuid(SIGNAL_CHANNEL);
+
         let Some(writer) = self.outbound.writer_for(SIGNAL_CHANNEL) else {
             tracing::warn!(
                 agent = %ctx.agent_id,
@@ -146,6 +150,7 @@ impl ApprovalGate for SignalApprovalGate {
             &request_id,
             SIGNAL_CHANNEL,
             &target_conversation,
+            account_uuid.as_deref(),
             self.timeout,
         );
 

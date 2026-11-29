@@ -506,7 +506,7 @@ Channel-adapter approver allowlist and per-adapter approval chat.
 wirken approvers add <ADAPTER_ID> <USER_ID> [--display NAME]
 wirken approvers list [--adapter A]
 wirken approvers remove <ADAPTER_ID> <USER_ID>
-wirken approvers set-chat <ADAPTER_ID> <CONVERSATION_ID>
+wirken approvers set-chat <ADAPTER_ID> <CONVERSATION_ID> [--uuid <ACI>]
 wirken approvers show-chat <ADAPTER_ID>
 ```
 

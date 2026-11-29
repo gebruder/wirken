@@ -2182,6 +2182,14 @@ pub enum SessionEvent {
         previous_conversation_id: Option<String>,
         conversation_id: String,
         set_by: String,
+        /// The account UUID set beside a Signal approval chat named by
+        /// its number, which the gateway takes as the same
+        /// conversation. `None` when none is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_uuid: Option<String>,
+        /// The UUID set before this change, when there was one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_account_uuid: Option<String>,
     },
     /// A `wirken` command that changes what the gateway trusts or runs
     /// completed, on the [`OPERATOR_COMMANDS_SESSION`] lane. Never a

@@ -66,6 +66,13 @@ tagged.
 
 ### Fixed
 
+- `wirken approvers set-chat signal <number> --uuid <aci>` names the same
+  account's UUID beside a DM approval chat. A request from that account that
+  signal-cli reports by UUID gets the whole approval card, and its `!approve`
+  or `!deny` counts as from the approval chat; any other UUID stays another
+  conversation. The `approval_chat_set` row carries `account_uuid`
+  (`a_signal_account_named_by_its_uuid_is_the_approval_chat`,
+  `a_signal_decision_by_the_approval_chats_uuid_decides`).
 - `wirken skills verify --strict` passes a bundle whose signer is delegated by
   the registry root in effect, the operator's or else the compiled one, and
   reports it as `DELEGATED` (`skills_verify_strict_reads_the_delegation`).

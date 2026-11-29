@@ -6324,6 +6324,8 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
             if terminal_actor.is_none()
                 && let Some(reason) = adapter_decision_misplaced(
                     pending_approvals,
+                    approver_registry,
+                    adapter_id,
                     &request_id,
                     authenticated_channel.as_str(),
                     &conversation_id,
@@ -6542,6 +6544,8 @@ fn turn_event_frame(
 /// An unknown request is left to the resolve.
 fn adapter_decision_misplaced(
     queue: &wirken_gateway::pending_approvals::PendingApprovalQueue,
+    approvers: &wirken_gateway::approver_registry::ApproverRegistry,
+    adapter_id: &str,
     request_id: &str,
     channel: &str,
     conversation: &str,
@@ -6552,6 +6556,17 @@ fn adapter_decision_misplaced(
     }
     match request.prompt_conversation.as_deref() {
         Some(posted) if !conversation.is_empty() && posted == conversation => None,
+        // The prompt went to the approval chat by its number, and the
+        // decision came from the UUID set beside that number: the same
+        // Signal account, reported without its number.
+        Some(posted)
+            if !conversation.is_empty()
+                && approvers.approval_conversation(adapter_id).as_deref() == Some(posted)
+                && approvers.approval_conversation_uuid(adapter_id).as_deref()
+                    == Some(conversation) =>
+        {
+            None
+        }
         _ => Some(wirken_audit::ApprovalRefusalReason::WrongConversation),
     }
 }
@@ -10622,6 +10637,38 @@ mod approver_removed_mid_run_tests {
             }
             other => panic!("{other:?}"),
         }
+        h.finish().await;
+    }
+
+    /// A Signal approval chat set by number with the account's UUID: a
+    /// decision from that UUID is from the approval chat, one from
+    /// another UUID is refused.
+    #[tokio::test]
+    async fn a_signal_decision_by_the_approval_chats_uuid_decides() {
+        const NUMBER: &str = "+15550002222";
+        const UUID: &str = "5f1c0a3e-1111-4222-8333-444455556666";
+        let mut h = Harness::start_on("signal", NUMBER, Vec::new()).await;
+        wirken_gateway::approver_registry::ApproverRegistry::open(&h.approvers_db)
+            .unwrap()
+            .set_approval_chat("signal", NUMBER, Some(UUID))
+            .unwrap();
+        let (id, rx) = h
+            .queue
+            .register(pending(&format!("default/signal/{UUID}"), Some(NUMBER)));
+        h.decide(&id, "0a0a0a0a-1111-4222-8333-444455556666").await;
+        assert_eq!(
+            h.refusals(1).await,
+            vec![(s("U1"), s("wrong_conversation"))]
+        );
+        assert!(h.queue.show(&id).is_some());
+        h.decide(&id, UUID).await;
+        assert!(matches!(
+            tokio::time::timeout(TURN_DEADLINE, rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            wirken_gateway::pending_approvals::PendingDecision::Allow { .. }
+        ));
         h.finish().await;
     }
 

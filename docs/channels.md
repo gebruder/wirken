@@ -474,6 +474,23 @@ not shown
 The arguments stay on it. With the approval chat set to your own number,
 requests from Note to Self get the whole card.
 
+signal-cli reports a sender by number when it knows the number and by ACI
+UUID when it does not, and the conversation id is whichever it reported. For
+a DM approval chat set by number, name the same account's UUID beside it:
+
+```bash
+wirken approvers set-chat signal +15551234567 --uuid 5f1c0a3e-1111-4222-8333-444455556666
+```
+
+A request from that account arriving by its UUID then gets the whole card,
+and an `!approve` or `!deny` from it counts as from the approval chat. The
+reply's actor is the UUID, so the account is on the approver list under it
+too (`wirken approvers add signal <uuid>`). A UUID
+that is not the one set is another conversation: its card is withheld and its
+reply refused as `wrong_conversation`. `--uuid` takes a UUID for a number
+only, and a later `set-chat` without it clears it. `wirken approvers
+show-chat signal` prints both.
+
 To talk to the agent from your own number, message yourself (Note to Self).
 signal-cli, linked to your number, sees those as sync messages from your phone
 addressed to your own number, and forwards them as messages from that number,

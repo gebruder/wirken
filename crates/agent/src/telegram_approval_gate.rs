@@ -174,6 +174,7 @@ impl ApprovalGate for TelegramApprovalGate {
             &request_id,
             TELEGRAM_CHANNEL,
             &target_conversation,
+            None,
             self.timeout,
         );
 

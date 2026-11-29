@@ -1424,6 +1424,11 @@ enum ApproverCommands {
         /// A Telegram group's id is negative and is taken as it is.
         #[arg(allow_hyphen_values = true)]
         conversation_id: String,
+        /// Signal only, with a number: the same account's ACI UUID. A
+        /// message from that account that arrives by UUID, without its
+        /// number, counts as coming from the approval chat.
+        #[arg(long)]
+        uuid: Option<String>,
     },
     /// Show the configured approval conversation for an adapter.
     ShowChat { adapter_id: String },
@@ -2444,7 +2449,8 @@ async fn main() -> Result<()> {
             ApproverCommands::SetChat {
                 adapter_id,
                 conversation_id,
-            } => commands::approvers::set_chat(&adapter_id, &conversation_id),
+                uuid,
+            } => commands::approvers::set_chat(&adapter_id, &conversation_id, uuid.as_deref()),
             ApproverCommands::ShowChat { adapter_id } => {
                 commands::approvers::show_chat(&adapter_id)
             }

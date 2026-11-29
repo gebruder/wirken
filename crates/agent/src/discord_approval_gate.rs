@@ -117,6 +117,7 @@ impl ApprovalGate for DiscordApprovalGate {
             &request_id,
             DISCORD,
             &channel_id,
+            None,
             self.timeout,
         );
         if let Err(e) = writer.lock().await.write_message(&message).await {

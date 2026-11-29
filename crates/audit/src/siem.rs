@@ -1288,11 +1288,18 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             adapter_id,
             previous_conversation_id,
             conversation_id,
+            account_uuid,
             ..
-        } => format!(
-            "approval_chat_set adapter={adapter_id} from={} to={conversation_id}",
-            previous_conversation_id.as_deref().unwrap_or("none")
-        ),
+        } => match account_uuid {
+            Some(uuid) => format!(
+                "approval_chat_set adapter={adapter_id} from={} to={conversation_id} uuid={uuid}",
+                previous_conversation_id.as_deref().unwrap_or("none")
+            ),
+            None => format!(
+                "approval_chat_set adapter={adapter_id} from={} to={conversation_id}",
+                previous_conversation_id.as_deref().unwrap_or("none")
+            ),
+        },
         SessionEvent::OperatorCommand {
             command,
             target,

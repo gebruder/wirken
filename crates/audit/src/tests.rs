@@ -4142,6 +4142,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             previous_conversation_id: None,
             conversation_id: String::new(),
             set_by: String::new(),
+            account_uuid: None,
+            previous_account_uuid: None,
         },
         SessionEvent::OperatorCommand {
             command: String::new(),

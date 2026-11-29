@@ -152,27 +152,50 @@ pub fn remove(adapter_id: &str, user_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Set `adapter_id`'s approval conversation. Reverted if the row fails.
-pub fn set_chat(adapter_id: &str, conversation_id: &str) -> Result<()> {
+/// The account UUID `set-chat --uuid` takes: Signal only, beside an
+/// E.164 number, in the canonical form signal-cli reports, lowercased.
+fn account_uuid(adapter_id: &str, conversation_id: &str, uuid: &str) -> Result<String> {
+    if adapter_id != "signal" {
+        anyhow::bail!("--uuid applies to the signal adapter only");
+    }
+    if !conversation_id.starts_with('+') {
+        anyhow::bail!(
+            "--uuid names the account of a DM approval chat; give the chat as its E.164 \
+             number, not '{conversation_id}'"
+        );
+    }
+    let parsed = uuid::Uuid::try_parse(uuid)
+        .map_err(|e| anyhow::anyhow!("--uuid '{uuid}' is not a UUID: {e}"))?;
+    Ok(parsed.hyphenated().to_string())
+}
+
+/// Set `adapter_id`'s approval conversation, and for a Signal number
+/// the same account's UUID. Reverted if the row fails.
+pub fn set_chat(adapter_id: &str, conversation_id: &str, uuid: Option<&str>) -> Result<()> {
     refuse_inside_exec("set-chat")?;
+    let uuid = uuid
+        .map(|u| account_uuid(adapter_id, conversation_id, u))
+        .transpose()?;
     let log = open_signed_session_log(&config())?;
     let registry = open_registry()?;
     let previous = registry
-        .set_approval_conversation(adapter_id, conversation_id)
+        .set_approval_chat(adapter_id, conversation_id, uuid.as_deref())
         .context("set approval conversation")?;
     let recorded = record(
         &log,
         SessionEvent::ApprovalChatSet {
             adapter_id: adapter_id.to_string(),
-            previous_conversation_id: previous.clone(),
+            previous_conversation_id: previous.conversation_id.clone(),
             conversation_id: conversation_id.to_string(),
             set_by: local_operator(),
+            account_uuid: uuid.clone(),
+            previous_account_uuid: previous.account_uuid.clone(),
         },
     );
     if let Err(e) = recorded {
-        match &previous {
+        match &previous.conversation_id {
             Some(old) => registry
-                .set_approval_conversation(adapter_id, old)
+                .set_approval_chat(adapter_id, old, previous.account_uuid.as_deref())
                 .map(|_| ()),
             None => registry.clear_approval_conversation(adapter_id).map(|_| ()),
         }
@@ -182,11 +205,18 @@ pub fn set_chat(adapter_id: &str, conversation_id: &str) -> Result<()> {
              {OPERATOR_APPROVERS_SESSION} audit row could not be written"
         )));
     }
-    println!(
-        "Approval conversation set: adapter='{adapter_id}', \
-         conversation_id='{conversation_id}'.\n\
-         It applies to the next approval request."
-    );
+    match &uuid {
+        Some(uuid) => println!(
+            "Approval conversation set: adapter='{adapter_id}', \
+             conversation_id='{conversation_id}', account_uuid='{uuid}'.\n\
+             It applies to the next approval request."
+        ),
+        None => println!(
+            "Approval conversation set: adapter='{adapter_id}', \
+             conversation_id='{conversation_id}'.\n\
+             It applies to the next approval request."
+        ),
+    }
     Ok(())
 }
 
@@ -194,8 +224,48 @@ pub fn show_chat(adapter_id: &str) -> Result<()> {
     refuse_inside_exec("show-chat")?;
     let registry = open_registry()?;
     match registry.approval_conversation(adapter_id) {
-        Some(c) => println!("adapter='{adapter_id}' approval_conversation_id='{c}'"),
+        Some(c) => match registry.approval_conversation_uuid(adapter_id) {
+            Some(u) => {
+                println!("adapter='{adapter_id}' approval_conversation_id='{c}' account_uuid='{u}'")
+            }
+            None => println!("adapter='{adapter_id}' approval_conversation_id='{c}'"),
+        },
         None => println!("adapter='{adapter_id}' has no approval conversation configured"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::account_uuid;
+
+    #[test]
+    fn a_uuid_is_taken_for_a_signal_number_only_and_in_canonical_form() {
+        assert_eq!(
+            account_uuid(
+                "signal",
+                "+15550002222",
+                "5F1C0A3E-1111-4222-8333-444455556666"
+            )
+            .unwrap(),
+            "5f1c0a3e-1111-4222-8333-444455556666"
+        );
+        assert!(
+            account_uuid(
+                "telegram",
+                "+15550002222",
+                "5f1c0a3e-1111-4222-8333-444455556666"
+            )
+            .is_err()
+        );
+        assert!(
+            account_uuid(
+                "signal",
+                "Z3JvdXAtMQ==",
+                "5f1c0a3e-1111-4222-8333-444455556666"
+            )
+            .is_err()
+        );
+        assert!(account_uuid("signal", "+15550002222", "not-a-uuid").is_err());
+    }
 }
