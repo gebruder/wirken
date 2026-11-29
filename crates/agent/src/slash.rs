@@ -133,6 +133,7 @@ mod tests {
             available: true,
             permissions: PermissionProfile::default(),
             disable_model_invocation: true,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         }
     }

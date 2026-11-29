@@ -1062,6 +1062,7 @@ mod trust_root_tests {
             available: true,
             permissions: Default::default(),
             disable_model_invocation: true,
+            orchestrator_only: false,
             signature: LoadedSignature::Unsigned,
         }
     }

@@ -5,13 +5,12 @@ disable-model-invocation: true
 # The permissions block below is the orchestrator's policy source,
 # not an attach manifest. `wirken zirkel run` is a pure-Rust pipeline
 # that loads this skill via PresetLoader, reads the permissions block,
-# and applies it to its own policed HTTP and SQLite clients. The
-# orchestrator never calls Agent::attach_skills for this skill — the
-# LLM is not in the fetch loop, so there is no agent surfacing tools
-# from an attached aggregator. The tools.allow list below is dead
-# surface from the agent-loop perspective; it stays declared so the
-# permissions block is a complete, signed policy descriptor.
+# and applies it to its own policed HTTP and SQLite clients. An agent
+# built from this preset skips the skill (orchestrator-only), so its
+# tools.allow never reaches an agent; it stays declared so the
+# permissions block is a complete policy descriptor.
 # See crates/zirkel/src/orchestrator.rs.
+orchestrator-only: true
 permissions:
   tools:
     allow: [exec, read_file, write_file, list_files]

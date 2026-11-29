@@ -186,7 +186,17 @@ pub async fn show(name: &str) -> Result<()> {
         Ok(persona) => match persona.preset {
             Some(loaded) => PresetState::Resolved {
                 name: loaded.metadata.name,
-                skills: loaded.skills.into_iter().map(|s| s.name).collect(),
+                skills: loaded
+                    .skills
+                    .into_iter()
+                    .map(|s| {
+                        if s.orchestrator_only {
+                            format!("{} (orchestrator only, not attached)", s.name)
+                        } else {
+                            s.name
+                        }
+                    })
+                    .collect(),
             },
             None => PresetState::None,
         },
@@ -340,8 +350,15 @@ pub async fn delete(name: &str) -> Result<()> {
 /// shared skills the existing loaders pulled in.
 ///
 /// Returns:
-/// - `Ok(Vec<Skill>)` with the preset's declared skills, or an empty
-///   vec when `AgentConfig.preset` is `None`.
+/// - `Ok(Vec<Skill>)` with the preset's declared skills, less any
+///   marked `orchestrator-only`, or an empty vec when
+///   `AgentConfig.preset` is `None`. An orchestrator-only skill's
+///   permissions block is an orchestrator's policy (zirkel's
+///   aggregator, read by `wirken zirkel run`), and attaching it would
+///   union its tools into the agent.
+/// - `Err(_)` when every skill the preset declares is orchestrator-only.
+///   An agent with no attached skill holds the full tool surface, so a
+///   preset that attaches nothing is refused, not built.
 /// - `Err(_)` with a formatted operator-facing message (see
 ///   [`format_construction_error`]) when the preset reference is
 ///   dangling or fails to load. The agent is not constructed in
@@ -353,10 +370,30 @@ pub(crate) fn resolve_for_construction(
     agent_cfg: &AgentConfig,
     presets_dir: &Path,
 ) -> Result<Vec<Skill>> {
-    match Persona::materialize(agent_cfg.clone(), presets_dir) {
-        Ok(persona) => Ok(persona.preset.map(|p| p.skills).unwrap_or_default()),
-        Err(e) => Err(anyhow!("{}", format_construction_error(&agent_cfg.id, &e))),
+    let preset = match Persona::materialize(agent_cfg.clone(), presets_dir) {
+        Ok(persona) => persona.preset,
+        Err(e) => return Err(anyhow!("{}", format_construction_error(&agent_cfg.id, &e))),
+    };
+    let Some(preset) = preset else {
+        return Ok(Vec::new());
+    };
+    let skills: Vec<Skill> = preset
+        .skills
+        .into_iter()
+        .filter(|s| !s.orchestrator_only)
+        .collect();
+    if skills.is_empty() {
+        return Err(anyhow!(
+            "persona '{}' preset '{}' has no skill an agent attaches: every skill it \
+             declares is orchestrator-only.\n\
+             Clear the reference:\n    \
+             wirken persona edit {} --clear-preset",
+            agent_cfg.id,
+            preset.metadata.name,
+            agent_cfg.id
+        ));
     }
+    Ok(skills)
 }
 
 /// Pure formatter for the operator-facing construction-time error
@@ -708,6 +745,66 @@ skills = ["{skill_dir_name}"]
         let skills = resolve_for_construction(&cfg, tmp.path()).unwrap();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "test-skill");
+    }
+
+    #[test]
+    fn an_agent_built_from_the_zirkel_preset_attaches_librarian_and_sqlite_query_alone() {
+        use wirken_agent::skill_perms::{AllowSet, EffectiveProfile, effective_for_skills};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        wirken_agent::bundled_presets::install_bundled_preset("zirkel", &tmp.path().join("zirkel"))
+            .unwrap();
+        let mut cfg = sample_config();
+        cfg.preset = Some("zirkel".into());
+
+        let skills = resolve_for_construction(&cfg, tmp.path()).unwrap();
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["librarian"]);
+        let profiles: Vec<_> = skills.iter().map(|s| s.permissions.clone()).collect();
+        let EffectiveProfile::Resolved(effective) = effective_for_skills(&profiles).unwrap() else {
+            panic!("a preset agent attaches a skill, so its profile is resolved");
+        };
+        assert_eq!(
+            effective.tools.allow,
+            AllowSet::Set(["sqlite_query".to_string()].into())
+        );
+
+        // `wirken zirkel run` still loads the aggregator and its policy.
+        let loaded =
+            wirken_agent::preset::PresetLoader::load_dir(&tmp.path().join("zirkel")).unwrap();
+        let aggregator = loaded
+            .skills
+            .iter()
+            .find(|s| s.name == "aggregator")
+            .expect("the orchestrator's skill is in the preset");
+        assert!(aggregator.orchestrator_only);
+        assert!(aggregator.permissions.tools.allow.allows("exec"));
+    }
+
+    #[test]
+    fn a_preset_whose_skills_are_all_orchestrator_only_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_minimal_preset(tmp.path(), "pipeline", "fetcher");
+        let skill_dir = tmp.path().join("pipeline/skills/fetcher");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: fetcher\ndescription: test skill\norchestrator-only: true\npermissions:\n  tools:\n    allow: [exec]\n---\n",
+        )
+        .unwrap();
+        sign_skill_for_test(&skill_dir);
+        let mut cfg = sample_config();
+        cfg.preset = Some("pipeline".into());
+
+        let err = resolve_for_construction(&cfg, tmp.path()).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("every skill it declares is orchestrator-only"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("wirken persona edit alice --clear-preset"),
+            "{msg}"
+        );
     }
 
     #[test]

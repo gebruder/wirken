@@ -234,14 +234,26 @@ Zirkel inherits Wirken's per-skill permissions block. The aggregator and
 librarian each declare their own, default-deny on every axis, signed as part
 of the skill frontmatter:
 
-- **Tools**: aggregator none (it is orchestrator-driven, not agent-attached);
-  librarian `sqlite_query` only.
+- **Tools**: the aggregator declares `exec`, `read_file`, `write_file` and
+  `list_files` and is marked `orchestrator-only`; the librarian declares
+  `sqlite_query` only.
 - **Egress**: aggregator's allowlist is the source list plus `127.0.0.1` for
   local LLM and embedding calls; librarian denies egress entirely.
 - **Filesystem**: aggregator writes to `<data_dir>/zirkel/`; librarian reads
   the same path and writes nowhere.
 - **Inference**: both allow Ollama and Privatemode. No path ships interests,
   candidates, scores or queries to a non-confidential provider.
+
+What each path attaches:
+
+- `wirken zirkel run` loads both skills and applies the aggregator's block as
+  the policy of its own HTTP and SQLite clients. It builds no agent and
+  attaches neither skill.
+- An agent whose persona names the preset (`wirken persona create <NAME>
+  --preset zirkel`) attaches the librarian only. The aggregator is skipped,
+  so the preset gives that agent `sqlite_query` and no other tool. Its own
+  skills add theirs. `wirken persona show` lists the aggregator as
+  "orchestrator only, not attached".
 
 Every fetch, LLM call, keep, skip, interests edit and permission denial is
 logged to the hash-chained audit log. See [audit-cli.md](audit-cli.md).

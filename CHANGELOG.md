@@ -10,6 +10,22 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- An installed Zirkel preset loads again only after `wirken preset install
+  zirkel`: the aggregator's `SKILL.md` changed and the installed copy no
+  longer matches the binary's. Until then `wirken zirkel run`, and `wirken
+  run` with an agent built from the preset, refuse to start.
+
+### Security
+
+- An agent built from the Zirkel preset attaches the librarian only, so the
+  preset gives it `sqlite_query` and no other tool. The aggregator is marked
+  `orchestrator-only` and agent construction skips such skills; `wirken zirkel
+  run` still applies its policy. A preset whose skills are all
+  orchestrator-only is refused at construction
+  (`an_agent_built_from_the_zirkel_preset_attaches_librarian_and_sqlite_query_alone`).
+
 ### Fixed
 
 - `wirken skills verify --strict` passes a bundle whose signer is delegated by

@@ -810,6 +810,7 @@ fn skill_prompt_generation() {
             available: true,
             permissions: crate::skill_perms::PermissionProfile::default(),
             disable_model_invocation: false,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         },
         Skill {
@@ -821,6 +822,7 @@ fn skill_prompt_generation() {
             available: false,
             permissions: crate::skill_perms::PermissionProfile::default(),
             disable_model_invocation: false,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         },
         Skill {
@@ -832,6 +834,7 @@ fn skill_prompt_generation() {
             available: true,
             permissions: crate::skill_perms::PermissionProfile::default(),
             disable_model_invocation: true,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         },
     ];
@@ -893,6 +896,7 @@ fn build_prompt_generates_distinct_nonces_across_calls() {
         available: true,
         permissions: crate::skill_perms::PermissionProfile::default(),
         disable_model_invocation: false,
+        orchestrator_only: false,
         signature: crate::skill::LoadedSignature::Unsigned,
     }];
     let p1 = SkillLoader::build_prompt(&skills);
@@ -15810,6 +15814,7 @@ mod http_request_after_a_restricting_read {
                 available: true,
                 permissions: profile,
                 disable_model_invocation: false,
+                orchestrator_only: false,
                 signature: crate::skill::LoadedSignature::Unsigned,
             }])
             .unwrap();
@@ -15963,6 +15968,7 @@ mod http_request_after_a_restricting_read {
                 available: true,
                 permissions: profile,
                 disable_model_invocation: false,
+                orchestrator_only: false,
                 signature: crate::skill::LoadedSignature::Unsigned,
             }])
             .unwrap();
@@ -16186,6 +16192,7 @@ mod http_request_after_a_restricting_read {
             available: true,
             permissions,
             disable_model_invocation: false,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         };
         let perms = || {
@@ -17456,6 +17463,7 @@ mod leak_detection {
             )
             .unwrap(),
             disable_model_invocation: false,
+            orchestrator_only: false,
             signature: crate::skill::LoadedSignature::Unsigned,
         };
         agent
@@ -18119,6 +18127,7 @@ mod http_request_to_a_non_global_address {
                 available: true,
                 permissions: profile,
                 disable_model_invocation: false,
+                orchestrator_only: false,
                 signature: crate::skill::LoadedSignature::Unsigned,
             }])
             .unwrap();

@@ -43,6 +43,10 @@ pub struct Skill {
     /// `disable-model-invocation: false`. Explicit-only skills are
     /// reached via `/<skill-name>` slash commands; see [`crate::slash`].
     pub disable_model_invocation: bool,
+    /// Whether the skill is a policy source for an orchestrator and is
+    /// never attached to an agent (`orchestrator-only: true`). A preset
+    /// still loads it; an agent built from the preset skips it.
+    pub orchestrator_only: bool,
     /// How the signature gate passed this skill, recorded from the
     /// verification of the bytes that were parsed. Read this, not the
     /// file on disk, to report a loaded skill's signature.
@@ -152,6 +156,10 @@ pub struct SkillFrontmatter {
     /// become auto-invocable.
     #[serde(rename = "disable-model-invocation", default)]
     pub disable_model_invocation: Option<bool>,
+    /// Default `false`. `true` marks a skill whose permissions block is
+    /// an orchestrator's policy, not an attach manifest.
+    #[serde(rename = "orchestrator-only", default)]
+    pub orchestrator_only: Option<bool>,
 }
 
 /// Loads SKILL.md files from a directory.
@@ -376,6 +384,7 @@ impl SkillLoader {
             available,
             permissions,
             disable_model_invocation,
+            orchestrator_only: frontmatter.orchestrator_only.unwrap_or(false),
             signature,
         })
     }
@@ -463,6 +472,7 @@ pub fn parse_frontmatter(content: &str) -> Result<(SkillFrontmatter, String), Ag
                 metadata: None,
                 permissions: None,
                 disable_model_invocation: None,
+                orchestrator_only: None,
             },
             content.to_string(),
         ));
