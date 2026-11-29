@@ -243,10 +243,11 @@ The surfaces, and what each adds after the card:
   gateway sends the terminal, the claim set apart, then `Type y <code>
   and Enter to approve; n, a reason, or anything else refuses.`, the code
   being the first four hex characters of the request id.
-- WebChat draws the card from the `ApprovalRequest` event on its first
-  paint, the claim set apart, then the Approve and Deny buttons. The
-  pending queue carries the same fields, so a card restored after a
-  browser reload shows what the live one showed.
+- WebChat draws the card from the `ApprovalRequest` event: what the agent
+  wants, the command, Allow and Deny, and the time left, with the card's
+  lines and the claim set apart in a fold under them. The pending queue
+  carries the same fields, so a card restored after a browser reload shows
+  what the live one showed.
 - `wirken permissions pending show` prints the request id, when it was
   made and its age, then the card.
 - Telegram and Signal receive the card in the channel's own text dialect
@@ -346,7 +347,8 @@ stopped nothing runs under its id:
   `agent_stopped` follows its `message.inbound` row, no reply is sent, and
   nothing is queued. `wirken chat` is told: the refusal and its reason show
   in the transcript, and the chat takes the next message, so one sent after
-  `resume` goes through. Web chat answers 409.
+  `resume` goes through. WebChat answers 409, and its notice names
+  `wirken agents resume <agent>`.
 - A cron firing for it is skipped with a `cron.skipped` row, not deferred.
 - A turn does not start, and a turn already running ends at its next tool
   call.

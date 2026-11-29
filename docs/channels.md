@@ -24,7 +24,7 @@ before those events existed, the newest legacy row of the same name
 (`adapter.connect` and so on), whichever is later. A `gateway.start` or
 `gateway.stop` row written after it reads as disconnected since then. A `wirken run` that was killed rather than stopped writes no
 `gateway.stop`, so its last recorded states stand until the next start. The
-webchat status page shows the same states.
+WebChat's Gateway page shows the same states.
 
 Outbound markdown is rendered per channel by a formatter in
 `wirken-adapter-core`. Tables flatten to `Header: value` lines wherever the

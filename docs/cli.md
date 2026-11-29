@@ -65,20 +65,15 @@ state-changing routes (`POST /api/chat`, `POST /api/approvals/{id}`,
 one only when the browser sends it, because a browser omits it on a
 same-origin GET.
 
-Routes match on the request path with the query string taken off. They
-used to match the request line up to the space after the path, so a
-target carrying a query reached no route: `GET /api/approvals?c=<key>` is
-the only request the page makes to that route, and it answered 404. With
-it refused the page's approvals snapshot stayed null, which meant no
-"awaiting you elsewhere" chip, no other-channel badge, no awaiting marker
-in the rail, and no pending card restored after a reload however many
-decisions were waiting.
+Routes match on the request path with the query string taken off, so
+`GET /api/approvals?c=<key>&a=<agent>` reaches its route.
 
 The approval card is the one every surface renders: the action key, the
 arguments the model sent, for an `exec` where it runs and under which
 runtime, the message the turn replies to and, set apart, the model's own
 words labeled `model's claim (unverified)`, all off the `ApprovalRequest`
-event. See
+event. WebChat leads with what the agent wants, the command and Allow and
+Deny, and keeps those lines in the fold under them. See
 [permissions](permissions-and-identity.md#what-an-approval-prompt-shows).
 
 The Gateway page (`#gateway`) draws the capabilities of the chat it was
@@ -293,7 +288,8 @@ border shows where the view is, and the rule's right end says how many rows
 are above and below, and names End, the key back to the latest row. While a
 reply is on its way the rule reads `waiting for the reply`, and `the model is
 thinking` once a model that reasons before it answers has started to; its
-reasoning itself is not shown. The web chat says the same on its turn status.
+reasoning itself is not shown. WebChat's working line says `Thinking` while a
+model call is open.
 
 The bottom row is the key bar, across the whole width at every size. It shows
 the keys for what is on screen, most needed first, and drops them from the

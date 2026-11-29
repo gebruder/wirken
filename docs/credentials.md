@@ -426,8 +426,8 @@ account and whether it is signed in.
 The first sign-in on a data directory that grants plan usage prints "You're
 using your ChatGPT plan", once. Requests from a plan agent show "Using
 ChatGPT plan" with a "Manage usage" link
-(https://chatgpt.com/settings/usage) beside the agent in the WebChat status
-strip, and `wirken run` prints it on the provider line.
+(https://chatgpt.com/settings/usage) beside the agent in the WebChat header,
+and `wirken run` prints it on the provider line.
 
 ### Refresh
 

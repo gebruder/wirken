@@ -1,7 +1,7 @@
 # Imported archives
 
 Wirken can import a data export from a hosted assistant account and
-keep it as a local, read-only record. You can read it in the web UI,
+keep it as a local, read-only record. You can read it in WebChat,
 and your agent can read and search it when you approve each access.
 
 An import is not a restore. Nothing you import becomes a live
@@ -132,18 +132,18 @@ The archive's memory entries are not imported.
 
 ## Viewing archives
 
-The web UI sidebar has an **Archives** section below your sessions. It
-lists each imported source, then that source's conversations, then one
-conversation at a time.
+WebChat's rail has an **Archives** section below Chats. It lists each
+imported source, then that source's conversations, then one conversation
+at a time.
 
-An archive view is read-only. The composer is replaced by a notice:
+An archive view is read-only. The message box is replaced by a notice:
 
 ```
-Imported archive: a stored record, shown read-only. There is nothing to send to here.
+Imported archive: nothing to send to here.
 ```
 
-Beside the notice is a **Back to the live session** button, which
-returns you to the conversation you were having.
+Beside the notice is a **Back to the conversation** button, which
+returns you to the chat you were in.
 
 A message the store holds no text for is labelled rather than drawn
 blank:
@@ -175,7 +175,7 @@ Every call to either one asks you first. Both are Tier 3, which always
 prompts. There is no setting that makes them stop asking, and approving
 one call does not approve the next.
 
-The prompt arrives as a card in the web UI. Its fields:
+The prompt arrives as a card in WebChat. Its fields:
 
 ```json
 {
@@ -193,8 +193,8 @@ The prompt arrives as a card in the web UI. Its fields:
 the id of the agent asking. `trigger_message` is the message of yours that
 led the agent here. A pending card listed by `GET /api/approvals` carries
 the same `triggering_agent`, and its `agent_id` holds the session id
-(`<agent>/webchat/<conversation>`). The card carries Approve
-and Deny, and a box for a reason recorded on a denial.
+(`<agent>/webchat/<conversation>`). The card carries Allow and
+Deny, and its fold a box for a reason recorded on a denial.
 
 A search can be scoped to one source or run across every source you
 have imported. These are separate approvals with separate keys:
