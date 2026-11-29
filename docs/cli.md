@@ -81,11 +81,8 @@ words labeled `model's claim (unverified)`, all off the `ApprovalRequest`
 event. See
 [permissions](permissions-and-identity.md#what-an-approval-prompt-shows).
 
-The About panel draws the capabilities of the conversation it is open on.
-It asked `/api/capabilities` with no conversation key, so it always
-showed the legacy conversation: a turn running in the conversation
-being viewed read as idle, and a turn in the legacy one read as busy. It
-sends the key now and reloads when a switch happens while it is open.
+The Gateway page (`#gateway`) draws the capabilities of the chat it was
+opened from: that chat's agent and conversation.
 
 ## wirken webchat
 
