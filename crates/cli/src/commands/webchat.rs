@@ -9532,10 +9532,12 @@ mod tests {
 
     // --- POST /api/approvals/{request_id} ---
 
-    /// A decision is made as actor "webchat" with no per-operator
-    /// identity, so it is good for this browser's own conversation
-    /// and for nothing else. Another channel's request is refused
-    /// whatever its id, and so is another conversation's.
+    /// A decision is made as the login that posted it,
+    /// `webchat:<label>` for a browser session or `webchat:bearer` for
+    /// the session token. That names a login, not an operator, so it is
+    /// good for this browser's own conversation and for nothing else.
+    /// Another channel's request is refused whatever its id, and so is
+    /// another conversation's.
     #[tokio::test]
     async fn a_decision_is_refused_unless_it_belongs_to_the_conversation_posting_it() {
         let routes = Routes::open();
