@@ -328,8 +328,19 @@ const HTML: &str = r#"<!DOCTYPE html>
   #alarms .code { margin-top: 10px; }
 
   #shell { flex: 1; display: flex; min-height: 0; }
-  /* Rail: exists only when there is somewhere to go. */
-  #rail { width: 200px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 14px 10px; overflow-y: auto; }
+  /* Rail: always present. "+ new" at the top, the chats, the archives,
+     then the gateway and the writer's state at the foot. */
+  #rail { width: 232px; flex: none; background: var(--panel); border-right: 1px solid var(--line); padding: 12px 10px; overflow-y: auto; display: flex; flex-direction: column; }
+  .rail-top { display: flex; justify-content: flex-end; padding: 0 0 8px; }
+  .rail-new { font-size: 12px; color: var(--accent); padding: 4px 10px; border-radius: 7px; box-shadow: inset 0 0 0 1px var(--line); }
+  .rail-new:hover { background: var(--accent-faint); }
+  .rail-divider { font-size: 10px; text-transform: uppercase; letter-spacing: .11em; color: var(--fg-4); padding: 10px 9px 4px; border-top: 1px solid var(--line); margin-top: 6px; }
+  .rail-nav { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
+  .rail-recording { text-align: left; font-size: 11px; color: var(--muted); padding: 6px 9px; border-radius: 7px; }
+  .rail-recording::before { content: '● '; color: var(--accent); }
+  .rail-recording.halted { color: var(--danger); }
+  .rail-recording.halted::before { color: var(--danger); }
+  .rail-row.awaiting .rail-title::after { content: ' ●'; color: var(--accent); }
   .rail-label { font-size: 10px; text-transform: uppercase; letter-spacing: .11em; color: var(--fg-4); padding: 6px 9px 4px; }
   .rail-row { display: block; width: 100%; text-align: left; padding: 8px 9px; border-radius: 7px; margin-bottom: 2px; }
   .rail-row:hover { background: var(--accent-faint); }
@@ -349,6 +360,18 @@ const HTML: &str = r#"<!DOCTYPE html>
   .elsewhere.under-empty { margin: 12px auto auto; max-width: 52ch; align-self: center; }
 
   #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #chat-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  /* The Gateway page: what the About panel held, as a page. */
+  .gateway-page { flex: 1; overflow-y: auto; padding: 22px 24px 28px; font-size: 13px; line-height: 1.5; }
+  .gateway-page > * { max-width: 760px; }
+  .gateway-page h1 { font-size: 18px; font-weight: 600; display: flex; gap: 10px; align-items: baseline; margin-bottom: 14px; }
+  .gateway-page h1 .meta { font-size: 12px; font-weight: 400; color: var(--muted); }
+  .gw-section { margin-top: 18px; }
+  .gw-section h2 { font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .1em; color: var(--fg-4); margin-bottom: 8px; }
+  .gateway-page .kv { grid-template-columns: 120px 1fr; gap: 8px 16px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
+  .gateway-page .kv .v { text-align: left; }
+  .gateway-page .verify-box { margin-top: 10px; }
+  .gateway-page .foot { margin-top: 16px; font-size: 11px; color: var(--fg-4); }
   #conversation { flex: 1; overflow-y: auto; padding: 22px 24px 18px; display: flex; flex-direction: column; }
   /* The reading column: bubbles right-align within it, not at the far
      edge of a wide pane. */
@@ -495,6 +518,12 @@ const HTML: &str = r#"<!DOCTYPE html>
     .rail-meta { display: none; }
     .rail-foot { display: none; }
     .rail-row.awaiting .rail-title::before { content: '○ '; color: var(--accent); }
+    .rail-row.awaiting .rail-title::after { content: none; }
+    .rail-top, .rail-nav { flex-direction: row; justify-content: flex-start; gap: 6px; align-items: center; padding: 2px 0; margin-top: 0; border-top: none; flex: none; }
+    .rail-nav .rail-row { width: auto; }
+    .rail-divider { display: none; }
+    .gateway-page { padding: 16px 14px 20px; }
+    .gateway-page .kv { grid-template-columns: 96px 1fr; }
     .msg-user, .msg-assistant, .approval, .block { max-width: 92%; }
     #thread { max-width: none; }
     #status { flex-wrap: wrap; }
@@ -516,19 +545,24 @@ const HTML: &str = r#"<!DOCTYPE html>
 </div>
 <div id="banners"></div>
 <header id="status">
-  <button id="wordmark" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="about">wirken</button>
+  <button id="wordmark" type="button" aria-expanded="false" aria-controls="about">wirken</button>
   <div id="status-values" hidden></div>
-  <div id="about" class="popover" role="dialog" aria-label="About this gateway" hidden></div>
   <div id="record" class="popover" role="dialog" aria-label="Record of this session" hidden></div>
   <div id="alarms" class="popover" role="dialog" aria-label="Audit alarms" hidden></div>
 </header>
 <div id="shell">
-  <nav id="rail" aria-label="Conversations and archives" hidden>
-    <div class="rail-section"><div class="rail-label"><span>Conversations</span><button id="rail-new" class="link" type="button">+ new</button></div><div id="rail-conversations"></div><div id="rail-foot" class="rail-foot"></div></div>
-    <div class="rail-section"><div class="rail-label">Archives</div><div id="rail-archives"></div></div>
+  <nav id="rail" aria-label="Chats, archives and the gateway">
+    <div class="rail-top"><button id="rail-new" class="rail-new" type="button" title="Start a new conversation">+ new</button></div>
+    <div class="rail-section"><div class="rail-label">Chats</div><div id="rail-conversations"></div><div id="rail-foot" class="rail-foot"></div></div>
+    <div id="rail-archives-section" class="rail-section" hidden><div class="rail-label">Archives</div><div id="rail-archives"></div></div>
+    <div class="rail-nav">
+      <button id="rail-gateway" class="rail-row rail-link" type="button"><div class="rail-title">Gateway</div></button>
+      <button id="rail-recording" class="rail-recording" type="button" aria-haspopup="dialog" hidden></button>
+    </div>
   </nav>
   <main id="main">
     <h1 class="sr-only">wirken webchat</h1>
+    <div id="chat-view">
     <section id="conversation" aria-live="polite" aria-label="Conversation"><div id="thread"></div></section>
     <div id="turnline" hidden><span class="dots pulse" aria-hidden="true"><i></i><i></i><i></i></span><span id="turntext"></span></div>
     <div id="notice" role="status" hidden></div>
@@ -541,6 +575,8 @@ const HTML: &str = r#"<!DOCTYPE html>
       <span id="readonly-text"></span>
       <button id="back-to-live" type="button" class="btn">Back to the conversation</button>
     </div>
+    </div>
+    <section id="about" class="gateway-page" aria-label="Gateway" hidden></section>
   </main>
 </div>
 <script>
@@ -569,6 +605,10 @@ const railConversations = document.getElementById('rail-conversations');
 const railArchives = document.getElementById('rail-archives');
 const railNew = document.getElementById('rail-new');
 const railFoot = document.getElementById('rail-foot');
+const railArchivesSection = document.getElementById('rail-archives-section');
+const railGateway = document.getElementById('rail-gateway');
+const railRecording = document.getElementById('rail-recording');
+const chatView = document.getElementById('chat-view');
 const haltedBanner = document.getElementById('halted-banner');
 const banners = document.getElementById('banners');
 const statusValues = document.getElementById('status-values');
@@ -856,6 +896,22 @@ function askedAtFor(id, ageSeconds) {
     askedAtByRequest.set(id, Date.now() - (isSet(ageSeconds) ? Number(ageSeconds) * 1000 : 0));
   }
   return askedAtByRequest.get(id);
+}
+// One anchor per request for its deadline, set from the gateway's
+// remaining seconds the first time the request is seen. The countdown
+// is the gate's deadline, never an age or a configured window.
+const deadlineByRequest = new Map();
+function deadlineFor(id, remainingSeconds) {
+  if (!isSet(remainingSeconds)) return null;
+  if (!deadlineByRequest.has(id)) deadlineByRequest.set(id, Date.now() + Number(remainingSeconds) * 1000);
+  return deadlineByRequest.get(id);
+}
+function leftWords(deadline) {
+  const s = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  return (s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's') + ' left';
+}
+function askingWords(deadline) {
+  return deadline === null ? 'asking' : 'asking · ' + leftWords(deadline);
 }
 function askedWords(askedAt) {
   const s = Math.max(0, Math.floor((Date.now() - askedAt) / 1000));
@@ -1568,13 +1624,7 @@ function renderRecord() {
   h2.appendChild(el('span', 'meta', 'this session' + (isSet(head.seq) ? ' · ' + (head.seq + 1) + ' rows' : '')));
   record.appendChild(h2);
   const grid = el('div', 'kv');
-  const audit = status && status.audit ? status.audit : {};
-  const w = el('span', null, audit.writer_halted ? 'halted' : 'live');
-  if (Array.isArray(audit.alarms)) w.appendChild(document.createTextNode(audit.alarms.length ? ' · ' + audit.alarms.length + ' alarms on disk' : ' · no alarms on disk'));
-  // Verify is report-only and alarms come from the writer, so both can
-  // be true at once; side by side they must not read as a contradiction.
-  if (lastVerifyBroken()) w.appendChild(document.createTextNode(' · last verify found a break'));
-  kvRow(grid, 'writer', w);
+  kvRow(grid, 'writer', writerNode());
   if (isSet(head.seq)) {
     const v = el('span', null, head.seq + ' · ');
     v.appendChild(el('code', null, head.hash || ''));
@@ -1599,6 +1649,23 @@ function renderRecord() {
   record.appendChild(grid);
   record.appendChild(renderVerifyBox());
   record.appendChild(el('div', 'foot', 'Counts are from the record. Nothing here is verified until a verify pass says so.'));
+}
+// The writer's state, its alarms on disk, and a break the last verify
+// found: the Record panel and the Gateway page draw the same line.
+function writerNode() {
+  const audit = status && status.audit ? status.audit : {};
+  const w = el('span', null, audit.writer_halted ? 'halted' : 'live');
+  if (Array.isArray(audit.alarms)) {
+    w.appendChild(document.createTextNode(audit.alarms.length ? ' · ' + audit.alarms.length + ' alarms on disk' : ' · no alarms on disk'));
+  } else {
+    // A log that cannot be read is unknown, never zero.
+    w.appendChild(document.createTextNode(' · alarms on disk '));
+    w.appendChild(unknownNode());
+  }
+  // Verify is report-only and alarms come from the writer, so both can
+  // be true at once; side by side they must not read as a contradiction.
+  if (lastVerifyBroken()) w.appendChild(document.createTextNode(' · last verify found a break'));
+  return w;
 }
 // --- Verify chain: five states, one caveat ---
 // idle, running, ok, broken, busy (plus the two ways a run can fail
@@ -1664,6 +1731,7 @@ function renderVerifyBox() {
 }
 function refreshVerifyBox() {
   if (!record.hidden) renderRecord();
+  if (!about.hidden) renderAbout();
 }
 async function runVerify() {
   if (verifyState.status === 'running') return;
@@ -1695,7 +1763,7 @@ async function runVerify() {
 }
 function setRecordOpen(open) {
   record.hidden = !open;
-  if (open) { setAboutOpen(false); alarmsPanel.hidden = true; renderRecord(); }
+  if (open) { alarmsPanel.hidden = true; renderRecord(); }
 }
 
 // --- Audit alarms ---
@@ -1759,7 +1827,8 @@ function renderAlarms() {
 function setAlarmsOpen(open) {
   if (open && !status) return;
   alarmsPanel.hidden = !open;
-  if (open) { setAboutOpen(false); record.hidden = true; renderAlarms(); }
+  // A popover over whatever page is open; the Gateway page stays.
+  if (open) { record.hidden = true; renderAlarms(); }
 }
 
 // --- Composer ownership ---
@@ -1775,7 +1844,7 @@ function setReadOnly(text) {
 }
 backToLive.addEventListener('click', () => { activeArchive = null; loadTranscript(currentLogId()); });
 
-// --- Rail: only when there is somewhere to go ---
+// --- Rail: chats, archives, the gateway ---
 let activeArchive = null;
 let railSources = [];
 async function loadRail() {
@@ -1825,28 +1894,28 @@ function titleFor(key) {
   if (entry.draft) return DRAFT_TITLE;
   return entry.title || entry.key;
 }
-// Every conversation holding a pending request, with how long ago it
-// asked: this one's from `mine`, the others' from `elsewhere`.
+// Every conversation holding a pending request, with the deadline the
+// gate set for it: this one's from `mine`, the others' from `elsewhere`.
 function pendingByKey() {
   const pending = new Map();
   if (!approvals) return pending;
   for (const m of approvals.mine || []) {
     const k = keyOf(m.agent_id);
-    if (k && !pending.has(k)) pending.set(k, askedAtFor(m.request_id, m.age_seconds));
+    if (k && !pending.has(k)) pending.set(k, deadlineFor(m.request_id, m.remaining_seconds));
   }
   for (const e of approvals.elsewhere || []) {
     if (e.conversation && !pending.has(e.conversation)) {
-      pending.set(e.conversation, askedAtFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.age_seconds));
+      pending.set(e.conversation, deadlineFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.remaining_seconds));
     }
   }
   return pending;
 }
-// The awaiting rows tick with the card, from the same anchors.
+// The asking rows count down each second from the same anchors.
 let railTicker = null;
 function tickRail() {
   for (const row of railConversations.querySelectorAll('.rail-row.awaiting')) {
     const meta = row.querySelector('.rail-meta');
-    if (meta && isSet(row.dataset.askedAt)) setText(meta, '○ awaiting you · ' + askedWords(Number(row.dataset.askedAt)) + (row.dataset.suffix || ''));
+    if (meta && isSet(row.dataset.deadline)) setText(meta, askingWords(Number(row.dataset.deadline)) + (row.dataset.suffix || ''));
   }
 }
 function railFootnote() {
@@ -1854,26 +1923,31 @@ function railFootnote() {
 }
 function renderRail() {
   const entries = railEntries();
-  // The rail exists when there is more than one destination: a second
-  // conversation, a draft, or an archive.
-  rail.hidden = entries.length + railSources.length < 2;
-  if (rail.hidden) return;
   clear(railConversations);
   const pending = pendingByKey();
+  let dividerDrawn = false;
   for (const e of entries) {
-    const here = e.key === currentKey && activeArchive === null;
+    // Past conversations sit under one divider, newest first.
+    if (e.past && !dividerDrawn) {
+      railConversations.appendChild(el('div', 'rail-divider', 'earlier'));
+      dividerDrawn = true;
+    }
+    const here = e.key === currentKey && activeArchive === null && about.hidden;
     const row = el('button', 'rail-row' + (here ? ' active' : '') + (pending.has(e.key) ? ' awaiting' : ''));
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', e.draft ? DRAFT_TITLE : (e.title || e.key)));
     let meta;
     if (e.draft) meta = 'unsent';
-    else if (pending.has(e.key)) meta = '○ awaiting you · ' + askedWords(pending.get(e.key));
-    else if (e.past) meta = e.last ? sinceWords(e.last) : 'earlier';
+    else if (pending.has(e.key)) meta = askingWords(pending.get(e.key));
+    else if (e.past) meta = e.last ? sinceWords(e.last) : '';
     else meta = (isSet(e.count) ? e.count + ' msg' : 'no messages yet') + (e.last ? ' · ' + sinceWords(e.last) : '');
     let suffix = '';
     if (e.turnOpen || (e.key === currentKey && (turnOpen || elsewhereTurn))) suffix += ' · turn open';
     if (e.resumed) suffix += ' · resumed';
-    if (pending.has(e.key)) { row.dataset.askedAt = String(pending.get(e.key)); row.dataset.suffix = suffix; }
+    if (pending.has(e.key)) {
+      if (pending.get(e.key) !== null) row.dataset.deadline = String(pending.get(e.key));
+      row.dataset.suffix = suffix;
+    }
     row.appendChild(el('div', 'rail-meta', meta + suffix));
     row.addEventListener('click', () => openConversation(e.key));
     railConversations.appendChild(row);
@@ -1883,15 +1957,28 @@ function renderRail() {
   if (!pending.size && railTicker) { clearInterval(railTicker); railTicker = null; }
   revealActiveRow();
   clear(railArchives);
+  railArchivesSection.hidden = railSources.length === 0;
   for (const source of railSources) {
     const row = el('button', 'rail-row' + (activeArchive === source.id ? ' active' : ''));
     row.type = 'button';
     row.appendChild(el('div', 'rail-title', source.source_account));
     row.appendChild(el('div', 'rail-meta',
       source.conversations + ' conversations · ' + (source.sealed ? 'sealed' : 'live')));
-    row.addEventListener('click', () => loadArchiveConversations(source));
+    row.addEventListener('click', () => { leaveGatewayInPlace(); loadArchiveConversations(source); });
     railArchives.appendChild(row);
   }
+  railGateway.classList.toggle('active', !about.hidden);
+  renderRailRecording();
+}
+// The writer's state at the foot of the rail: "recording" while rows
+// are written, the halted words when they are not. It opens Record.
+function renderRailRecording() {
+  if (!status) { railRecording.hidden = true; return; }
+  const halted = !!(status.audit && status.audit.writer_halted);
+  setText(railRecording, halted ? 'Audit writer halted' : 'recording');
+  railRecording.classList.toggle('halted', halted);
+  railRecording.title = (halted ? 'Audit writer halted' : 'Audit writer live') + ' · open Record';
+  railRecording.hidden = false;
 }
 
 // On the narrow layout the strip scrolls sideways; "you are here" has
@@ -2163,14 +2250,23 @@ function unknownNode(text) { return el('span', 'unknown', text || 'unknown'); }
 function valueOrUnknown(v, text) { return isSet(v) ? el('span', null, text) : unknownNode(); }
 
 let approvals = null;
+// Whether the status route has answered: "fetching" until it has, then
+// unknown if it never did. A page that cannot reach it never says
+// "fetching" for good.
+let statusState = 'fetching';
+function statusFailed() {
+  if (!status) statusState = 'failed';
+  if (!about.hidden) renderAbout();
+}
 async function loadStatus() {
   let snapshot;
   try {
     const res = await fetch('/api/status');
-    if (!res.ok) return;
+    if (!res.ok) { statusFailed(); return; }
     snapshot = await res.json();
-  } catch (e) { return; }
+  } catch (e) { statusFailed(); return; }
   status = snapshot;
+  statusState = 'loaded';
   const key = currentKey;
   try {
     const res = await fetch('/api/approvals?c=' + encodeURIComponent(key));
@@ -2201,6 +2297,7 @@ function renderStatus() {
   if (!status) return;
   renderBanners();
   renderStatusValues();
+  renderRailRecording();
   if (!about.hidden) renderAbout();
   if (!alarmsPanel.hidden) renderAlarms();
   if (status.audit && status.audit.writer_halted && !halted) setHalted();
@@ -2333,62 +2430,117 @@ function kvRow(grid, key, valueNode) {
   v.appendChild(valueNode);
   grid.appendChild(v);
 }
+// A section of the Gateway page: a heading and its rows.
+function gatewaySection(title) {
+  const section = el('section', 'gw-section');
+  section.appendChild(el('h2', null, title));
+  const grid = el('div', 'kv');
+  section.appendChild(grid);
+  about.appendChild(section);
+  return grid;
+}
+// The Gateway page: everything the About panel held, in four sections.
 function renderAbout() {
   clear(about);
+  const head = el('h1', null, 'Gateway');
+  if (!status) {
+    head.appendChild(pendingNode(statusState));
+    about.appendChild(head);
+    return;
+  }
   const gw = status.gateway || {};
-  const head = el('h2', null, 'About');
   head.appendChild(el('span', 'meta', 'wirken ' + (gw.version || '') + ' · loopback only'));
   about.appendChild(head);
-  const grid = el('div', 'kv');
   // Every value the strip may omit is named here, unknown included.
+  let grid = gatewaySection('Agent and limits');
   const agent = status.agent || {};
   if (agent.model) {
     const v = el('span', null, (agent.id || 'default') + ' · ' + agent.model);
     if (agent.source) v.appendChild(el('span', 'hedge', ' · from ' + agent.source));
-    kvRow(grid, 'agent', v);
+    kvRow(grid, 'Agent', v);
   } else {
     const v = el('span', null, (agent.id || 'default') + ' · model ');
     v.appendChild(unknownNode());
-    kvRow(grid, 'agent', v);
+    kvRow(grid, 'Agent', v);
   }
   const budget = status.budget || {};
   if (budget.mode === 'off') {
-    kvRow(grid, 'budget', el('span', null, 'off'));
+    kvRow(grid, 'Budget', el('span', null, 'off'));
   } else if (budget.mode && (isSet(budget.ceiling_usd_micros) || isSet(budget.ceiling_model_seconds))) {
     const ceilings = [];
     if (isSet(budget.ceiling_usd_micros)) ceilings.push(usd(budget.ceiling_usd_micros));
     if (isSet(budget.ceiling_model_seconds)) ceilings.push(budget.ceiling_model_seconds + ' s model time');
-    kvRow(grid, 'budget', el('span', null, ceilings.join(' + ') + ' / ' + budget.window + ' · agent, all channels'));
+    kvRow(grid, 'Budget', el('span', null, ceilings.join(' + ') + ' / ' + budget.window + ' · agent, all channels'));
+    if (isSet(budget.ceiling_usd_micros)) {
+      kvRow(grid, 'Left', isSet(budget.remaining_usd_micros)
+        ? el('span', null, usd(budget.remaining_usd_micros) + ' left ' + (budget.window === 'day' ? 'today' : 'this ' + budget.window))
+        : unknownNode());
+    }
   } else {
-    kvRow(grid, 'budget', unknownNode());
+    kvRow(grid, 'Budget', unknownNode());
   }
   const sandbox = status.sandbox || {};
   if (sandbox.mode) {
     const v = el('span', null, sandbox.mode + (sandbox.runtime ? ' · ' + sandbox.runtime : '') + ' · configured, reachability ');
     v.appendChild(unknownNode());
-    kvRow(grid, 'sandbox', v);
+    kvRow(grid, 'Sandbox', v);
   } else {
-    kvRow(grid, 'sandbox', unknownNode());
-  }
-  const adapters = Array.isArray(status.adapters) ? status.adapters : [];
-  if (adapters.length) {
-    const v = el('span');
-    for (const a of adapters) {
-      const row = el('span', 'row', a.channel + ' ');
-      row.appendChild(el('code', null, a.pubkey_fingerprint || ''));
-      row.appendChild(document.createTextNode(' · ' + (a.state || (a.connected ? 'connected' : 'not connected'))));
-      v.appendChild(row);
-    }
-    kvRow(grid, 'adapters', v);
-  } else {
-    kvRow(grid, 'adapters', el('span', null, 'none registered'));
+    kvRow(grid, 'Sandbox', unknownNode());
   }
   const egress = status.egress || {};
-  kvRow(grid, 'egress', egress.mode
+  kvRow(grid, 'Network', egress.mode
     ? el('span', null, egress.mode === 'none' ? 'none' : egress.mode + (egress.domains && egress.domains.length ? ' · ' + egress.domains.join(', ') : ''))
     : unknownNode());
+
+  // Each channel names the agent its messages go to.
+  grid = gatewaySection('Channels');
+  kvRow(grid, 'webchat', el('span', null, 'routes to ' + AGENT_ID + ' · this page'));
+  const adapters = Array.isArray(status.adapters) ? status.adapters : [];
+  if (adapters.length) {
+    for (const a of adapters) {
+      const v = el('span', null, 'routes to ');
+      v.appendChild(a.routes_to ? el('span', null, a.routes_to) : unknownNode());
+      v.appendChild(document.createTextNode(' · ' + (a.state || (a.connected ? 'connected' : 'not connected')) + ' · key '));
+      v.appendChild(el('code', null, a.pubkey_fingerprint || ''));
+      kvRow(grid, a.channel, v);
+    }
+  } else {
+    kvRow(grid, 'Adapters', el('span', null, 'none registered'));
+  }
+
+  grid = gatewaySection('What agents can use');
   renderCapabilityRows(grid);
+  const root = (status.posture || {}).skill_registry_root || {};
+  if (root.state === 'pinned') {
+    kvRow(grid, 'Skill root', el('span', null, 'pinned · skills load only under a signer it delegated'));
+  } else if (root.state === 'compiled') {
+    kvRow(grid, 'Skill root', el('span', null, 'project root · skills load only under a signer it delegated'));
+  } else if (root.state === 'absent') {
+    kvRow(grid, 'Skill root', el('span', null, 'none · skills load on their own signature'));
+  } else if (root.state === 'unusable') {
+    const v = el('span', null, 'unusable · ');
+    v.appendChild(el('code', null, root.file || ''));
+    v.appendChild(document.createTextNode(' ' + (root.error || '') + ' · every skill is refused'));
+    kvRow(grid, 'Skill root', v);
+  } else {
+    kvRow(grid, 'Skill root', unknownNode());
+  }
+  const org = status.org || {};
+  if (org.configured) {
+    const v = el('span', null, 'verifies against ');
+    v.appendChild(org.pubkey_fingerprint ? el('code', null, org.pubkey_fingerprint) : unknownNode('no key pinned'));
+    v.appendChild(document.createTextNode(' · ' + (org.applied || 'unknown')));
+    kvRow(grid, 'Org config', v);
+  } else {
+    kvRow(grid, 'Org config', el('span', null, 'not configured'));
+  }
   renderVaultRows(grid);
+
+  grid = gatewaySection('Record');
+  kvRow(grid, 'Writer', writerNode());
+  const audit = status.audit || {};
+  kvRow(grid, 'Signing key', audit.signing_pubkey_fingerprint ? el('code', null, audit.signing_pubkey_fingerprint) : unknownNode('none'));
+  kvRow(grid, 'Sessions', valueOrUnknown(audit.sessions_total, audit.sessions_total + ' sessions'));
   const siem = status.siem || {};
   if (siem.configured) {
     // The target only: where it ships to is an endpoint, and endpoints
@@ -2399,40 +2551,8 @@ function renderAbout() {
   } else {
     kvRow(grid, 'SIEM', el('span', null, 'not configured'));
   }
-  const root = (status.posture || {}).skill_registry_root || {};
-  if (root.state === 'pinned') {
-    kvRow(grid, 'skill root', el('span', null, 'pinned · skills load only under a signer it delegated'));
-  } else if (root.state === 'compiled') {
-    kvRow(grid, 'skill root', el('span', null, 'project root · skills load only under a signer it delegated'));
-  } else if (root.state === 'absent') {
-    kvRow(grid, 'skill root', el('span', null, 'none · skills load on their own signature'));
-  } else if (root.state === 'unusable') {
-    const v = el('span', null, 'unusable · ');
-    v.appendChild(el('code', null, root.file || ''));
-    v.appendChild(document.createTextNode(' ' + (root.error || '') + ' · every skill is refused'));
-    kvRow(grid, 'skill root', v);
-  } else {
-    kvRow(grid, 'skill root', unknownNode());
-  }
-  const org = status.org || {};
-  if (org.configured) {
-    const v = el('span', null, 'verifies against ');
-    v.appendChild(org.pubkey_fingerprint ? el('code', null, org.pubkey_fingerprint) : unknownNode('no key pinned'));
-    v.appendChild(document.createTextNode(' · ' + (org.applied || 'unknown')));
-    kvRow(grid, 'org config', v);
-  } else {
-    kvRow(grid, 'org config', el('span', null, 'not configured'));
-  }
-  const audit = status.audit || {};
-  const av = el('span', null, 'signing key ');
-  av.appendChild(audit.signing_pubkey_fingerprint ? el('code', null, audit.signing_pubkey_fingerprint) : unknownNode('none'));
-  av.appendChild(document.createTextNode(' · '));
-  av.appendChild(valueOrUnknown(audit.sessions_total, audit.sessions_total + ' sessions'));
-  av.appendChild(document.createTextNode(' · '));
-  av.appendChild(Array.isArray(audit.alarms) ? el('span', null, audit.alarms.length + ' alarms on disk') : unknownNode());
-  kvRow(grid, 'audit', av);
-  kvRow(grid, 'threats', el('span', null, 'scanned on inbound messages'));
-  about.appendChild(grid);
+  kvRow(grid, 'Threats', el('span', null, 'scanned on inbound messages'));
+  grid.parentNode.appendChild(renderVerifyBox());
   about.appendChild(el('div', 'foot', 'Dotted underline = the gateway does not know. Named here, omitted from the default screen. Solid underline = opens here.'));
 }
 // Capabilities and the vault are fetched when About opens, never on
@@ -2511,9 +2631,9 @@ function countWord(v) {
 }
 function renderCapabilityRows(grid) {
   if (capabilitiesState !== 'loaded') {
-    kvRow(grid, 'tools', pendingNode(capabilitiesState));
-    kvRow(grid, 'grants', pendingNode(capabilitiesState));
-    kvRow(grid, 'skills', pendingNode(capabilitiesState));
+    kvRow(grid, 'Tools', pendingNode(capabilitiesState));
+    kvRow(grid, 'Grants', pendingNode(capabilitiesState));
+    kvRow(grid, 'Skills', pendingNode(capabilitiesState));
     return;
   }
   const c = capabilities;
@@ -2531,9 +2651,9 @@ function renderCapabilityRows(grid) {
       capRow(list, t.name, right, t.tier_rule);
     }
     const summary = el('span', null, c.tools.length + ' offered' + (byArg ? ' · ' + byArg + ' decided per call' : ''));
-    kvRow(grid, 'tools', disclosure(summary, list));
+    kvRow(grid, 'Tools', disclosure(summary, list));
   } else {
-    kvRow(grid, 'tools', busyOrUnknown(c));
+    kvRow(grid, 'Tools', busyOrUnknown(c));
   }
   if (Array.isArray(c.grants)) {
     if (c.grants.length) {
@@ -2541,12 +2661,12 @@ function renderCapabilityRows(grid) {
       for (const g of c.grants) {
         capRow(list, g.action_key, 'until ' + ymdhm(g.expires_at), 'by ' + (g.approved_by || 'unknown') + ' · ' + ymdhm(g.approved_at));
       }
-      kvRow(grid, 'grants', disclosure(el('span', null, c.grants.length + ' live'), list));
+      kvRow(grid, 'Grants', disclosure(el('span', null, c.grants.length + ' live'), list));
     } else {
-      kvRow(grid, 'grants', el('span', null, 'none live'));
+      kvRow(grid, 'Grants', el('span', null, 'none live'));
     }
   } else {
-    kvRow(grid, 'grants', unknownNode());
+    kvRow(grid, 'Grants', unknownNode());
   }
   if (Array.isArray(c.skills)) {
     if (c.skills.length) {
@@ -2561,18 +2681,18 @@ function renderCapabilityRows(grid) {
         const hedge = 'tools ' + countWord(p.tools) + ' · egress ' + (eg.mode || 'unknown') + ' · credentials ' + countWord(p.credentials) + (s.model_invocable === false ? ' · not model-invocable' : '');
         capRow(list, s.name, right, hedge);
       }
-      kvRow(grid, 'skills', disclosure(el('span', null, c.skills.length + ' loaded'), list));
+      kvRow(grid, 'Skills', disclosure(el('span', null, c.skills.length + ' loaded'), list));
     } else {
-      kvRow(grid, 'skills', el('span', null, 'none loaded'));
+      kvRow(grid, 'Skills', el('span', null, 'none loaded'));
     }
   } else {
-    kvRow(grid, 'skills', busyOrUnknown(c));
+    kvRow(grid, 'Skills', busyOrUnknown(c));
   }
 }
 function renderVaultRows(grid) {
   if (vaultState !== 'loaded') {
-    kvRow(grid, 'vault', pendingNode(vaultState));
-    kvRow(grid, 'connectors', pendingNode(vaultState));
+    kvRow(grid, 'Vault', pendingNode(vaultState));
+    kvRow(grid, 'Connectors', pendingNode(vaultState));
     return;
   }
   const v = vault;
@@ -2583,12 +2703,12 @@ function renderVaultRows(grid) {
       for (const c of v.credentials) capRow(list, c.name, '');
       const summary = el('span', null, v.credentials.length + ' credentials · dates ');
       summary.appendChild(unknownNode());
-      kvRow(grid, 'vault', disclosure(summary, list));
+      kvRow(grid, 'Vault', disclosure(summary, list));
     } else {
-      kvRow(grid, 'vault', el('span', null, 'none stored'));
+      kvRow(grid, 'Vault', el('span', null, 'none stored'));
     }
   } else {
-    kvRow(grid, 'vault', unknownNode());
+    kvRow(grid, 'Vault', unknownNode());
   }
   if (Array.isArray(v.connectors)) {
     if (v.connectors.length) {
@@ -2606,27 +2726,52 @@ function renderVaultRows(grid) {
         if (Array.isArray(c.credentials) && c.credentials.length) parts.push('uses ' + c.credentials.join(', '));
         capRow(list, c.name, right, parts.join(' · '));
       }
-      kvRow(grid, 'connectors', disclosure(el('span', null, v.connectors.length + ' MCP'), list));
+      kvRow(grid, 'Connectors', disclosure(el('span', null, v.connectors.length + ' MCP'), list));
     } else {
-      kvRow(grid, 'connectors', el('span', null, 'none configured'));
+      kvRow(grid, 'Connectors', el('span', null, 'none configured'));
     }
   } else {
-    kvRow(grid, 'connectors', unknownNode());
+    kvRow(grid, 'Connectors', unknownNode());
   }
 }
+// The Gateway page takes the place of the chat; the chat stays as it
+// was underneath, a turn in flight included, and comes back unchanged.
 function setAboutOpen(open) {
-  if (open && !status) return;
   if (open) { record.hidden = true; alarmsPanel.hidden = true; }
   about.hidden = !open;
+  chatView.hidden = open;
   wordmark.setAttribute('aria-expanded', open ? 'true' : 'false');
+  renderRail();
   // The fetch is started first so the first draw says "fetching", not
   // unknown, for the rows it is about to fill.
   if (open) { loadAboutExtras(); renderAbout(); }
 }
-wordmark.addEventListener('click', () => setAboutOpen(about.hidden));
+// Back to the chat from the Gateway page without a reload: the hash is
+// put back in place, so no hashchange runs a switch.
+function leaveGatewayInPlace() {
+  if (about.hidden) return;
+  history.replaceState(null, '', '#c=' + currentKey);
+  setAboutOpen(false);
+}
+function openGateway() { location.hash = 'gateway'; }
+function leaveGateway() { location.hash = 'c=' + currentKey; }
+// The hash names the page: #gateway, or a conversation by its key.
+function routeFromHash() {
+  if (location.hash === '#gateway') { setAboutOpen(true); return; }
+  const key = conversationFromHash() || LEGACY_CONVERSATION;
+  if (!about.hidden) {
+    setAboutOpen(false);
+    if (key === currentKey) return;
+  }
+  switchTo(key);
+}
+wordmark.addEventListener('click', () => (about.hidden ? openGateway() : leaveGateway()));
+railGateway.addEventListener('click', openGateway);
+railRecording.addEventListener('click', () => setRecordOpen(record.hidden));
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (!about.hidden) { setAboutOpen(false); wordmark.focus(); }
+  // Escape leaves the Gateway page, as it closed the About panel.
+  if (!about.hidden) { leaveGateway(); wordmark.focus(); }
   if (!record.hidden) setRecordOpen(false);
   if (!alarmsPanel.hidden) setAlarmsOpen(false);
 });
@@ -2634,8 +2779,7 @@ document.addEventListener('click', (e) => {
   // A click whose target was re-rendered away mid-click (the verify
   // button replaces its box) is not a click outside.
   if (!e.target.isConnected) return;
-  if (!about.hidden && !about.contains(e.target) && !wordmark.contains(e.target)) setAboutOpen(false);
-  if (!record.hidden && !record.contains(e.target) && !(e.target.closest && e.target.closest('.writer-dot'))) setRecordOpen(false);
+  if (!record.hidden && !record.contains(e.target) && !(e.target.closest && e.target.closest('.writer-dot, #rail-recording'))) setRecordOpen(false);
   if (!alarmsPanel.hidden && !alarmsPanel.contains(e.target) && !(e.target.closest && e.target.closest('.alarm-chip'))) setAlarmsOpen(false);
 });
 
@@ -2654,12 +2798,13 @@ input.addEventListener('input', () => {
 // card: the card's command joins from a call row, and that row has to
 // be on screen before the join looks for it.
 currentKey = conversationFromHash() || LEGACY_CONVERSATION;
-window.addEventListener('hashchange', () => switchTo(conversationFromHash() || LEGACY_CONVERSATION));
+window.addEventListener('hashchange', routeFromHash);
 railNew.addEventListener('click', startDraft);
 loadTranscript(currentLogId()).then(() => {
   loadStatus();
   setInterval(loadStatus, STATUS_POLL_MS);
 });
+if (location.hash === '#gateway') setAboutOpen(true);
 input.focus();
 </script>
 </body>
@@ -6671,9 +6816,15 @@ mod tests {
             snap["audit"]["alarms"].is_null(),
             "an unreadable log is unknown"
         );
-        assert!(page_script().contains(
-            "Array.isArray(audit.alarms) ? el('span', null, audit.alarms.length + ' alarms on disk') : unknownNode()"
-        ));
+        let writer = page_script()
+            .split_once("function writerNode() {")
+            .expect("one writer line")
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(writer.contains("if (Array.isArray(audit.alarms)) {"));
+        assert!(writer.contains("w.appendChild(document.createTextNode(' · alarms on disk '));\n    w.appendChild(unknownNode());"));
     }
 
     #[test]
@@ -6834,15 +6985,20 @@ mod tests {
             .0;
         assert!(panel.contains("unknownNode("), "the panel names unknowns");
         for row in [
-            "'agent'",
-            "'budget'",
-            "'sandbox'",
-            "'egress'",
-            "'adapters'",
+            "'Agent'",
+            "'Budget'",
+            "'Left'",
+            "'Sandbox'",
+            "'Network'",
+            "'webchat'",
+            "'Adapters'",
+            "'Skill root'",
+            "'Org config'",
+            "'Writer'",
+            "'Signing key'",
+            "'Sessions'",
             "'SIEM'",
-            "'org config'",
-            "'audit'",
-            "'threats'",
+            "'Threats'",
         ] {
             assert!(
                 panel.contains(&format!("kvRow(grid, {row}")),
@@ -6858,7 +7014,7 @@ mod tests {
         assert!(
             panel.contains("renderCapabilityRows(grid)") && panel.contains("renderVaultRows(grid)")
         );
-        for row in ["'tools'", "'grants'", "'skills'", "'vault'", "'connectors'"] {
+        for row in ["'Tools'", "'Grants'", "'Skills'", "'Vault'", "'Connectors'"] {
             assert!(
                 script.contains(&format!("kvRow(grid, {row}, pendingNode(")),
                 "{row} is named unknown when its route does not answer"
@@ -7734,14 +7890,17 @@ mod tests {
     #[test]
     fn a_broken_verify_is_carried_on_the_writer_line() {
         let script = page_script();
-        let panel = script
-            .split_once("function renderRecord() {")
+        let writer = script
+            .split_once("function writerNode() {")
             .unwrap()
             .1
             .split_once("\n}")
             .unwrap()
             .0;
-        assert!(panel.contains("if (lastVerifyBroken()) w.appendChild(document.createTextNode(' · last verify found a break'));"));
+        assert!(writer.contains("if (lastVerifyBroken()) w.appendChild(document.createTextNode(' · last verify found a break'));"));
+        // The Record panel and the Gateway page draw the one line.
+        assert!(script.contains("kvRow(grid, 'writer', writerNode());"));
+        assert!(script.contains("kvRow(grid, 'Writer', writerNode());"));
         let refresh = script
             .split_once("function refreshVerifyBox() {")
             .unwrap()
@@ -8813,13 +8972,114 @@ mod tests {
         ));
     }
 
-    /// The rail exists when there is more than one destination: a
-    /// second conversation, a draft, or an archive. One conversation
-    /// and nothing else is the default screen.
+    /// The Gateway page is the About panel as a page at #gateway: it
+    /// takes the chat's place and gives it back unchanged, Escape leaves
+    /// it, its heading carries the version, each channel names the agent
+    /// it routes to, and a status route that never answers is unknown.
     #[test]
-    fn the_rail_appears_only_with_a_second_destination() {
+    fn the_gateway_page_is_the_about_panel_at_its_own_hash() {
         let script = page_script();
-        assert!(script.contains("rail.hidden = entries.length + railSources.length < 2;"));
+        assert!(HTML.contains(
+            r#"<section id="about" class="gateway-page" aria-label="Gateway" hidden></section>"#
+        ));
+        assert!(!HTML.contains(r#"class="popover" role="dialog" aria-label="About this gateway""#));
+        let route = script
+            .split_once("function routeFromHash() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            route.contains("if (location.hash === '#gateway') { setAboutOpen(true); return; }")
+        );
+        assert!(
+            route.contains("setAboutOpen(false);\n    if (key === currentKey) return;"),
+            "back to the same chat is no switch: a turn in flight keeps its stream"
+        );
+        assert!(script.contains("window.addEventListener('hashchange', routeFromHash);"));
+        assert!(script.contains("chatView.hidden = open;"));
+        assert!(script.contains("if (!about.hidden) { leaveGateway(); wordmark.focus(); }"));
+        assert!(script.contains("history.replaceState(null, '', '#c=' + currentKey);"));
+        let page = script
+            .split_once("function renderAbout() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(page.contains("head.appendChild(el('span', 'meta', 'wirken ' + (gw.version || '') + ' · loopback only'));"));
+        assert!(page.contains(
+            "v.appendChild(a.routes_to ? el('span', null, a.routes_to) : unknownNode());"
+        ));
+        assert!(page.contains(
+            "kvRow(grid, 'webchat', el('span', null, 'routes to ' + AGENT_ID + ' · this page'));"
+        ));
+        assert!(page.contains("ceilings.push(budget.ceiling_model_seconds + ' s model time');"));
+        assert!(page.contains("grid.parentNode.appendChild(renderVerifyBox());"));
+        assert!(page.contains("head.appendChild(pendingNode(statusState));"));
+        for section in [
+            "'Agent and limits'",
+            "'Channels'",
+            "'What agents can use'",
+            "'Record'",
+        ] {
+            assert!(
+                page.contains(&format!("gatewaySection({section})")),
+                "{section}"
+            );
+        }
+        assert!(script.contains("if (!res.ok) { statusFailed(); return; }"));
+        // Only the hash opens or leaves the page: a popover does not.
+        let popovers = script
+            .split_once("function setAlarmsOpen(open) {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!popovers.contains("setAboutOpen("), "{popovers}");
+        assert_eq!(
+            script.matches("setAboutOpen(false)").count(),
+            2,
+            "routeFromHash and leaveGatewayInPlace close the page, nothing else"
+        );
+    }
+
+    /// The rail is always present: "+ new" at its top, Chats, Archives
+    /// when there are any, the Gateway row and the writer's state at its
+    /// foot. Past conversations sit under one "earlier" divider.
+    #[test]
+    fn the_rail_is_always_present() {
+        let script = page_script();
+        assert!(HTML.contains(r#"<nav id="rail" aria-label="Chats, archives and the gateway">"#));
+        assert!(!script.contains("rail.hidden ="), "nothing hides the rail");
+        assert!(HTML.contains(r#"<div class="rail-top"><button id="rail-new""#));
+        assert!(HTML.contains(r#"<div class="rail-label">Chats</div>"#));
+        assert!(HTML.contains(r#"<button id="rail-gateway" class="rail-row rail-link" type="button"><div class="rail-title">Gateway</div></button>"#));
+        assert!(script.contains("railArchivesSection.hidden = railSources.length === 0;"));
+        let rail = script
+            .split_once("function renderRail() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            rail.contains("railConversations.appendChild(el('div', 'rail-divider', 'earlier'));")
+        );
+        assert!(rail.contains("else if (e.past) meta = e.last ? sinceWords(e.last) : '';"));
+        let recording = script
+            .split_once("function renderRailRecording() {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            recording
+                .contains("setText(railRecording, halted ? 'Audit writer halted' : 'recording');")
+        );
         let entries = script
             .split_once("function railEntries() {")
             .expect("rail entries")
@@ -8980,7 +9240,9 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
-        assert!(rail.contains("'○ awaiting you · ' + askedWords(pending.get(e.key))"));
+        assert!(
+            rail.contains("else if (pending.has(e.key)) meta = askingWords(pending.get(e.key));")
+        );
         assert!(
             !rail.contains("/api/approvals/"),
             "the rail decides nothing"
@@ -9005,7 +9267,7 @@ mod tests {
             "'titles are each conversation\\'s first message · every conversation on the record is listed'"
         ));
         assert!(
-            script.contains("else if (e.past) meta = e.last ? sinceWords(e.last) : 'earlier';")
+            script.contains("railConversations.appendChild(el('div', 'rail-divider', 'earlier'));")
         );
         assert_eq!(
             script
@@ -9053,8 +9315,9 @@ mod tests {
 
     /// Five layout properties: separators are
     /// measured after layout so a wrapped row never starts with one;
-    /// the card and the rail tick one request's age from one anchor
-    /// set from the gateway's age; text held in a locked composer is
+    /// the card ticks a request's age from one anchor set from the
+    /// gateway's age, and the rail counts down from the gate's deadline;
+    /// text held in a locked composer is
     /// named as held and not sent; the mobile strip fades where more
     /// tabs lie past its edge; the label and "+ new" stay put while the
     /// tabs scroll.
@@ -9080,21 +9343,21 @@ mod tests {
             "the card's anchor"
         );
         assert!(
-            script.contains("pending.set(k, askedAtFor(m.request_id, m.age_seconds));"),
-            "the rail's anchor is the same"
+            script.contains("pending.set(k, deadlineFor(m.request_id, m.remaining_seconds));"),
+            "the rail counts down from the gate's deadline"
         );
         assert!(script.contains(
-            "askedAtFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.age_seconds)"
+            "deadlineFor('elsewhere:' + e.conversation + ':' + e.requested_at, e.remaining_seconds)"
         ));
         assert_eq!(
             script.matches("function askedWords(askedAt) {").count(),
             1,
             "one formatter"
         );
-        assert!(
-            script.contains("setText(age, askedWords(askedAt));")
-                && script.contains("'○ awaiting you · ' + askedWords(pending.get(e.key))")
-        );
+        assert!(script.contains("setText(age, askedWords(askedAt));"));
+        assert!(script.contains(
+            "setText(meta, askingWords(Number(row.dataset.deadline)) + (row.dataset.suffix || ''));"
+        ));
         assert!(
             script.contains("railTicker = setInterval(tickRail, 1000);"),
             "the rail ticks with the card"

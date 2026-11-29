@@ -64,6 +64,18 @@ tagged.
   its channel's messages go to: the channel's binding, else `default`
   (`an_adapter_row_names_the_agent_its_channel_routes_to`).
 
+### Changed
+
+- WebChat's rail is always present: "+ new" at its top, Chats, Archives when
+  there are any, and the Gateway row and the writer's state at its foot. A chat
+  row keeps its count, age, " · turn open" and " · resumed"; a chat holding an
+  approval reads "asking" with the time left from the gate's deadline; past
+  chats sit under an "earlier" divider (`the_rail_is_always_present`).
+- The About panel is the Gateway page at `#gateway`, in four sections, with
+  each channel naming the agent it routes to. Escape leaves it, and the chat
+  underneath, a turn in flight included, comes back unchanged
+  (`the_gateway_page_is_the_about_panel_at_its_own_hash`).
+
 ### Fixed
 
 - `wirken approvers set-chat signal <number> --uuid <aci>` names the same
