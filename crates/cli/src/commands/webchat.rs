@@ -31,9 +31,9 @@ use wirken_vault::CredentialStore;
 /// somehow bypassed (defence in depth).
 const WEBCHAT_MAX_POSTS_PER_MIN: u32 = 60;
 
-/// The one webchat conversation. `POST /api/chat` always wakes agent
-/// `default` on channel `webchat` with this conversation id; the page
-/// restores it on load. Multi-conversation is its own slice.
+/// The legacy webchat conversation. `POST /api/chat` always wakes
+/// agent `default` on channel `webchat`; a request that names no
+/// conversation, or a page opened with no `#c=` key, uses this one.
 const WEBCHAT_CONVERSATION: &str = "webchat-default";
 
 /// The error the chat route answers with when the conversation already
