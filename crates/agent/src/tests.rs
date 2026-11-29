@@ -20063,3 +20063,337 @@ mod compaction_fence_from_outside {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A chat's turn can be ended from its surface. The agent is not stopped,
+// the turn's open calls are closed, and a TurnCancelled row follows them
+// on the chat's own lane. An exec the turn was in the middle of does not
+// outlive it.
+// ---------------------------------------------------------------------------
+mod chat_cancel {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+
+    use super::approved_unknown_tool::stub;
+    use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
+    use crate::error::AgentError;
+    use crate::llm::LlmConfig;
+    use crate::runtime::PARTIAL_RESULT_LOST_SENTINEL;
+    use crate::stop::{TurnCancel, cancel_session_turns, until_stopped};
+
+    struct Unanswered(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl ApprovalGate for Unanswered {
+        async fn request_approval(
+            &self,
+            _ctx: &crate::error::PermissionDenialContext,
+        ) -> ApprovalOutcome {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+
+        fn source(&self) -> wirken_audit::ApprovalSource {
+            wirken_audit::ApprovalSource::Cli
+        }
+    }
+
+    fn cancel(by: &str, denied: u32) -> TurnCancel {
+        TurnCancel {
+            cancelled_by: by.into(),
+            approvals_denied: denied,
+        }
+    }
+
+    /// A turn held open until the sender is used.
+    fn held(
+        agent: &str,
+        session: &str,
+    ) -> (
+        tokio::task::JoinHandle<Result<&'static str, AgentError>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let turn = tokio::spawn(until_stopped(
+            Some(agent.into()),
+            Some(session.into()),
+            async move {
+                let _ = rx.await;
+                Ok::<_, AgentError>("finished")
+            },
+        ));
+        (turn, tx)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_that_session_and_its_sub_lanes_and_no_other() {
+        let (root, root_release) = held("cc-a", "cc-a/webchat/c-1");
+        let (sub, sub_release) = held("cc-a", "cc-a/webchat/c-1#sub-0");
+        let (nested, nested_release) = held("cc-child", "cc-a/webchat/c-1#sub-0#sub-1");
+        let (other, other_release) = held("cc-a", "cc-a/webchat/c-2");
+        let (other_agent, other_agent_release) = held("cc-b", "cc-b/webchat/c-1");
+        tokio::task::yield_now().await;
+
+        let mut ended = 0;
+        while ended == 0 {
+            tokio::task::yield_now().await;
+            ended = cancel_session_turns("cc-a", "cc-a/webchat/c-1", cancel("webchat:tab", 2));
+        }
+        assert_eq!(ended, 3, "the root, its lane and the lane's lane");
+        for turn in [root, sub, nested] {
+            match turn.await.unwrap() {
+                Err(AgentError::TurnCancelled {
+                    cancelled_by,
+                    approvals_denied,
+                }) => {
+                    assert_eq!(cancelled_by, "webchat:tab");
+                    assert_eq!(approvals_denied, 2);
+                }
+                other => panic!("expected TurnCancelled, got {other:?}"),
+            }
+        }
+        other_release.send(()).unwrap();
+        other_agent_release.send(()).unwrap();
+        assert_eq!(other.await.unwrap().unwrap(), "finished");
+        assert_eq!(other_agent.await.unwrap().unwrap(), "finished");
+        drop((root_release, sub_release, nested_release));
+
+        assert_eq!(
+            cancel_session_turns("cc-a", "cc-a/webchat/c-1", cancel("webchat:tab", 0)),
+            0,
+            "nothing is listening once the turns have ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_still_ends_as_stopped_and_a_later_turn_runs() {
+        let (turn, release) = held("cc-c", "cc-c/webchat/c-1");
+        tokio::task::yield_now().await;
+        crate::stop::cancel_turns("cc-c");
+        assert!(matches!(
+            turn.await.unwrap(),
+            Err(AgentError::AgentStopped { .. })
+        ));
+        drop(release);
+
+        let (next, release) = held("cc-c", "cc-c/webchat/c-1");
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+        assert_eq!(next.await.unwrap().unwrap(), "finished");
+    }
+
+    #[tokio::test]
+    async fn the_row_follows_the_partial_results_on_the_chats_own_lane() {
+        let (base_url, _server) = stub(vec![serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_held",
+                "type": "function",
+                "function": {"name": "vault_dump_all", "arguments": "{}"},
+            }],
+        })])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let session = "chat-cancel/webchat/c-1".to_string();
+        let mut agent = crate::runtime::Agent::new(
+            session.clone(),
+            tmp.path().to_path_buf(),
+            LlmConfig {
+                provider: "custom".into(),
+                model: "stub".into(),
+                base_url,
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            crate::tests::test_permissions(),
+        )
+        .unwrap();
+        agent.set_agent_id("chat-cancel");
+        let asked = Arc::new(tokio::sync::Notify::new());
+        agent.set_approval_gate(Arc::new(Unanswered(asked.clone())));
+
+        let (turn, ()) = tokio::join!(agent.process_message("dump it", "m-1".into()), async {
+            asked.notified().await;
+            assert_eq!(
+                cancel_session_turns("chat-cancel", &session, cancel("webchat:tab", 1)),
+                1
+            );
+        });
+        assert!(
+            matches!(
+                turn.err(),
+                Some(AgentError::TurnCancelled { ref cancelled_by, approvals_denied: 1 })
+                    if cancelled_by == "webchat:tab"
+            ),
+            "the turn ends as cancelled, not stopped"
+        );
+
+        let events: Vec<SessionEvent> = log
+            .get_since(&log.handle_for(SessionId::new(session)), 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        let lost = events
+            .iter()
+            .position(|e| {
+                matches!(e, SessionEvent::ToolResult { call_id, output, success: false, .. }
+                    if call_id == "call_held" && output.starts_with(PARTIAL_RESULT_LOST_SENTINEL))
+            })
+            .expect("the cut-off call's result is on the chain");
+        let rows: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e, SessionEvent::TurnCancelled { cancelled_by, approvals_denied: 1 }
+                    if cancelled_by == "webchat:tab")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rows.len(), 1, "one row: {events:?}");
+        assert!(lost < rows[0], "the row follows the result: {events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::AgentStopped { .. })),
+            "a cancel is not a stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_in_a_host_exec_kills_its_process_group() {
+        use crate::sandbox::{SandboxConfig, SandboxMode};
+        use crate::tool::{ToolConfig, ToolRegistry};
+        let tmp = TempDir::new().unwrap();
+        let tools = ToolRegistry::new(
+            tmp.path().to_path_buf(),
+            ToolConfig {
+                sandbox: SandboxConfig {
+                    mode: SandboxMode::Off,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let beat = tmp.path().join("beat");
+        let command = "( while :; do date +%s%N > beat; sleep 0.1; done ) & wait";
+        let args = serde_json::json!({ "command": command }).to_string();
+        let session = "cancel-host/webchat/c-1";
+        let run = tokio::spawn(async move {
+            until_stopped(Some("cancel-host".into()), Some(session.into()), async {
+                tools.execute("exec", &args).await.map(|r| r.output)
+            })
+            .await
+        });
+        for _ in 0..200 {
+            if beat.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(beat.exists(), "the command never started");
+        assert_eq!(
+            cancel_session_turns("cancel-host", session, cancel("webchat:tab", 0)),
+            1
+        );
+        assert!(matches!(
+            run.await.unwrap(),
+            Err(AgentError::TurnCancelled { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = std::fs::read_to_string(&beat).unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            before,
+            std::fs::read_to_string(&beat).unwrap(),
+            "the process group outlived the cancel"
+        );
+    }
+
+    /// Needs a Docker daemon and `debian:bookworm-slim`; skips, like the
+    /// other container tests, where either is missing.
+    #[tokio::test]
+    async fn a_cancel_in_a_container_exec_removes_the_container() {
+        use crate::sandbox::{
+            DockerSandbox, LABEL_INSTANCE, SandboxConfig, SandboxMode, detect_image,
+            detect_runtime, drain_cleanups,
+        };
+        if detect_runtime().await.is_none() {
+            eprintln!("skipping: Docker is not available on this host");
+            return;
+        }
+        if !detect_image("debian:bookworm-slim").await {
+            eprintln!("skipping: debian:bookworm-slim is not pulled on this host");
+            return;
+        }
+        let instance = format!("cancel-test-{}", std::process::id());
+        let sandbox = DockerSandbox::new(SandboxConfig {
+            mode: SandboxMode::ExecOnly,
+            image: "debian:bookworm-slim".into(),
+            instance: instance.clone(),
+            ..Default::default()
+        })
+        .expect("sandbox");
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().to_path_buf();
+        let session = "cancel-box/webchat/c-1";
+        let run = tokio::spawn(async move {
+            until_stopped(Some("cancel-box".into()), Some(session.into()), async {
+                sandbox
+                    .exec("sleep 300", &workspace, None)
+                    .await
+                    .map(|r| r.output)
+            })
+            .await
+        });
+
+        let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+        let count = || async {
+            docker
+                .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                    all: true,
+                    filters: Some(std::collections::HashMap::from([(
+                        "label".to_string(),
+                        vec![format!("{LABEL_INSTANCE}={instance}")],
+                    )])),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .len()
+        };
+        let mut running = 0;
+        for _ in 0..200 {
+            running = count().await;
+            if running > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(running, 1, "the exec container never appeared");
+        assert_eq!(
+            cancel_session_turns("cancel-box", session, cancel("webchat:tab", 0)),
+            1
+        );
+        assert!(matches!(
+            run.await.unwrap(),
+            Err(AgentError::TurnCancelled { .. })
+        ));
+        drain_cleanups().await;
+        assert_eq!(count().await, 0, "the cancel left the container behind");
+    }
+}

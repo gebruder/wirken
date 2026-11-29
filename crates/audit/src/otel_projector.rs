@@ -561,6 +561,8 @@ impl OtelProjector {
             SessionEvent::OperatorCommandRefused { .. } => Vec::new(),
             SessionEvent::SessionLivenessUnavailable { .. } => Vec::new(),
             SessionEvent::AgentStopped { .. } => Vec::new(),
+            // The run's span closes with the run.
+            SessionEvent::TurnCancelled { .. } => Vec::new(),
             SessionEvent::AgentResumed { .. } => Vec::new(),
             // The verdict lands on the tool result the tool span already
             // times.

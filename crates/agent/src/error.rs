@@ -77,6 +77,14 @@ pub enum AgentError {
     #[error("agent '{agent_id}' is stopped")]
     AgentStopped { agent_id: String },
 
+    /// The chat's turn was ended from its surface. The agent is not
+    /// stopped; the next message in the chat runs.
+    #[error("turn cancelled by {cancelled_by}")]
+    TurnCancelled {
+        cancelled_by: String,
+        approvals_denied: u32,
+    },
+
     #[error("tool not found: {0}")]
     ToolNotFound(String),
 

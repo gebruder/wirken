@@ -1151,6 +1151,40 @@ impl Agent {
         }
     }
 
+    /// After a turn an operator stop or a chat cancel ended, close its
+    /// open calls. A cancel then writes `TurnCancelled` on the root
+    /// lane; a sub-agent lane is closed without a row of its own, since
+    /// the root's row carries the cancel.
+    fn close_ended_turn<T>(&mut self, result: &Result<T, AgentError>) {
+        match result {
+            Err(AgentError::AgentStopped { .. }) => self.close_stopped_round(),
+            Err(AgentError::TurnCancelled {
+                cancelled_by,
+                approvals_denied,
+            }) => {
+                self.close_stopped_round();
+                if self
+                    .session_handle
+                    .id()
+                    .to_string()
+                    .contains(SUBAGENT_SESSION_MARKER)
+                {
+                    return;
+                }
+                if let Err(e) = self.log_event(
+                    TrustLevel::System,
+                    SessionEvent::TurnCancelled {
+                        cancelled_by: cancelled_by.clone(),
+                        approvals_denied: *approvals_denied,
+                    },
+                ) {
+                    tracing::warn!("could not record the turn cancel: {e}");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Replace the permission store, for tests that build an agent and
     /// then give it a store of their own.
     #[cfg(test)]
@@ -3600,6 +3634,7 @@ impl Agent {
             Some(child) => {
                 crate::stop::until_stopped(
                     agent_id,
+                    Some(self.session_handle.id().to_string()),
                     self.process_message_turn_by_child(child, user_message, inbound_id, inbound),
                 )
                 .await
@@ -3607,14 +3642,13 @@ impl Agent {
             None => {
                 crate::stop::until_stopped(
                     agent_id,
+                    Some(self.session_handle.id().to_string()),
                     self.process_message_turn(user_message, inbound_id, max_rounds_budget, inbound),
                 )
                 .await
             }
         };
-        if matches!(result, Err(AgentError::AgentStopped { .. })) {
-            self.close_stopped_round();
-        }
+        self.close_ended_turn(&result);
         // Turn-end auto-exit for any active phase deny overlay. Runs
         // regardless of how the turn ended (Ok, Err, or dedup short-
         // circuit) so a skill that crashes mid-phase does not leave
@@ -4028,12 +4062,11 @@ impl Agent {
         let agent_id = self.agent_id.clone();
         let result = crate::stop::until_stopped(
             agent_id,
+            Some(self.session_handle.id().to_string()),
             self.process_message_stream_turn(user_message, inbound_id, tx, inbound),
         )
         .await;
-        if matches!(result, Err(AgentError::AgentStopped { .. })) {
-            self.close_stopped_round();
-        }
+        self.close_ended_turn(&result);
         // Same turn-end auto-exit as the non-streaming path. See
         // `process_message_inner` for the rationale.
         self.clear_phase_at_turn_end();

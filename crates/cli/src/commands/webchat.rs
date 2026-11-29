@@ -5507,6 +5507,7 @@ pub fn session_events(
             SessionEvent::OperatorCommandRefused { .. } => None,
             SessionEvent::SessionLivenessUnavailable { .. } => None,
             SessionEvent::AgentStopped { .. } => None,
+            SessionEvent::TurnCancelled { .. } => None,
             SessionEvent::AgentResumed { .. } => None,
             // The hook's verdict is already the outcome on the tool row it
             // gated.

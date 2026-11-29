@@ -45,6 +45,15 @@ tagged.
 
 ### Added
 
+- A chat's turn can be ended without stopping the agent:
+  `stop::cancel_session_turns` ends the turn of one root session and its
+  sub-agent lanes, closes the calls the turn left open, and writes a
+  `turn_cancelled` row on the chat's own lane. Session grants stay. An exec
+  running at the time is killed with its container or process group
+  (`a_cancel_ends_that_session_and_its_sub_lanes_and_no_other`,
+  `the_row_follows_the_partial_results_on_the_chats_own_lane`,
+  `a_cancel_in_a_container_exec_removes_the_container`,
+  `a_cancel_in_a_host_exec_kills_its_process_group`).
 - WebChat is set in Inter, served from the binary at
   `/assets/inter-latin.woff2`, and follows the system's light or dark
   setting. Every colour on the page is a token from one dark set and one light

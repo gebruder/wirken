@@ -2259,6 +2259,17 @@ pub enum SessionEvent {
         /// Session-scoped grants dropped from the agent's sessions.
         session_grants_cleared: u32,
     },
+    /// A chat's turn was ended from the surface that holds the chat. On
+    /// the chat's own session lane, after the results that close the
+    /// calls the turn left open. The agent is not stopped and its
+    /// session grants stay.
+    TurnCancelled {
+        /// Who cancelled, as the surface names its actor.
+        cancelled_by: String,
+        /// Approvals of this chat that were pending and were denied by
+        /// the cancel.
+        approvals_denied: u32,
+    },
     /// `wirken agents resume`, on the operator lane, sealed by a chain
     /// head.
     AgentResumed {

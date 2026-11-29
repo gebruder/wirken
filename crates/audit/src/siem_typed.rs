@@ -66,6 +66,7 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   correlation.
 /// - `SubagentSpawnRefused`: a spawn over the per-round limit.
 /// - `SessionGrantRevoked`: one session-scoped grant turned off.
+/// - `TurnCancelled`: a chat's turn ended from its surface.
 /// - `ReadSensitivityObserved`: a session reading something that
 ///   escalates its later `http_request` calls.
 /// - `ReadSensitivityExempted`: an agent's setting leaving exec and
@@ -299,6 +300,7 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::OperatorCommandRefused { .. } => true,
         SessionEvent::SessionLivenessUnavailable { .. } => true,
         SessionEvent::AgentStopped { .. } => true,
+        SessionEvent::TurnCancelled { .. } => true,
         SessionEvent::AgentResumed { .. } => true,
         // The tool-call hook's verdict; EgressHookDispatched is the egress
         // half the set carries.
@@ -392,6 +394,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::OperatorCommandRefused { .. } => "operator_command_refused",
         SessionEvent::SessionLivenessUnavailable { .. } => "session_liveness_unavailable",
         SessionEvent::AgentStopped { .. } => "agent_stopped",
+        SessionEvent::TurnCancelled { .. } => "turn_cancelled",
         SessionEvent::AgentResumed { .. } => "agent_resumed",
         SessionEvent::HookDispatched { .. } => "hook_dispatched",
         SessionEvent::HookCrashed { .. } => "hook_crashed",

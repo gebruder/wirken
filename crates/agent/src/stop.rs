@@ -48,23 +48,128 @@ pub fn cancel_turns(agent_id: &str) -> usize {
     listening
 }
 
-/// Run `turn` until it ends or [`cancel_turns`] is called for
-/// `agent_id`, whichever is first; a cancelled turn is
-/// `Err(AgentStopped)`. The turn is polled first, so a decision it was
-/// woken with, such as a denial sent just before the cancel, is
-/// recorded before it ends.
+/// Who ended a chat's turn and what the cancel did on the way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnCancel {
+    /// The surface's name for the actor.
+    pub cancelled_by: String,
+    /// Pending approvals of the chat the caller denied before it
+    /// cancelled.
+    pub approvals_denied: u32,
+}
+
+type SessionKey = (String, String);
+type SessionCancels =
+    std::collections::HashMap<SessionKey, tokio::sync::watch::Sender<Option<TurnCancel>>>;
+
+/// One watch per (agent id, root session id) with a turn running. A
+/// sub-agent lane `<root>#sub-N` listens on its root's watch.
+static SESSION_TURNS: std::sync::LazyLock<Mutex<SessionCancels>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The key a turn on `session_id` listens under: the agent that leads
+/// the session id and the root session.
+fn session_key(session_id: &str) -> SessionKey {
+    let root = crate::factory::root_session_id(session_id);
+    let agent = root.split('/').next().unwrap_or(root);
+    (agent.to_string(), root.to_string())
+}
+
+/// End the turn running on `root_session_id` of `agent_id`, and the
+/// turns of its `#sub-N` lanes. No other session's turn, and no later
+/// turn, is touched. The agent is not stopped, its session grants are
+/// kept, and the caller's own mutex is not needed. Returns how many
+/// turns were listening. The cancelled turn closes its open calls,
+/// writes `TurnCancelled` on the root lane, and returns
+/// `AgentError::TurnCancelled`.
+pub fn cancel_session_turns(agent_id: &str, root_session_id: &str, cancel: TurnCancel) -> usize {
+    let root = crate::factory::root_session_id(root_session_id);
+    let turns = SESSION_TURNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tx) = turns.get(&(agent_id.to_string(), root.to_string())) else {
+        return 0;
+    };
+    let listening = tx.receiver_count();
+    if listening > 0 {
+        tx.send_replace(Some(cancel));
+    }
+    listening
+}
+
+/// Listens for a cancel of one session; removes the session's watch
+/// once its last listener is gone.
+struct SessionListener {
+    key: SessionKey,
+    rx: tokio::sync::watch::Receiver<Option<TurnCancel>>,
+}
+
+impl SessionListener {
+    fn new(session_id: &str) -> Self {
+        let key = session_key(session_id);
+        let mut turns = SESSION_TURNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = turns
+            .entry(key.clone())
+            .or_insert_with(|| tokio::sync::watch::channel(None).0)
+            .subscribe();
+        Self { key, rx }
+    }
+}
+
+impl Drop for SessionListener {
+    fn drop(&mut self) {
+        let mut turns = SESSION_TURNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // This listener's receiver is still alive here, so one left
+        // means no other turn listens.
+        if turns
+            .get(&self.key)
+            .is_some_and(|tx| tx.receiver_count() <= 1)
+        {
+            turns.remove(&self.key);
+        }
+    }
+}
+
+/// Run `turn` until it ends, [`cancel_turns`] is called for
+/// `agent_id`, or [`cancel_session_turns`] is called for the turn's
+/// root session, whichever is first. The first is
+/// `Err(AgentStopped)`, the second `Err(TurnCancelled)`. The turn is
+/// polled first, so a decision it was woken with, such as a denial
+/// sent just before the cancel, is recorded before it ends.
 pub(crate) async fn until_stopped<T>(
     agent_id: Option<String>,
+    session_id: Option<String>,
     turn: impl std::future::Future<Output = Result<T, crate::error::AgentError>>,
 ) -> Result<T, crate::error::AgentError> {
     let Some(agent_id) = agent_id else {
         return turn.await;
     };
     let mut cancelled = turns_of(&agent_id).subscribe();
+    let mut listener = session_id.as_deref().map(SessionListener::new);
+    let session_cancel = async {
+        match listener.as_mut() {
+            Some(l) => {
+                let _ = l.rx.changed().await;
+                l.rx.borrow().clone()
+            }
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
         result = turn => result,
         _ = cancelled.changed() => Err(crate::error::AgentError::AgentStopped { agent_id }),
+        cancel = session_cancel => Err(match cancel {
+            Some(c) => crate::error::AgentError::TurnCancelled {
+                cancelled_by: c.cancelled_by,
+                approvals_denied: c.approvals_denied,
+            },
+            None => crate::error::AgentError::AgentStopped { agent_id },
+        }),
     }
 }
 
@@ -100,11 +205,11 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_ends_only_that_agents_turns() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let stopped = tokio::spawn(until_stopped(Some("stop-a".into()), async move {
+        let stopped = tokio::spawn(until_stopped(Some("stop-a".into()), None, async move {
             let _ = rx.await;
             Ok::<_, AgentError>("finished")
         }));
-        let other = tokio::spawn(until_stopped(Some("stop-b".into()), async {
+        let other = tokio::spawn(until_stopped(Some("stop-b".into()), None, async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             Ok::<_, AgentError>("finished")
         }));
@@ -123,7 +228,7 @@ mod tests {
     #[tokio::test]
     async fn a_turn_woken_with_its_result_finishes_before_the_cancel() {
         let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
-        let turn = tokio::spawn(until_stopped(Some("stop-c".into()), async move {
+        let turn = tokio::spawn(until_stopped(Some("stop-c".into()), None, async move {
             Ok::<_, AgentError>(rx.await.unwrap_or("dropped"))
         }));
         tokio::task::yield_now().await;

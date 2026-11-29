@@ -938,6 +938,9 @@ fn extract_identity_for_sentinel(
         // An operator command about one agent.
         SessionEvent::AgentStopped { agent_id, .. } => (None, None, Some(agent_id.clone())),
         SessionEvent::AgentResumed { agent_id, .. } => (None, None, Some(agent_id.clone())),
+        // The cancelling actor and a count; the chat's identity is on
+        // its own rows.
+        SessionEvent::TurnCancelled { .. } => (None, None, None),
         // A hook id and an error; none of the three.
         SessionEvent::HookCrashed { .. } => (None, None, None),
         // A server name and a signer; none of the three.
@@ -1345,6 +1348,10 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             "agent {agent_id} stopped by={stopped_by} grants_revoked={grants_revoked} \
              session_grants_cleared={session_grants_cleared}"
         ),
+        SessionEvent::TurnCancelled {
+            cancelled_by,
+            approvals_denied,
+        } => format!("turn_cancelled by={cancelled_by} approvals_denied={approvals_denied}"),
         SessionEvent::AgentResumed {
             agent_id,
             resumed_by,
