@@ -231,7 +231,10 @@ pub struct SourceFailure {
 
 #[derive(Debug, Error)]
 pub enum OrchestratorError {
-    #[error("load preset: {0}")]
+    /// The installed preset did not load. A preset install is checked
+    /// against the copy compiled into the binary, so the fix for one
+    /// that no longer matches is to install it again.
+    #[error("load preset: {0}.\nReinstall the preset:\n    wirken preset install zirkel")]
     LoadPreset(String),
     #[error("aggregator skill missing from preset")]
     AggregatorSkillMissing,

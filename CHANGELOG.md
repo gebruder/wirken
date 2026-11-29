@@ -34,6 +34,9 @@ tagged.
 - `wirken skills verify --strict` passes a bundle whose signer is delegated by
   the registry root in effect, the operator's or else the compiled one, and
   reports it as `DELEGATED` (`skills_verify_strict_reads_the_delegation`).
+- `wirken zirkel run` on a preset install that no longer matches the binary
+  ends with `wirken preset install zirkel`, as `wirken run` does
+  (`a_preset_install_that_no_longer_matches_names_the_reinstall`).
 - A `permission_approval_refused` row is written on the session that raised
   the request and carries the channel the attempt came through; one an adapter
   relayed carries the presser's platform user id as `actor_id`. `wirken audit
