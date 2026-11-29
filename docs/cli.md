@@ -56,6 +56,7 @@ URL. Log in with `wirken webchat open` (below). The page itself, `GET /`, holds
 no data and is served to anyone; it shows how to log in when the API answers
 401. Every response carries `Content-Security-Policy: frame-ancestors 'none'`
 and `X-Frame-Options: DENY`.
+A request is read whole, its body up to 1 MiB; a larger one is answered 413.
 
 Every route is bound to loopback and checks the `Host` header against the
 loopback names for the bound port, which is what closes DNS rebinding. The

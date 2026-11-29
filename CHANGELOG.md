@@ -216,6 +216,9 @@ tagged.
 
 ### Fixed
 
+- WebChat reads a request whole however its bytes arrive, its body up to 1 MiB.
+  A larger one is answered 413 and the page says the message is too long to
+  send (`a_request_is_read_whole_and_one_too_large_is_refused`).
 - WebChat's Agents page reads an agent with no WebChat egress policy as no
   network, as the chat header does (`a_chat_names_an_agent_the_gateway_runs`).
 - Two agents' WebChat chats with one conversation key are two chats on the page.

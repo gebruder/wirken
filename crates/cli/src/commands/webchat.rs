@@ -1964,6 +1964,8 @@ async function sendText(text) {
     let msg;
     if (refusal === AGENT_STOPPED_ERROR) {
       msg = agent + ' is stopped. Resume it at a terminal on this machine: wirken agents resume ' + agent;
+    } else if (res.status === 413) {
+      msg = 'This message is too long to send.';
     } else if (res.status === 429) {
       const ra = parseInt(res.headers.get('Retry-After') || '', 10);
       msg = 'Too many requests.' + (ra > 0 ? ' Try again in ' + ra + 's.' : ' Try again shortly.');
@@ -4075,13 +4077,18 @@ pub async fn serve(
         let shared = shared.clone();
 
         connection_tasks.spawn("webchat", async move {
-            let mut buf = vec![0u8; 65536];
-            let n = match stream.read(&mut buf).await {
-                Ok(n) if n > 0 => n,
-                _ => return,
+            let buf = match read_request(&mut stream).await {
+                ReadRequest::Whole(buf) => buf,
+                ReadRequest::TooLarge => {
+                    let _ = stream
+                        .write_all(json_too_large(REQUEST_TOO_LARGE).as_bytes())
+                        .await;
+                    return;
+                }
+                ReadRequest::Closed => return,
             };
 
-            let raw = String::from_utf8_lossy(&buf[..n]);
+            let raw = String::from_utf8_lossy(&buf);
             let response = match Request::parse(&raw) {
                 Some(request) => route(&request, &shared).await,
                 None => match not_found() {
@@ -4103,6 +4110,64 @@ pub async fn serve(
             }
         });
     }
+}
+
+/// The most a request's head may be.
+const MAX_REQUEST_HEAD: usize = 64 * 1024;
+/// The most a request's body may be: a long pasted message fits.
+const MAX_REQUEST_BODY: usize = 1024 * 1024;
+const REQUEST_TOO_LARGE: &str = r#"{"error":"request too large"}"#;
+
+/// What reading one request gave.
+enum ReadRequest {
+    /// The head and the whole body its `Content-Length` announced.
+    Whole(Vec<u8>),
+    /// The head, or the body it announced, is over its limit.
+    TooLarge,
+    /// The client went away first.
+    Closed,
+}
+
+/// Read one request: the head up to its blank line, then the body its
+/// `Content-Length` announces, however many reads that takes. A body
+/// over the limit is refused whole, never read in part and parsed as
+/// something shorter.
+async fn read_request<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> ReadRequest {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = vec![0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if buf.len() > MAX_REQUEST_HEAD {
+            return ReadRequest::TooLarge;
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) if buf.is_empty() => return ReadRequest::Closed,
+            // A request with no blank line is passed on as it is; the
+            // router answers it.
+            Ok(0) | Err(_) => return ReadRequest::Whole(buf),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if length > MAX_REQUEST_BODY {
+        return ReadRequest::TooLarge;
+    }
+    while buf.len() < head_end + length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return ReadRequest::Closed,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    buf.truncate(head_end + length);
+    ReadRequest::Whole(buf)
 }
 
 /// One request, split into what the router dispatches on.
@@ -7406,6 +7471,14 @@ fn json_ok(body: &str) -> String {
 }
 
 /// A 400 response carrying a JSON body.
+fn json_too_large(body: &str) -> String {
+    format!(
+        "HTTP/1.1 413 Content Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
 fn json_bad_request(body: &str) -> String {
     format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -13575,6 +13648,68 @@ mod tests {
         assert!(script.contains(
             "msg = agent + ' is stopped. Resume it at a terminal on this machine: wirken agents resume ' + agent;"
         ));
+    }
+
+    /// A request is read whole however its bytes arrive: the head, then
+    /// the body its Content-Length announces. One over the limit is
+    /// refused, never cut short and read as a shorter message; the page
+    /// says a refused one is too long.
+    #[tokio::test]
+    async fn a_request_is_read_whole_and_one_too_large_is_refused() {
+        use tokio::io::AsyncWriteExt as _;
+        let message = "word ".repeat(30_000);
+        let body =
+            serde_json::json!({ "message": message, "conversation": "c-0123456789ab" }).to_string();
+        let head = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let sent = format!("{head}{body}");
+        let writer = tokio::spawn(async move {
+            for piece in sent.as_bytes().chunks(1000) {
+                client.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            client
+        });
+        let super::ReadRequest::Whole(read) = super::read_request(&mut server).await else {
+            panic!("the request is read whole");
+        };
+        let _client = writer.await.unwrap();
+        let raw = String::from_utf8(read).unwrap();
+        assert_eq!(raw.len(), head.len() + body.len());
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(parsed["message"].as_str().unwrap().len(), message.len());
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(
+                format!(
+                    "POST /api/chat HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    super::MAX_REQUEST_BODY + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            super::read_request(&mut server).await,
+            super::ReadRequest::TooLarge
+        ));
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /api/agents HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(
+            matches!(super::read_request(&mut server).await, super::ReadRequest::Whole(b) if b.ends_with(b"\r\n\r\n")),
+            "a request with no body is read to its blank line"
+        );
+        assert!(super::json_too_large(super::REQUEST_TOO_LARGE).starts_with("HTTP/1.1 413"));
+        assert!(page_script().contains("msg = 'This message is too long to send.';"));
     }
 
     /// An allowed call is running: once its approval is allowed, the
