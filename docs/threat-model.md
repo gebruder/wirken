@@ -372,9 +372,11 @@ What each control leaves outside it, stated once. Other pages link here.
   the agent's channels and conversations.
 - Telegram, Signal, Discord, WebChat and the terminal answer approvals in
   the channel. Approvals on Slack, Teams, WhatsApp, Google Chat, Matrix and
-  iMessage are answered on the operator CLI. Discord approval cards are
-  unit-tested and have not been run against Discord. The iMessage adapter
-  has not been run against a BlueBubbles server.
+  iMessage are answered on the operator CLI. Discord approval cards were run
+  against a live Discord bot on 3.6.2: the sender gate, approve, deny,
+  timeout and a press by a non-approver. What a refused press does now is
+  unit-tested only. The iMessage adapter has not been run against a
+  BlueBubbles server.
 - A call whose arguments exceed 2000 characters on the approval card is
   refused without asking.
 

@@ -154,7 +154,9 @@ rules collapse to a blank line.
 
 ### Approvals
 
-**Unit-tested only**
+**Run against a live Discord bot on 3.6.2**: the sender gate, approve, deny,
+timeout and a press by a non-approver. What a refused press does now, the
+reply and the card left live, is unit-tested only
 ([threat-model.md](threat-model.md#senders-and-approvals)).
 
 Tool calls that need approval on a Discord session post a card with Approve
