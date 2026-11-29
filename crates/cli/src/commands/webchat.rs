@@ -2706,6 +2706,11 @@ pub async fn serve(
                 Response::Complete(bytes) => {
                     let _ = stream.write_all(bytes.as_bytes()).await;
                 }
+                Response::Asset { head, body } => {
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(body).await;
+                    }
+                }
                 Response::Turn(turn) => run_turn(*turn, &mut stream, &shared).await,
             }
         });
@@ -2798,6 +2803,11 @@ enum Response {
     /// A complete HTTP response: written to the socket, which then
     /// closes.
     Complete(String),
+    /// A complete HTTP response whose body is bytes compiled into the
+    /// binary, such as the page. `head` is the status line and headers
+    /// through the blank line; `body` is written after it unchanged, so
+    /// it need not be text.
+    Asset { head: String, body: &'static [u8] },
     /// A chat turn the route accepted. The socket becomes that turn's
     /// event stream, which [`run_turn`] writes until the agent is
     /// done.
@@ -2822,6 +2832,10 @@ struct AcceptedTurn {
 async fn route(req: &Request<'_>, shared: &Shared) -> Response {
     match dispatch(req, shared).await {
         Response::Complete(text) => Response::Complete(with_frame_protection(text)),
+        Response::Asset { head, body } => Response::Asset {
+            head: with_frame_protection(head),
+            body,
+        },
         turn @ Response::Turn(_) => turn,
     }
 }
@@ -2945,11 +2959,22 @@ fn not_found() -> Response {
 
 /// `GET /` and `GET /index.html` — the single page the gateway serves.
 fn route_page() -> Response {
-    Response::Complete(format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        HTML.len(),
-        HTML
-    ))
+    asset("text/html; charset=utf-8", None, HTML.as_bytes())
+}
+
+/// A response carrying `body`, compiled into the binary, with its
+/// type and, when given, its cache policy.
+fn asset(content_type: &str, cache_control: Option<&str>, body: &'static [u8]) -> Response {
+    let cache = cache_control
+        .map(|c| format!("Cache-Control: {c}\r\n"))
+        .unwrap_or_default();
+    Response::Asset {
+        head: format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ),
+        body,
+    }
 }
 
 /// `GET /api/sessions/{id}/events`, the one route under that prefix.
@@ -10160,9 +10185,11 @@ mod tests {
     async fn every_target_the_page_asks_for_reaches_a_route() {
         let routes = Routes::open();
         let page = routes.call(&request("GET /", "")).await;
-        let Response::Complete(text) = &page else {
-            panic!("the page route completes");
+        let Response::Asset { body, .. } = &page else {
+            panic!("the page is served from the binary");
         };
+        assert_eq!(*body, HTML.as_bytes());
+        let text = &complete(&page);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(
             header_of(text, "content-type").is_some_and(|t| t.starts_with("text/html")),
@@ -10192,9 +10219,12 @@ mod tests {
         }
     }
 
-    fn complete(resp: &Response) -> &str {
+    /// A complete response as it goes on the wire. An asset's body is
+    /// read as text, so this suits the page and JSON, not a font.
+    fn complete(resp: &Response) -> String {
         match resp {
-            Response::Complete(text) => text,
+            Response::Complete(text) => text.clone(),
+            Response::Asset { head, body } => format!("{head}{}", String::from_utf8_lossy(body)),
             Response::Turn(_) => panic!("expected a complete response, got a turn"),
         }
     }
@@ -10285,7 +10315,7 @@ mod tests {
                         body,
                     ))
                     .await;
-                let text = complete(&resp);
+                let text = &complete(&resp);
                 assert!(
                     text.starts_with("HTTP/1.1 401 Unauthorized"),
                     "{method} {path} with '{extra}': {text}"
@@ -10316,7 +10346,7 @@ mod tests {
                 "",
             ))
             .await;
-        let text = complete(&resp);
+        let text = &complete(&resp);
         assert!(text.starts_with("HTTP/1.1 403"), "{text}");
         assert!(header_of(text, "set-cookie").is_none());
     }
@@ -10362,7 +10392,7 @@ mod tests {
         let second = routes
             .call(&request_with_credential(&line, &host, ""))
             .await;
-        let text = complete(&second);
+        let text = &complete(&second);
         assert!(text.starts_with("HTTP/1.1 403"), "{text}");
         assert!(header_of(text, "set-cookie").is_none());
     }
@@ -10465,7 +10495,7 @@ mod tests {
         ];
         for raw in &requests {
             let resp = routes.call(raw).await;
-            let text = complete(&resp);
+            let text = &complete(&resp);
             let line = raw.lines().next().unwrap();
             assert_eq!(
                 header_of(text, "content-security-policy"),
