@@ -213,6 +213,9 @@ tagged.
 
 ### Fixed
 
+- WebChat marks an allowed call running: its row leaves "awaiting you" and the
+  working line names the tool until the result
+  (`an_allowed_call_is_running_until_its_result`).
 - A Signal approver added by number decides with a reply whose envelope
   carries the number beside the ACI UUID. The adapter sends both on the
   `ApprovalDecision` frame (`actorOtherUserId`), the gateway takes the decision

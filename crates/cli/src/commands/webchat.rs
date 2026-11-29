@@ -1764,6 +1764,7 @@ function ackApproval(requestId, result) {
     }
   }
   if (approvalCurrent && approvalCurrent.request_id === requestId) {
+    if (result === 'accepted' && card && card.dataset.decision !== 'deny') markAllowed(approvalCurrent.tool_name);
     approvalCurrent = null;
     if (approvalQueue.length > 0) {
       renderApproval(approvalQueue.shift());
@@ -2150,6 +2151,11 @@ function setGlyph(entry, glyph, cls, statusText) {
   setText(entry.status, statusText || '');
 }
 function markAwaiting(entry) { setGlyph(entry, '○', 'awaiting', 'awaiting you'); }
+// An allowed call runs: its row leaves "awaiting you" until its result.
+function markAllowed(toolName) {
+  const entry = pendingToolRowFor(toolName);
+  if (entry && entry.glyph.classList.contains('awaiting')) setGlyph(entry, '·', 'running', 'running');
+}
 function pendingToolRowFor(name) {
   let found = null;
   for (const entry of toolRows.values()) {
@@ -2373,6 +2379,7 @@ function settleDecision(actionKey, line, glyph, live) {
   if (live && approvalCurrent && approvalCurrent.action_key === actionKey) {
     const card = document.getElementById('approval-' + approvalCurrent.request_id);
     if (card) card.replaceWith(addDecision(line, glyph));
+    if (glyph === '✓') markAllowed(approvalCurrent.tool_name);
     approvalCurrent = null;
     if (turnOpen) { setTurn('open'); setComposerHint(workingHint()); }
     return;
@@ -13469,6 +13476,27 @@ mod tests {
                 .count(),
             2,
             "every page of the record redraws it"
+        );
+    }
+
+    /// An allowed call is running: once its approval is allowed, the
+    /// call's row leaves "awaiting you", and the working line names the
+    /// tool until its result.
+    #[test]
+    fn an_allowed_call_is_running_until_its_result() {
+        let script = page_script();
+        assert!(script.contains(
+            "if (entry && entry.glyph.classList.contains('awaiting')) setGlyph(entry, '·', 'running', 'running');"
+        ));
+        assert!(script.contains(
+            "if (result === 'accepted' && card && card.dataset.decision !== 'deny') markAllowed(approvalCurrent.tool_name);"
+        ));
+        assert!(script.contains("if (glyph === '✓') markAllowed(approvalCurrent.tool_name);"));
+        assert!(
+            script.contains(
+                "if (entry.result || !entry.glyph.classList.contains('running')) continue;"
+            ),
+            "the working line names a running call"
         );
     }
 
