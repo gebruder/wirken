@@ -374,8 +374,9 @@ What each control leaves outside it, stated once. Other pages link here.
   the channel. Approvals on Slack, Teams, WhatsApp, Google Chat, Matrix and
   iMessage are answered on the operator CLI. Discord approval cards were run
   against a live Discord bot on 3.6.2: the sender gate, approve, deny,
-  timeout and a press by a non-approver. What a refused press does now is
-  unit-tested only. The iMessage adapter has not been run against a
+  timeout and a press by a non-approver. On 3.6.3 a refused press left the
+  card live with the presser's reply, and an approver's press on the same
+  card then decided it. The iMessage adapter has not been run against a
   BlueBubbles server.
 - A Telegram, Signal or Discord card for a request raised in another
   conversation than the approval chat, such as a DM to the bot, carries
