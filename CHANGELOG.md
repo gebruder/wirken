@@ -12,6 +12,12 @@ tagged.
 
 ### Fixed
 
+- A turn cancelled while the exec sandbox is creating a container leaves no
+  container once the daemon has finished the create. The create runs on a task
+  of its own that removes what it made when the turn has gone, for the exec's
+  container and for the one the sandbox reads the image's user names from.
+  `drain_cleanups` waits for every removal started, with another drain running
+  too (`a_cancel_inside_a_create_leaves_no_container`).
 - `whoami`, `id -un` and anything else that looks the exec sandbox's uid up by
   name answer inside the container. Where the image names no user or group at
   1000, as `debian:bookworm-slim` does not, `/etc/passwd` and `/etc/group` are

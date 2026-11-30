@@ -20559,6 +20559,112 @@ mod chat_cancel {
         drain_cleanups().await;
         assert_eq!(count().await, 0, "the cancel left the container behind");
     }
+
+    /// A turn cancelled inside a container's create leaves no container
+    /// once the daemon has finished it: for the container the sandbox
+    /// reads the image's user names from, and for the exec's own. The
+    /// create is held at each point on every run, not reached by timing:
+    /// before its request is sent, and after the daemon has answered,
+    /// when the container exists and the caller is already gone.
+    ///
+    /// Needs a Docker daemon and `debian:bookworm-slim`; skips, like the
+    /// other container tests, where either is missing.
+    #[tokio::test]
+    async fn a_cancel_inside_a_create_leaves_no_container() {
+        use crate::sandbox::{
+            CreatePause, CreateStage, DockerSandbox, LABEL_INSTANCE, SandboxConfig, SandboxMode,
+            detect_image, detect_runtime, drain_cleanups,
+        };
+        use std::sync::Arc;
+        if detect_runtime().await.is_none() {
+            eprintln!("skipping: Docker is not available on this host");
+            return;
+        }
+        if !detect_image("debian:bookworm-slim").await {
+            eprintln!("skipping: debian:bookworm-slim is not pulled on this host");
+            return;
+        }
+        let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let points = [
+            ("wirken-identity-", CreateStage::BeforeRequest),
+            ("wirken-identity-", CreateStage::AfterResponse),
+            ("wirken-sandbox-", CreateStage::BeforeRequest),
+            ("wirken-sandbox-", CreateStage::AfterResponse),
+        ];
+        for (n, (prefix, stage)) in points.into_iter().enumerate() {
+            let instance = format!("create-cancel-{}-{n}", std::process::id());
+            // The names of this instance's containers.
+            let names = || async {
+                docker
+                    .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                        all: true,
+                        filters: Some(std::collections::HashMap::from([(
+                            "label".to_string(),
+                            vec![format!("{LABEL_INSTANCE}={instance}")],
+                        )])),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|c| c.names.unwrap_or_default())
+                    .collect::<Vec<_>>()
+            };
+            let held = || async {
+                names()
+                    .await
+                    .iter()
+                    .filter(|n| n.trim_start_matches('/').starts_with(prefix))
+                    .count()
+            };
+            let sandbox = Arc::new(
+                DockerSandbox::new(SandboxConfig {
+                    mode: SandboxMode::ExecOnly,
+                    image: "debian:bookworm-slim".into(),
+                    instance: instance.clone(),
+                    ..Default::default()
+                })
+                .expect("sandbox"),
+            );
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            sandbox.pause_create(CreatePause {
+                prefix,
+                stage,
+                reached: reached.clone(),
+                release: release.clone(),
+            });
+            let workspace = tmp.path().to_path_buf();
+            let running = sandbox.clone();
+            let turn =
+                tokio::spawn(async move { running.exec("sleep 300", &workspace, None).await });
+            tokio::time::timeout(Duration::from_secs(60), reached.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{prefix} {stage:?}: the create was never reached"));
+            let expected = match stage {
+                CreateStage::BeforeRequest => 0,
+                CreateStage::AfterResponse => 1,
+            };
+            assert_eq!(
+                held().await,
+                expected,
+                "{prefix} {stage:?}: the daemon holds the container only once it has answered"
+            );
+
+            // The turn goes while the create is held, as a cancel drops it.
+            turn.abort();
+            assert!(turn.await.unwrap_err().is_cancelled());
+            release.notify_one();
+
+            drain_cleanups().await;
+            assert_eq!(
+                names().await,
+                Vec::<String>::new(),
+                "{prefix} {stage:?}: the cancelled create left its container"
+            );
+        }
+    }
 }
 
 // A read-only view of what each agent is doing: counters that rise

@@ -371,14 +371,20 @@ fn exec_labels(instance: &str) -> HashMap<String, String> {
 /// is dropped first.
 struct ExecResources {
     client: Docker,
-    /// The container's name, set before it is created, so a drop during
-    /// the create call still reaches it.
+    /// The container's id, from [`DockerSandbox::create_held`]: a
+    /// container still being created is held by the task creating it.
     container: Option<String>,
     #[cfg(unix)]
     route: Option<EgressRoute>,
 }
 
 impl ExecResources {
+    /// Take over the container `held` holds. No await separates the
+    /// two, so the container is held by one of them at every point.
+    fn adopt(&mut self, mut held: ExecResources) {
+        self.container = held.container.take();
+    }
+
     fn new(client: Docker) -> Self {
         Self {
             client,
@@ -473,7 +479,11 @@ fn spawn_cleanup(cleanup: impl std::future::Future<Output = ()> + Send + 'static
 
 /// Wait for every removal `Drop` started. Shutdown calls this after it
 /// has stopped the turns, so the runtime does not end with one pending.
+/// One drain runs at a time: a second caller would otherwise find the
+/// set already taken by the first and return before its removals end.
 pub async fn drain_cleanups() {
+    static DRAINING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = DRAINING.lock().await;
     loop {
         let mut set = std::mem::take(&mut *CLEANUPS.lock().unwrap_or_else(PoisonError::into_inner));
         if set.is_empty() {
@@ -585,6 +595,38 @@ pub struct DockerSandbox {
     /// The binds that name the sandbox user, by image id; see
     /// [`crate::sandbox_identity`].
     identity: tokio::sync::Mutex<IdentityFiles>,
+    #[cfg(test)]
+    create_pause: Mutex<Option<CreatePause>>,
+}
+
+/// Where a test holds a create: before the request is sent, or after
+/// the daemon has answered it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreateStage {
+    BeforeRequest,
+    AfterResponse,
+}
+
+/// A create held for a test. `reached` is notified when the create gets
+/// to `stage`, which then waits for `release`.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct CreatePause {
+    pub prefix: &'static str,
+    pub stage: CreateStage,
+    pub reached: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl CreatePause {
+    async fn at(&self, stage: CreateStage) {
+        if stage == self.stage {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
 }
 
 /// Where the files that name the sandbox user are kept, and the binds
@@ -606,7 +648,76 @@ impl DockerSandbox {
             config,
             seccomp: tokio::sync::OnceCell::new(),
             identity: tokio::sync::Mutex::new(IdentityFiles::default()),
+            #[cfg(test)]
+            create_pause: Mutex::new(None),
         })
+    }
+
+    /// Create a container so that a cancel at any point in the create
+    /// leaves none once the daemon has finished. The request runs on a
+    /// task of its own, held with the removals [`drain_cleanups`] waits
+    /// for. What it creates comes back inside an [`ExecResources`],
+    /// which removes it when dropped: a caller that has gone, before
+    /// the answer or with it still in the channel, drops that, and the
+    /// container goes with it.
+    async fn create_held(
+        &self,
+        name: String,
+        body: ContainerCreateBody,
+    ) -> Result<(ExecResources, bollard::models::ContainerCreateResponse), String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let client = self.client.clone();
+        #[cfg(test)]
+        let pause = self.create_pause_for(&name);
+        spawn_cleanup(async move {
+            #[cfg(test)]
+            if let Some(pause) = &pause {
+                pause.at(CreateStage::BeforeRequest).await;
+            }
+            let created = client
+                .create_container(
+                    Some(CreateContainerOptions {
+                        name: Some(name),
+                        platform: String::new(),
+                    }),
+                    body,
+                )
+                .await
+                .map(|created| {
+                    let mut held = ExecResources::new(client.clone());
+                    held.container = Some(created.id.clone());
+                    (held, created)
+                })
+                .map_err(|e| e.to_string());
+            #[cfg(test)]
+            if let Some(pause) = &pause {
+                pause.at(CreateStage::AfterResponse).await;
+            }
+            // Refused when the caller has gone: the answer is dropped
+            // here, and with it the container.
+            let _ = tx.send(created);
+        });
+        rx.await
+            .unwrap_or_else(|_| Err("the create ended without an answer".into()))
+    }
+
+    #[cfg(test)]
+    fn create_pause_for(&self, name: &str) -> Option<CreatePause> {
+        self.create_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|p| name.starts_with(p.prefix))
+    }
+
+    /// Hold the next create of a container whose name starts with
+    /// `pause.prefix` at `pause.stage`, until the test releases it.
+    #[cfg(test)]
+    pub(crate) fn pause_create(&self, pause: CreatePause) {
+        *self
+            .create_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
     /// The read-only binds that give the sandbox's uid and gid a name
@@ -675,22 +786,15 @@ impl DockerSandbox {
     /// Files of the configured image, read from a container that is
     /// created and never started, so nothing in the image runs. A path
     /// the image does not hold as a regular file is `None`. The
-    /// container is named before it is created and removed on every way
-    /// out, a dropped future included.
+    /// container is removed on every way out, a dropped future
+    /// included; see [`Self::create_held`].
     async fn read_image_files<const N: usize>(
         &self,
         paths: [&str; N],
     ) -> Result<[Option<String>; N], String> {
-        let mut reader = ExecResources::new(self.client.clone());
-        let name = format!("wirken-identity-{}", short_id());
-        reader.container = Some(name.clone());
         let created = self
-            .client
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name),
-                    platform: String::new(),
-                }),
+            .create_held(
+                format!("wirken-identity-{}", short_id()),
                 ContainerCreateBody {
                     image: Some(self.config.image.clone()),
                     cmd: Some(vec!["true".into()]),
@@ -703,14 +807,10 @@ impl DockerSandbox {
                 },
             )
             .await;
-        let created = match created {
+        let (reader, created) = match created {
             Ok(created) => created,
-            Err(e) => {
-                drop(reader);
-                return Err(format!("create a container to read the image: {e}"));
-            }
+            Err(e) => return Err(format!("create a container to read the image: {e}")),
         };
-        reader.container = Some(created.id.clone());
         let mut out: [Option<String>; N] = std::array::from_fn(|_| None);
         for (slot, path) in out.iter_mut().zip(paths) {
             let mut archive = Vec::new();
@@ -885,14 +985,6 @@ impl DockerSandbox {
         reach: &str,
         resources: &mut ExecResources,
     ) -> Result<ToolResult, AgentError> {
-        let container_name = format!("wirken-sandbox-{}", short_id());
-        resources.container = Some(container_name.clone());
-
-        let create_opts = CreateContainerOptions {
-            name: Some(container_name.clone()),
-            platform: String::new(),
-        };
-
         let runtime = runtime_label(
             container_config
                 .host_config
@@ -900,12 +992,11 @@ impl DockerSandbox {
                 .and_then(|host| host.runtime.as_deref()),
         );
 
-        let container = self
-            .client
-            .create_container(Some(create_opts), container_config)
+        let (held, container) = self
+            .create_held(format!("wirken-sandbox-{}", short_id()), container_config)
             .await
             .map_err(|e| AgentError::Sandbox(format!("create container: {e}")))?;
-        resources.container = Some(container.id.clone());
+        resources.adopt(held);
 
         // The id Docker returned for the container this command ran
         // in, not a name this process chose.
