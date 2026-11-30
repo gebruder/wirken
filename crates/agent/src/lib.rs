@@ -34,6 +34,7 @@ pub mod recovery;
 pub mod runtime;
 pub mod sandbox;
 pub mod sandbox_egress;
+pub(crate) mod sandbox_identity;
 pub mod signal_approval_gate;
 pub mod sigv4;
 pub mod skill;

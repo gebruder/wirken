@@ -159,10 +159,10 @@ belongs to the egress sidecar container, not to the exec sandbox:
 | `tmpfs` | `/tmp` mounted at 64MB, mode `1777` | `lib.rs:149-150, 171` - the only writable filesystem outside `/workspace`. |
 | `network_mode` | `none` (configurable) | `sandbox.rs:888-893, 903` - default is `--network none`, loopback only; outbound DNS/HTTP fail. A channel configured for sandbox egress joins a policed internal network instead; see below. |
 | `dns` | unset, or `127.0.0.1` on the egress path | `sandbox.rs:896-899, 904` - pinned to an address with no resolver behind it when an egress network is in use, so names are resolved by the proxy rather than in the container. |
-| `binds` | `<workspace>:/workspace:rw` | `sandbox.rs:901` - only the agent workspace is mounted, RW. |
+| `binds` | `<workspace>:/workspace:rw` | `sandbox.rs:901` - only the agent workspace is mounted, RW. Where the image names no user or group at 1000, `/etc/passwd` and `/etc/group` are also bound read-only: the image's own files, read from a container that is never started, with a `wirken` entry added at 1000 (`sandbox_identity.rs`). |
 | `memory` | 512 MB by default | `MEMORY_LIMIT`, `crates/sandbox/src/lib.rs`; `memory_mb` in `sandbox.json` sets it. |
 | `pids_limit` | 256 by default | `PIDS_LIMIT`, `crates/sandbox/src/lib.rs`; fork-bomb cap; `pids_limit` in `sandbox.json` sets it. |
-| `user` | `1000:1000` | `sandbox.rs:548` - non-root UID/GID inside the container. |
+| `user` | `1000:1000` | `sandbox.rs:548` - non-root UID/GID inside the container. `whoami` and `id` name it: the image's own user at 1000, else `wirken`. |
 | `auto_remove` | `false` | `lib.rs:162` - removed explicitly after log collection (`ExecResources`, `sandbox.rs:560`) so output is never lost to a teardown race. |
 | timeout | 300 s by default | Wall-clock cap; the container is killed and removed on timeout; `timeout_secs` in `sandbox.json` sets it. |
 

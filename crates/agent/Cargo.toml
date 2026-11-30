@@ -38,6 +38,7 @@ base64 = "0.23"
 # public key components alone, so no RSA private-key code is reached.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 bollard = { workspace = true }
+tempfile = { workspace = true }
 futures-util = "0.3"
 async-trait = { workspace = true }
 capnp = { workspace = true }

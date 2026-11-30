@@ -16,8 +16,8 @@ use bollard::container::LogOutput;
 use bollard::models::ContainerCreateBody;
 use bollard::models::HostConfig;
 use bollard::query_parameters::{
-    AttachContainerOptions, CreateContainerOptions, ListContainersOptions, ListNetworksOptions,
-    RemoveContainerOptions, WaitContainerOptions,
+    AttachContainerOptions, CreateContainerOptions, DownloadFromContainerOptions,
+    ListContainersOptions, ListNetworksOptions, RemoveContainerOptions, WaitContainerOptions,
 };
 use futures_util::StreamExt;
 
@@ -26,6 +26,7 @@ use wirken_sandbox::egress_net::{EgressRoute, SidecarSpec};
 
 use crate::error::AgentError;
 use crate::sandbox_egress::SandboxEgressContext;
+use crate::sandbox_identity::SANDBOX_ID;
 use crate::tool::ToolResult;
 
 const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
@@ -581,6 +582,18 @@ pub struct DockerSandbox {
     /// once: as JSON to Docker, as the path of a file holding it to
     /// Podman, whose API reads a path.
     seccomp: tokio::sync::OnceCell<Result<wirken_sandbox::seccomp::Seccomp, String>>,
+    /// The binds that name the sandbox user, by image id; see
+    /// [`crate::sandbox_identity`].
+    identity: tokio::sync::Mutex<IdentityFiles>,
+}
+
+/// Where the files that name the sandbox user are kept, and the binds
+/// built for each image. The directory is this process's own, mode
+/// 0700, and goes with it.
+#[derive(Default)]
+struct IdentityFiles {
+    dir: Option<tempfile::TempDir>,
+    binds: HashMap<String, Vec<String>>,
 }
 
 impl DockerSandbox {
@@ -592,7 +605,140 @@ impl DockerSandbox {
             client,
             config,
             seccomp: tokio::sync::OnceCell::new(),
+            identity: tokio::sync::Mutex::new(IdentityFiles::default()),
         })
+    }
+
+    /// The read-only binds that give the sandbox's uid and gid a name
+    /// in the image, empty where the image names them already. A
+    /// failure is logged and the exec runs without them: the name is a
+    /// convenience inside the container, not part of what confines it.
+    async fn identity_binds(&self) -> Vec<String> {
+        match self.try_identity_binds().await {
+            Ok(binds) => binds,
+            Err(e) => {
+                tracing::warn!("exec sandbox: uid {SANDBOX_ID} is left without a name: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn try_identity_binds(&self) -> Result<Vec<String>, String> {
+        use crate::sandbox_identity::{with_sandbox_group, with_sandbox_user};
+        let image = self
+            .client
+            .inspect_image(&self.config.image)
+            .await
+            .map_err(|e| format!("inspect {}: {e}", self.config.image))?;
+        let id = image.id.ok_or("the image has no id")?;
+        let mut cache = self.identity.lock().await;
+        if let Some(binds) = cache.binds.get(&id) {
+            return Ok(binds.clone());
+        }
+        let [passwd, group] = self.read_image_files(["/etc/passwd", "/etc/group"]).await?;
+        let files = [
+            ("passwd", passwd.as_deref().and_then(with_sandbox_user)),
+            ("group", group.as_deref().and_then(with_sandbox_group)),
+        ];
+        let mut binds = Vec::new();
+        for (name, content) in files {
+            let Some(content) = content else { continue };
+            if cache.dir.is_none() {
+                cache.dir = Some(
+                    tempfile::Builder::new()
+                        .prefix("wirken-exec-identity-")
+                        .tempdir()
+                        .map_err(|e| format!("create the identity directory: {e}"))?,
+                );
+            }
+            let dir = cache
+                .dir
+                .as_ref()
+                .map(|d| d.path().to_path_buf())
+                .unwrap_or_default();
+            let short: String = id.trim_start_matches("sha256:").chars().take(12).collect();
+            let path = dir.join(format!("{short}-{name}"));
+            std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+            // Read by the container's uid, which is not this process's.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                    .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+            }
+            binds.push(format!("{}:/etc/{name}:ro", path.display()));
+        }
+        cache.binds.insert(id, binds.clone());
+        Ok(binds)
+    }
+
+    /// Files of the configured image, read from a container that is
+    /// created and never started, so nothing in the image runs. A path
+    /// the image does not hold as a regular file is `None`. The
+    /// container is named before it is created and removed on every way
+    /// out, a dropped future included.
+    async fn read_image_files<const N: usize>(
+        &self,
+        paths: [&str; N],
+    ) -> Result<[Option<String>; N], String> {
+        let mut reader = ExecResources::new(self.client.clone());
+        let name = format!("wirken-identity-{}", short_id());
+        reader.container = Some(name.clone());
+        let created = self
+            .client
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: Some(name),
+                    platform: String::new(),
+                }),
+                ContainerCreateBody {
+                    image: Some(self.config.image.clone()),
+                    cmd: Some(vec!["true".into()]),
+                    labels: Some(exec_labels(&self.config.instance)),
+                    host_config: Some(HostConfig {
+                        network_mode: Some("none".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let created = match created {
+            Ok(created) => created,
+            Err(e) => {
+                drop(reader);
+                return Err(format!("create a container to read the image: {e}"));
+            }
+        };
+        reader.container = Some(created.id.clone());
+        let mut out: [Option<String>; N] = std::array::from_fn(|_| None);
+        for (slot, path) in out.iter_mut().zip(paths) {
+            let mut archive = Vec::new();
+            let mut stream = self.client.download_from_container(
+                &created.id,
+                Some(DownloadFromContainerOptions {
+                    path: path.to_string(),
+                }),
+            );
+            let mut read = true;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => archive.extend_from_slice(&bytes),
+                    Err(_) => {
+                        read = false;
+                        break;
+                    }
+                }
+            }
+            if read {
+                *slot = crate::sandbox_identity::first_file(&archive)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+            }
+        }
+        // Dropped, not released: the removal then runs on its own, and a
+        // cancel that lands while it is under way cannot cut it short.
+        drop(reader);
+        Ok(out)
     }
 
     /// The seccomp choice for the runtime behind the socket. A
@@ -700,16 +846,20 @@ impl DockerSandbox {
         // runtime takes it. Decided before anything is provisioned, so
         // a refusal here leaves nothing behind.
         let seccomp = self.seccomp().await?;
+        let identity = self.identity_binds().await;
 
         let container_config = ContainerCreateBody {
             image: Some(self.config.image.clone()),
             cmd: Some(vec!["sh".into(), "-c".into(), command.into()]),
             working_dir: Some("/workspace".into()),
-            user: Some("1000:1000".into()),
+            user: Some(format!("{SANDBOX_ID}:{SANDBOX_ID}")),
             env,
             host_config: Some({
                 let mut host = build_host_config(&self.config, &workspace_str, decision);
                 wirken_sandbox::seccomp::apply(&mut host, &seccomp);
+                // `/etc/passwd` and `/etc/group` with a name for the
+                // sandbox's uid, read-only over the image's own.
+                host.binds.get_or_insert_with(Vec::new).extend(identity);
                 host
             }),
             labels: Some(exec_labels(&self.config.instance)),

@@ -5635,6 +5635,47 @@ async fn an_exec_returns_both_streams_with_no_daemon_log() {
     assert!(long.output.ends_with("... (truncated)"));
 }
 
+/// The sandbox's uid has a name in its container. On the default image,
+/// which names nothing at 1000, `whoami` and `id` answer `wirken`; an
+/// image that names its own user at 1000 keeps that name. The uid is
+/// still 1000 and the root still read-only.
+#[tokio::test]
+async fn whoami_names_the_sandbox_user_in_its_container() {
+    use crate::sandbox::{DockerSandbox, SandboxConfig, SandboxMode, detect_image, detect_runtime};
+
+    if detect_runtime().await.is_none() {
+        eprintln!("skipping: Docker is not available on this host");
+        return;
+    }
+    let script = "whoami; id -un; id -gn; id -u; id -g; touch /etc/x 2>/dev/null || echo read-only";
+    let tmp = TempDir::new().unwrap();
+    for (image, name) in [
+        ("debian:bookworm-slim", "wirken"),
+        ("node:22-slim", "node"),
+        ("golang:1.26-alpine", "wirken"),
+    ] {
+        if !detect_image(image).await {
+            eprintln!("skipping {image}: not pulled on this host");
+            continue;
+        }
+        let sandbox = DockerSandbox::new(SandboxConfig {
+            mode: SandboxMode::ExecOnly,
+            image: image.into(),
+            ..Default::default()
+        })
+        .expect("sandbox");
+        for _ in 0..2 {
+            let r = sandbox.exec(script, tmp.path(), None).await.expect("exec");
+            assert!(r.success, "{image}: {}", r.output);
+            assert_eq!(
+                r.output,
+                format!("{name}\n{name}\n{name}\n1000\n1000\nread-only\n"),
+                "{image}"
+            );
+        }
+    }
+}
+
 #[test]
 fn host_config_without_egress_network_has_no_networking() {
     use crate::sandbox::{EgressDecision, SandboxConfig, build_host_config};
@@ -20475,7 +20516,9 @@ mod chat_cancel {
         });
 
         let docker = bollard::Docker::connect_with_local_defaults().unwrap();
-        let count = || async {
+        // Every container of this instance: the exec's, and the one the
+        // sandbox reads the image's user names from before it.
+        let names = || async {
             docker
                 .list_containers(Some(bollard::query_parameters::ListContainersOptions {
                     all: true,
@@ -20487,17 +20530,24 @@ mod chat_cancel {
                 }))
                 .await
                 .unwrap()
-                .len()
+                .into_iter()
+                .flat_map(|c| c.names.unwrap_or_default())
+                .collect::<Vec<_>>()
         };
-        let mut running = 0;
+        let count = || async { names().await.len() };
+        // The cancel lands once the exec's own container is running.
+        let mut running = false;
         for _ in 0..200 {
-            running = count().await;
-            if running > 0 {
+            running = names()
+                .await
+                .iter()
+                .any(|n| n.trim_start_matches('/').starts_with("wirken-sandbox-"));
+            if running {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert_eq!(running, 1, "the exec container never appeared");
+        assert!(running, "the exec container never appeared");
         assert_eq!(
             cancel_session_turns("cancel-box", session, cancel("webchat:tab", 0)),
             1

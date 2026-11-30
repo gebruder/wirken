@@ -10,6 +10,16 @@ tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- `whoami`, `id -un` and anything else that looks the exec sandbox's uid up by
+  name answer inside the container. Where the image names no user or group at
+  1000, as `debian:bookworm-slim` does not, `/etc/passwd` and `/etc/group` are
+  the image's own with a `wirken` entry added, bound read-only. The uid and the
+  read-only root are unchanged, and an image that names 1000 keeps its name
+  (`whoami_names_the_sandbox_user_in_its_container`). Found in a live Discord
+  run by @olive-mm.
+
 ## [3.6.3] - 2026-11-29
 
 ### Operator notes
