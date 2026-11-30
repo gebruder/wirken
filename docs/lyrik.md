@@ -1832,6 +1832,10 @@ wirken lyrik validate --path findings.json
 Rejected candidates appear in SARIF as suppressed results. See
 [lyrik-brocards.md](lyrik-brocards.md#sarif).
 
+A written assessment drawn from one or more runs follows
+[lyrik-report-template.md](lyrik-report-template.md): the three statuses, a
+CVSS v4.0 score per finding, and a fixed section order.
+
 Every run writes the per-run `audit.log` with no opt-out, each row carrying
 the run ID. The SARIF report carries the same ID as `automationDetails.id`
 (`lyrik/run/<run-id>`) and on every finding result (a rejection result carries
