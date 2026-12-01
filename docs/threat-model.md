@@ -329,7 +329,8 @@ What each control leaves outside it, stated once. Other pages link here.
 - A process running as the Wirken OS user is outside every control below. It
   can read the vault key file, the audit signing key and the operator key,
   and rewrite any file in the data directory. Adapters, the MCP proxy and
-  hook processes run as that user.
+  hook processes run as that user; on Linux the first two run under
+  Landlock rules that leave out those files (see Processes).
 - Wirken ships no AppArmor or SELinux policy. Container isolation is that of
   the container runtime.
 
@@ -339,9 +340,22 @@ What each control leaves outside it, stated once. Other pages link here.
   with its MCP endpoint run in the gateway
   process and share its address space, the vault, the audit writer, the
   permission store and the MCP proxy.
-- Channel adapters and the MCP proxy are separate processes. They are not
-  sandboxed. The gateway hands an adapter its own channel's credentials on
-  stdin and no others.
+- Channel adapters and the MCP proxy are separate processes. The gateway
+  hands an adapter its own channel's credentials on stdin and no others. On
+  Linux, with Landlock ABI 3 or later, the gateway confines each between fork
+  and exec (`crates/cli/src/commands/child_confine.rs`). An adapter reads and
+  executes the system's directories and its own program and writes only
+  `/dev/null` and, for Matrix, `matrix-state/`: no vault, no key file, no
+  data directory, no home. The MCP proxy reads and executes the system's
+  directories and the home directory, and reads and writes the data
+  directory, the temporary directory, `/dev/shm` and `XDG_RUNTIME_DIR`, all
+  less `vault.db` and its siblings, `keychain/`, `operator/`, the audit and
+  skill signing keys and each agent's `identity.key`. Neither has a network
+  rule or a seccomp filter, and Landlock does not hold a connect to a Unix
+  socket, so both reach every socket at the Wirken UID. The rules are fixed
+  at spawn: an entry the proxy's rules name one by one, as the data
+  directory's are, does not cover a file created later in its place. On a
+  kernel without the ABI each runs unconfined and the gateway logs a warning.
 - Channel separation is the process boundary, an Ed25519 handshake and a
   per-frame check of declared against authenticated channel. The typed
   `SessionHandle<Channel>` API is not on the production message path, and the

@@ -6,7 +6,9 @@ can be run on a Wirken host to confirm.
 
 This document covers the runtime sandbox only. Process-level isolation between
 adapters (one OS process per channel) and IPC boundary properties live in
-[architecture.md](architecture.md). Permission tiers live in
+[architecture.md](architecture.md); the Landlock rules the gateway puts an
+adapter and the MCP proxy under, whatever the mode, in
+[threat-model.md](threat-model.md#processes). Permission tiers live in
 [permissions-and-identity.md](permissions-and-identity.md).
 
 ## Modes

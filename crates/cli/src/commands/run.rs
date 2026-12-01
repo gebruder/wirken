@@ -1696,6 +1696,13 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 };
                 let mut cmd = Command::new(&exe);
                 adapter_handoff::configure_adapter_command(&mut cmd, &adapter_id, &data_dir, &sock);
+                #[cfg(target_os = "linux")]
+                if let Err(e) = super::child_confine::confine(
+                    &mut cmd,
+                    &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
+                ) {
+                    tracing::warn!("adapter {adapter_id} runs without its Landlock rules: {e}");
+                }
                 adapter_handoff::spawn_with_handoff(&mut cmd, handoff)
             };
             supervise_adapter(
@@ -1831,6 +1838,13 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 &socket,
                 &refresh_socket,
             );
+            #[cfg(target_os = "linux")]
+            if let Err(e) = super::child_confine::confine(
+                &mut cmd,
+                &super::child_confine::mcp_proxy_rules(&data_dir, &exe),
+            ) {
+                tracing::warn!("the MCP proxy runs without its Landlock rules: {e}");
+            }
             let result = adapter_handoff::spawn_with_handoff(&mut cmd, proxy_handoff);
             match result {
                 Ok(mut child) => {

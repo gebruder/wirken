@@ -8,6 +8,8 @@ pub mod audit;
 pub mod channel;
 #[cfg(unix)]
 pub mod chat;
+#[cfg(target_os = "linux")]
+pub mod child_confine;
 pub mod connection_tasks;
 pub mod credential;
 pub mod credential_binding;

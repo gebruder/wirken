@@ -131,7 +131,10 @@ token, its adapter key and its channel's entries), writes them to the
 adapter's stdin and closes the pipe. The adapter reads them once into a buffer
 it zeroes and passes the values to its constructor. Credentials are never
 written to environment variables or command lines, and the adapter's
-environment carries no vault passphrase.
+environment carries no vault passphrase. On Linux the adapter cannot open the vault either:
+the gateway puts it under Landlock rules before its program runs, which grant
+the system's directories and its own program and leave out the data directory
+and every key file ([threat-model.md](threat-model.md#processes)).
 
 The MCP proxy does not open the vault either. At spawn the gateway hands it,
 the same way, the credentials its `mcp.json` configs reference: stdio `vault:`

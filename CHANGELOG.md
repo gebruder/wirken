@@ -125,6 +125,15 @@ tagged.
 
 ### Changed
 
+- On Linux the gateway confines each adapter and the MCP proxy under Landlock
+  between fork and exec. An adapter reads the system and its own program and
+  writes only Matrix's `matrix-state/`: no vault, no key file, no data
+  directory, no home (`an_adapter_reads_no_vault_key_or_data_file`). The MCP
+  proxy reads the home directory and reads and writes the data directory, the
+  temporary directory and the memory-backed ones, less the vault and every key
+  file (`the_mcp_proxy_reaches_the_data_dir_but_the_vault_and_keys`). Its data
+  directory entries are fixed at start. A kernel without Landlock ABI 3 runs
+  them unconfined with a warning.
 - `wirken proxy archive redact --session` rewrites `user_message` and
   `assistant_message` content as well.
 - An MCP server with `"sandbox": "off"` runs under Landlock and the
