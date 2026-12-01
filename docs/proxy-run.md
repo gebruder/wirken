@@ -94,6 +94,22 @@ Each answered request is a `sandbox_egress_verdict` row like any other, with
 `escalated` set and `sensitivity_basis` naming the operator key that answered,
 `operator:<key>`, or `operator:unanswered`.
 
+## Instruction files
+
+A coding client takes instructions from files in the workspace. At start the
+run reads each file `--instruction` names, by its path from the workspace
+root (`AGENTS.md` unless named), and records its SHA-256 on
+`proxy_run_started`. A name that leaves the workspace, a link, or a file over
+1 MiB refuses the run; a name with no file is skipped.
+
+With `--require-signed-instructions`, each file present must verify against
+the skill registry root (`wirken skills trust-root`), signed with `wirken
+skills sign-instruction` ([signing.md](signing.md#instruction-file-signing)),
+or the run is refused before anything starts. The row records each signer.
+The bytes that verified are copied beside the run's home and mounted
+read-only over the file's path, so the client reads what was checked and
+cannot rewrite it during the run.
+
 ## The client's home
 
 A workspace has one home, kept between runs, under
@@ -264,6 +280,8 @@ removed.
 - An allowed host is allowed for the whole run. Without `--egress-ask`,
   hosts are named at the start and none can be added while the run lasts.
   With it, an answer cannot be taken back during the run.
+- An instruction file absent at start is not protected: the client can
+  create it. Only the files `--instruction` names are read or checked.
 - A package registry named with `--egress` serves whatever it serves. No age
   gate or allowlist applies to the packages fetched from it.
 - No Docker inside the container.

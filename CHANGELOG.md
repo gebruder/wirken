@@ -48,6 +48,14 @@ tagged.
   (`an_unnamed_host_is_asked_about_once_and_the_answer_holds`,
   `a_run_egress_question_is_a_pending_approval_the_operator_answers`). An
   unanswered question is a refusal; `proxy_run_started` records `egress_ask`.
+- `wirken proxy run` records the SHA-256 of the workspace's instruction files
+  (`--instruction`, `AGENTS.md` by default) on `proxy_run_started`. With
+  `--require-signed-instructions` each must verify against the skill registry
+  root, and is mounted read-only as verified
+  (`instruction_files_are_hashed_and_signed_ones_are_mounted_read_only`).
+  `wirken skills sign-instruction` signs one, bound to its path, under a
+  domain no skill signature verifies in
+  (`an_instruction_file_verifies_only_as_signed`).
 
 ## [3.6.4] - 2026-12-01
 

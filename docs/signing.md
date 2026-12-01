@@ -117,6 +117,25 @@ Replacing it with a root the attacker holds lets that attacker's delegated
 skills load, which needs gateway-UID write on a host where they already hold
 it.
 
+## Instruction file signing
+
+The files a `wirken proxy run` client reads its instructions from can be
+signed under the same registry root, for `--require-signed-instructions`
+([proxy-run.md](proxy-run.md#instruction-files)):
+
+```bash
+wirken skills sign-instruction <workspace> AGENTS.md --root-key <offline-root-seed>
+```
+
+The signature is Ed25519 over SHA-256 of `wirken-instruction-file/v1\0`, the
+file's path from the workspace root, a NUL, and its content, so a skill's
+signature never verifies as one and a signed file moved to another path does
+not verify there. Beside the file go `<file>.sig`, `<file>.pub` (the signer)
+and `<file>.deleg` (the root's signature over the signer's key). A file
+verifies only with a signer the configured root delegated; there is no
+self-signed floor. Source: `instruction_digest`, `sign_instruction_file` and
+`verify_instruction_file` in `crates/gateway/src/skill_registry.rs`.
+
 ## MCP entry signing
 
 `mcp.json` entries can carry an Ed25519 signature over the entry's canonical

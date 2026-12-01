@@ -866,6 +866,23 @@ enum SkillCommands {
     /// List installed skills
     List,
     /// Sign a skill directory with Ed25519
+    /// Sign an instruction file a `proxy run` client reads, delegated
+    /// under the registry root, for `--require-signed-instructions`.
+    /// Writes `<file>.sig`, `<file>.pub` and `<file>.deleg` beside it.
+    SignInstruction {
+        /// The workspace the file is in.
+        workspace: String,
+        /// The file's path from the workspace root, as `--instruction`
+        /// names it.
+        path: String,
+        /// Path to the root Ed25519 private seed (hex).
+        #[arg(long)]
+        root_key: String,
+        /// Sign with this Ed25519 private seed instead of
+        /// `<data_dir>/signing-key.hex`.
+        #[arg(long)]
+        key: Option<String>,
+    },
     Sign {
         /// Path to skill directory
         dir: String,
@@ -1563,6 +1580,16 @@ enum ProxyCommands {
         /// `wirken permissions pending`. An answer holds for the run.
         #[arg(long)]
         egress_ask: bool,
+        /// An instruction file the client reads, by its path from the
+        /// workspace root. Its hash is recorded at start. Repeat for
+        /// more; the default is AGENTS.md.
+        #[arg(long = "instruction", default_value = "AGENTS.md")]
+        instructions: Vec<String>,
+        /// Refuse the run unless each instruction file present verifies
+        /// against the skill registry root, and mount each read-only as
+        /// verified.
+        #[arg(long)]
+        require_signed_instructions: bool,
         /// An upstream from proxy.json the run's token may reach.
         /// Repeat for more.
         #[arg(long = "upstream")]
@@ -1869,6 +1896,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
             match cmd {
                 SkillCommands::Install { .. } => "install",
                 SkillCommands::Sign { .. } => "sign",
+                SkillCommands::SignInstruction { .. } => "sign-instruction",
                 SkillCommands::SignIndex { .. } => "sign-index",
                 SkillCommands::TrustRoot { .. } => "trust-root",
                 SkillCommands::RestoreBundled => "restore-bundled",
@@ -2553,6 +2581,8 @@ async fn main() -> Result<()> {
             read_only,
             egress,
             egress_ask,
+            instructions,
+            require_signed_instructions,
             upstreams,
             models,
             ceiling_usd,
@@ -2579,6 +2609,8 @@ async fn main() -> Result<()> {
                 read_only,
                 egress,
                 egress_ask,
+                instructions,
+                require_signed_instructions,
                 grant,
                 command,
             })
@@ -2655,6 +2687,12 @@ async fn main() -> Result<()> {
             SkillCommands::Search { query } => commands::skills::search(&query).await,
             SkillCommands::Install { name } => commands::skills::install(&name).await,
             SkillCommands::List => commands::skills::list().await,
+            SkillCommands::SignInstruction {
+                workspace,
+                path,
+                root_key,
+                key,
+            } => commands::skills::sign_instruction(&workspace, &path, &root_key, key.as_deref()),
             SkillCommands::Sign { dir, root_key, key } => {
                 commands::skills::sign(&dir, root_key.as_deref(), key.as_deref()).await
             }

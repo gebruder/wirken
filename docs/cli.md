@@ -6,7 +6,8 @@ rather than restated.
 A subcommand that changes authority or configuration refuses to run inside
 a Wirken `exec` (`WIRKEN_EXEC` set) and records an `operator_command_refused`
 row on the `gateway-operator` lane: `permissions approve`, `revoke`,
-`pending approve` and `pending deny`; `skills install`, `sign`, `sign-index`,
+`pending approve` and `pending deny`; `skills install`, `sign`,
+`sign-instruction`, `sign-index`,
 `trust-root`, `restore-bundled` and `migrate`; `mcp authorize` and `sign`;
 every `credentials` subcommand but `list` and `show`; `vault reset` and
 `migrate`; `audit acknowledge`; every `agents` subcommand but `list`;
@@ -433,6 +434,7 @@ wirken skills search <QUERY>
 wirken skills install <NAME>
 wirken skills list
 wirken skills sign <DIR> [--key <SEED>] [--root-key <OFFLINE_ROOT_SEED>]
+wirken skills sign-instruction <WORKSPACE> <PATH> --root-key <OFFLINE_ROOT_SEED> [--key <SEED>]
 wirken skills sign-index <INDEX> --root-key <OFFLINE_ROOT_SEED> --skills-dir <CHECKOUT> [--url-prefix <URL>]
 wirken skills verify <DIR> [--strict]
 wirken skills trust-root <PUBKEY_HEX> [--yes]
@@ -498,7 +500,8 @@ wirken proxy identity map <GRANT-SET> (--claim-value <VALUE> | --subject <SUB>)
 wirken proxy identity unmap (--claim-value <VALUE> | --subject <SUB>)
 wirken proxy identity list
 wirken proxy run --image <IMAGE> [--workspace DIR] [--read-only DIR]... [--egress HOST]...
-                 [--egress-ask] [--upstream U] [--model M] [--ceiling-usd N] [--ceiling-calls N]
+                 [--egress-ask] [--instruction PATH]... [--require-signed-instructions]
+                 [--upstream U] [--model M] [--ceiling-usd N] [--ceiling-calls N]
                  [--window hour|day|week] [--mcp-server S] [--agent A] -- <COMMAND>...
 ```
 

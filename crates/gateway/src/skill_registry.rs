@@ -730,6 +730,104 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The digest an instruction file's signature is over: its path from
+/// the workspace root and its content, under a domain of their own, so
+/// a skill's signature never verifies as one, and a signed file moved to
+/// another path does not verify there.
+pub fn instruction_digest(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wirken-instruction-file/v1\0");
+    hasher.update(name.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(content);
+    hasher.finalize().to_vec()
+}
+
+/// The three files beside an instruction file at `path`: its
+/// signature, its signer's key, and the root's delegation of that key.
+fn instruction_sidecars(path: &Path) -> [std::path::PathBuf; 3] {
+    let with = |ext: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(ext);
+        std::path::PathBuf::from(name)
+    };
+    [with(".sig"), with(".pub"), with(".deleg")]
+}
+
+/// Sign the instruction file at `path`, named `name` from its workspace
+/// root, with `signer`, delegated by `root`: writes `<file>.sig`,
+/// `<file>.pub` and `<file>.deleg` beside it.
+pub fn sign_instruction_file(
+    path: &Path,
+    name: &str,
+    signer: &SigningKey,
+    root: &SigningKey,
+) -> Result<(), GatewayError> {
+    let content = std::fs::read(path)
+        .map_err(|e| GatewayError::Config(format!("read {}: {e}", path.display())))?;
+    let signature = signer.sign(&instruction_digest(name, &content));
+    let delegation = root.sign(&signer.verifying_key().to_bytes());
+    let [sig, key, deleg] = instruction_sidecars(path);
+    for (at, hex) in [
+        (sig, hex_encode(&signature.to_bytes())),
+        (key, hex_encode(&signer.verifying_key().to_bytes())),
+        (deleg, hex_encode(&delegation.to_bytes())),
+    ] {
+        std::fs::write(&at, hex)
+            .map_err(|e| GatewayError::Config(format!("write {}: {e}", at.display())))?;
+    }
+    Ok(())
+}
+
+/// Verify `content`, the instruction file at `path` named `name`,
+/// against the files beside it: its signer must be delegated by `root`
+/// and its signature must be over this name and this content.
+pub fn verify_instruction_file(
+    path: &Path,
+    name: &str,
+    content: &[u8],
+    root: &VerifyingKey,
+) -> Result<VerifyResult, GatewayError> {
+    let [sig, key, deleg] = instruction_sidecars(path);
+    let read = |at: &Path| match std::fs::read_to_string(at) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GatewayError::Config(format!("read {}: {e}", at.display()))),
+    };
+    let (Some(sig), Some(key)) = (read(&sig)?, read(&key)?) else {
+        return Ok(VerifyResult::Unsigned);
+    };
+    let Some(deleg) = read(&deleg)? else {
+        return Ok(VerifyResult::Invalid);
+    };
+    let bytes = |hex: &str, len: usize| hex_decode(hex.trim()).ok().filter(|b| b.len() == len);
+    let (Some(sig), Some(key_bytes), Some(deleg)) =
+        (bytes(&sig, 64), bytes(&key, 32), bytes(&deleg, 64))
+    else {
+        return Ok(VerifyResult::Invalid);
+    };
+    let as_sig = |b: &[u8]| {
+        let mut arr = [0u8; 64];
+        arr.copy_from_slice(b);
+        Signature::from_bytes(&arr)
+    };
+    let mut key_arr = [0u8; 32];
+    key_arr.copy_from_slice(&key_bytes);
+    let Ok(signer) = VerifyingKey::from_bytes(&key_arr) else {
+        return Ok(VerifyResult::Invalid);
+    };
+    if root.verify_strict(&key_bytes, &as_sig(&deleg)).is_err()
+        || signer
+            .verify_strict(&instruction_digest(name, content), &as_sig(&sig))
+            .is_err()
+    {
+        return Ok(VerifyResult::Invalid);
+    }
+    Ok(VerifyResult::Valid {
+        signer: hex_encode(&key_bytes),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1468,5 +1566,53 @@ mod tests {
             Some(root.verifying_key())
         );
         assert_eq!(parse_bundled_registry_pubkey(""), None);
+    }
+
+    /// A signed instruction file verifies under its root at its own
+    /// path; changed content, another path, another root, a signer the
+    /// root did not delegate, and a skill signature do not.
+    #[test]
+    fn an_instruction_file_verifies_only_as_signed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("AGENTS.md");
+        std::fs::write(&path, "Run the tests before you push.").unwrap();
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let root = SigningKey::from_bytes(&[2; 32]);
+        let other_root = SigningKey::from_bytes(&[3; 32]);
+        sign_instruction_file(&path, "AGENTS.md", &signer, &root).unwrap();
+        let content = std::fs::read(&path).unwrap();
+        let verify = |name: &str, content: &[u8], root: &SigningKey| {
+            verify_instruction_file(&path, name, content, &root.verifying_key()).unwrap()
+        };
+        assert!(matches!(
+            verify("AGENTS.md", &content, &root),
+            VerifyResult::Valid { .. }
+        ));
+        assert_eq!(verify("AGENTS.md", b"Push.", &root), VerifyResult::Invalid);
+        assert_eq!(
+            verify("docs/AGENTS.md", &content, &root),
+            VerifyResult::Invalid
+        );
+        assert_eq!(
+            verify("AGENTS.md", &content, &other_root),
+            VerifyResult::Invalid
+        );
+
+        // A signer the root never delegated.
+        let stranger = SigningKey::from_bytes(&[4; 32]);
+        sign_instruction_file(&path, "AGENTS.md", &stranger, &other_root).unwrap();
+        assert_eq!(verify("AGENTS.md", &content, &root), VerifyResult::Invalid);
+
+        // A signature over the bytes alone, as a skill's is.
+        let skill_sig = signer.sign(&Sha256::digest(&content));
+        std::fs::write(
+            tmp.path().join("AGENTS.md.sig"),
+            hex_encode(&skill_sig.to_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify("AGENTS.md", &content, &root), VerifyResult::Invalid);
+
+        std::fs::remove_file(tmp.path().join("AGENTS.md.sig")).unwrap();
+        assert_eq!(verify("AGENTS.md", &content, &root), VerifyResult::Unsigned);
     }
 }

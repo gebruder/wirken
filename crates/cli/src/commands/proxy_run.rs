@@ -89,6 +89,11 @@ pub struct RunRequest {
     pub egress: Vec<String>,
     /// Put a host the run does not name to the operator.
     pub egress_ask: bool,
+    /// Instruction files, by path from the workspace root.
+    pub instructions: Vec<String>,
+    /// Refuse the run unless each instruction file present verifies
+    /// against the skill registry root.
+    pub require_signed_instructions: bool,
     pub grant: TokenGrant,
     pub command: Vec<String>,
 }
@@ -130,6 +135,9 @@ pub struct RunPlan {
     pub binds: Vec<Bind>,
     pub egress: Vec<String>,
     pub egress_ask: bool,
+    /// The instruction files found at start, as recorded.
+    pub instructions: Vec<wirken_audit::InstructionFile>,
+    pub instructions_signed: bool,
     pub command: Vec<String>,
     /// Where the host's listener answers.
     pub listener: SocketAddr,
@@ -221,12 +229,41 @@ pub fn plan(
         bail!("no command to run: give it after --");
     }
     let mut binds = Vec::new();
+    let mut instructions = Vec::new();
     if let Some(workspace) = &request.workspace {
+        let source = bindable(workspace, "--workspace", data_dir)?;
+        let found = instruction_files(
+            &source,
+            &request.instructions,
+            request.require_signed_instructions,
+            data_dir,
+        )?;
         binds.push(Bind {
-            source: bindable(workspace, "--workspace", data_dir)?,
+            source,
             target: WORKSPACE_TARGET.to_string(),
             writable: true,
         });
+        // Each verified file is mounted read-only over its path, as the
+        // bytes that verified, so the client reads what was checked and
+        // cannot rewrite it.
+        if request.require_signed_instructions {
+            let copies = home.parent().unwrap_or(home).join("instructions");
+            std::fs::create_dir_all(&copies)
+                .with_context(|| format!("create {}", copies.display()))?;
+            for (n, (file, content)) in found.iter().enumerate() {
+                let copy = copies.join(format!("{n}"));
+                std::fs::write(&copy, content)
+                    .with_context(|| format!("write {}", copy.display()))?;
+                binds.push(Bind {
+                    source: copy,
+                    target: format!("{WORKSPACE_TARGET}/{}", file.path),
+                    writable: false,
+                });
+            }
+        }
+        instructions = found.into_iter().map(|(file, _)| file).collect();
+    } else if request.require_signed_instructions {
+        bail!("--require-signed-instructions needs a --workspace to read them from");
     }
     if request.read_only.len() > MAX_READ_ONLY {
         bail!("at most {MAX_READ_ONLY} --read-only folders");
@@ -272,9 +309,89 @@ pub fn plan(
         binds,
         egress,
         egress_ask: request.egress_ask,
+        instructions,
+        instructions_signed: request.require_signed_instructions,
         command: request.command.clone(),
         listener: listener_address(config)?,
     })
+}
+
+/// The most an instruction file is read to.
+const MAX_INSTRUCTION_BYTES: u64 = 1024 * 1024;
+
+/// The instruction files `names` names in `workspace`, each with its
+/// hash and content; with `require_signed`, each verified against the
+/// skill registry root, or the run is refused. A name that leaves the
+/// workspace, a link, or a file over 1 MiB refuses the run. A name with
+/// no file is skipped.
+fn instruction_files(
+    workspace: &Path,
+    names: &[String],
+    require_signed: bool,
+    data_dir: &Path,
+) -> Result<Vec<(wirken_audit::InstructionFile, Vec<u8>)>> {
+    let root = if require_signed {
+        Some(
+            wirken_gateway::skill_registry::load_registry_root(data_dir).map_err(|e| {
+                anyhow::anyhow!(
+                    "--require-signed-instructions verifies against the skill registry root: \
+                     {e}. Set one with `wirken skills trust-root`"
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut found = Vec::new();
+    for name in names {
+        if wirken_agent::workspace_history::row_path(name).as_deref() != Some(name.as_str()) {
+            bail!("--instruction {name:?} is not a plain path inside the workspace");
+        }
+        let path = workspace.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => bail!("instruction file {name}: {e}"),
+        };
+        if !meta.is_file() {
+            bail!("instruction file {name} is not a regular file");
+        }
+        if meta.len() > MAX_INSTRUCTION_BYTES {
+            bail!("instruction file {name} is over {MAX_INSTRUCTION_BYTES} bytes");
+        }
+        let content = std::fs::read(&path).with_context(|| format!("instruction file {name}"))?;
+        let signer = match &root {
+            None => None,
+            Some(root) => {
+                use wirken_gateway::skill_registry::{VerifyResult, verify_instruction_file};
+                match verify_instruction_file(&path, name, &content, root)
+                    .map_err(|e| anyhow::anyhow!("instruction file {name}: {e}"))?
+                {
+                    VerifyResult::Valid { signer } => Some(signer),
+                    VerifyResult::Unsigned => bail!(
+                        "instruction file {name} is not signed; sign it with `wirken skills \
+                         sign-instruction`, or run without --require-signed-instructions"
+                    ),
+                    VerifyResult::Invalid => bail!(
+                        "instruction file {name} does not verify against the skill registry \
+                         root: its content, its path or its signer's delegation differs from \
+                         what was signed"
+                    ),
+                }
+            }
+        };
+        found.push((
+            wirken_audit::InstructionFile {
+                path: name.clone(),
+                sha256: wirken_audit::HashHex(wirken_agent::workspace_history::sha256_hex(
+                    &content,
+                )),
+                signer,
+            },
+            content,
+        ));
+    }
+    Ok(found)
 }
 
 /// What the container body takes from the run's route and runtime.
@@ -1032,6 +1149,8 @@ async fn attached(
             mounts: plan.binds.iter().map(Bind::summary).collect(),
             egress_hosts: plan.egress.clone(),
             egress_ask: plan.egress_ask,
+            instructions: plan.instructions.clone(),
+            instructions_signed: plan.instructions_signed,
             memory_bytes: MEMORY_BYTES,
             pids: PIDS,
             nano_cpus: NANO_CPUS,
@@ -1222,6 +1341,8 @@ mod tests {
             read_only: vec![dirs.join("docs")],
             egress: vec!["registry.npmjs.org".into(), "*.github.com".into()],
             egress_ask: false,
+            instructions: vec!["AGENTS.md".into()],
+            require_signed_instructions: false,
             grant: TokenGrant::default(),
             command: vec!["my-agent".into()],
         }
@@ -1235,6 +1356,72 @@ mod tests {
         }
         let data = tmp.path().join("data");
         (tmp, data)
+    }
+
+    /// An instruction file's hash is recorded at start. Under
+    /// `--require-signed-instructions` an unsigned file refuses the run,
+    /// and a signed one is recorded with its signer and mounted
+    /// read-only over its path as the bytes that verified. A link is
+    /// refused either way.
+    #[test]
+    fn instruction_files_are_hashed_and_signed_ones_are_mounted_read_only() {
+        use ed25519_dalek::SigningKey;
+        let (tmp, data) = dirs();
+        let work = tmp.path().join("work");
+        let home = home_for(&data, Some(&work));
+        std::fs::create_dir_all(&home).unwrap();
+        let config = config("127.0.0.1:18791", false);
+        std::fs::write(work.join("AGENTS.md"), "Run the tests.").unwrap();
+        let hash = wirken_agent::workspace_history::sha256_hex(b"Run the tests.");
+
+        let open = plan(&request(tmp.path()), &data, &config, &home).unwrap();
+        assert_eq!(open.instructions.len(), 1);
+        assert_eq!(open.instructions[0].sha256.0, hash);
+        assert_eq!(open.instructions[0].signer, None);
+        assert!(
+            !open
+                .binds
+                .iter()
+                .any(|b| b.target == "/workspace/AGENTS.md")
+        );
+
+        let root = SigningKey::from_bytes(&[5; 32]);
+        wirken_gateway::skill_registry::save_registry_root(
+            &data,
+            &wirken_gateway::skill_registry::hex_encode_public(&root.verifying_key().to_bytes()),
+        )
+        .unwrap();
+        let strict = RunRequest {
+            require_signed_instructions: true,
+            ..request(tmp.path())
+        };
+        let refused = plan(&strict, &data, &config, &home).unwrap_err();
+        assert!(refused.to_string().contains("not signed"), "{refused}");
+
+        let signer = SigningKey::from_bytes(&[6; 32]);
+        wirken_gateway::skill_registry::sign_instruction_file(
+            &work.join("AGENTS.md"),
+            "AGENTS.md",
+            &signer,
+            &root,
+        )
+        .unwrap();
+        let signed = plan(&strict, &data, &config, &home).unwrap();
+        assert!(signed.instructions[0].signer.is_some());
+        let mounted = signed
+            .binds
+            .iter()
+            .find(|b| b.target == "/workspace/AGENTS.md")
+            .expect("the verified file is mounted");
+        assert!(!mounted.writable);
+        assert_eq!(std::fs::read(&mounted.source).unwrap(), b"Run the tests.");
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(work.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(data.join("vault.db"), work.join("AGENTS.md")).unwrap();
+            assert!(plan(&request(tmp.path()), &data, &config, &home).is_err());
+        }
     }
 
     /// The listener is reached on loopback, wherever it is bound; one

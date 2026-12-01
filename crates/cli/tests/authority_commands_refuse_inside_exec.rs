@@ -116,6 +116,18 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
     ("skills", "install", &["skills", "install", "/nonexistent"]),
     (
         "skills",
+        "sign-instruction",
+        &[
+            "skills",
+            "sign-instruction",
+            "/nonexistent",
+            "AGENTS.md",
+            "--root-key",
+            "/nonexistent",
+        ],
+    ),
+    (
+        "skills",
         "trust-root",
         &["skills", "trust-root", "/nonexistent"],
     ),

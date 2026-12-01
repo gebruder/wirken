@@ -458,6 +458,53 @@ pub fn sign_index(
     Ok(())
 }
 
+/// `wirken skills sign-instruction`.
+pub fn sign_instruction(
+    workspace: &str,
+    path: &str,
+    root_key: &str,
+    key: Option<&str>,
+) -> Result<()> {
+    if wirken_agent::workspace_history::row_path(path).as_deref() != Some(path) {
+        anyhow::bail!("{path:?} is not a plain path from the workspace root");
+    }
+    let file = std::path::Path::new(workspace).join(path);
+    if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+        anyhow::bail!("{} is not a regular file", file.display());
+    }
+    let signer = match key {
+        Some(key) => read_root_seed(key).with_context(|| format!("--key {key}"))?,
+        None => {
+            let key_path = config().data_dir.join("signing-key.hex");
+            let hex = std::fs::read_to_string(&key_path).with_context(|| {
+                format!(
+                    "{}: pass --key, or run `wirken skills sign` once to make it",
+                    key_path.display()
+                )
+            })?;
+            let bytes = skill_registry::hex_decode_public(hex.trim())?;
+            let arr: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("{} is not a 32-byte seed", key_path.display()))?;
+            SigningKey::from_bytes(&arr)
+        }
+    };
+    let root = read_root_seed(root_key).with_context(|| format!("--root-key {root_key}"))?;
+    skill_registry::sign_instruction_file(&file, path, &signer, &root)?;
+    println!("  Signed (delegated): {path}");
+    println!(
+        "  Signer public key: {}",
+        skill_registry::hex_encode_public(&signer.verifying_key().to_bytes())
+    );
+    println!(
+        "  Delegated by root: {}",
+        skill_registry::hex_encode_public(&root.verifying_key().to_bytes())
+    );
+    println!("  Wrote {path}.sig, {path}.pub, {path}.deleg");
+    Ok(())
+}
+
 pub async fn sign(dir: &str, root_key: Option<&str>, key: Option<&str>) -> Result<()> {
     let skill_dir = std::path::Path::new(dir);
     if !skill_dir.join("SKILL.md").exists() {

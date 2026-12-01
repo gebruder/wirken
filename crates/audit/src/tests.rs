@@ -4239,6 +4239,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             mounts: Vec::new(),
             egress_hosts: Vec::new(),
             egress_ask: false,
+            instructions: Vec::new(),
+            instructions_signed: false,
             memory_bytes: 0,
             pids: 0,
             nano_cpus: 0,

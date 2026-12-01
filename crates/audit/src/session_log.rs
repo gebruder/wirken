@@ -605,6 +605,17 @@ pub enum SandboxRuntimeLabel {
     Host,
 }
 
+/// An instruction file a `proxy run` client reads, as the run found it
+/// at start: its path from the workspace root, the SHA-256 of its
+/// content, and, when its signature was checked, the signer's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionFile {
+    pub path: String,
+    pub sha256: HashHex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+}
+
 /// One file of an agent's workspace that a tool changed, or that a
 /// rollback put back: its path from the workspace root, and the SHA-256
 /// of its content before and after. `None` is no file.
@@ -2677,6 +2688,13 @@ pub enum SessionEvent {
         /// the operator.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         egress_ask: bool,
+        /// The instruction files in the workspace at start. With
+        /// `instructions_signed`, each was verified against the skill
+        /// registry root and is mounted read-only as verified.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        instructions: Vec<InstructionFile>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        instructions_signed: bool,
         memory_bytes: i64,
         pids: i64,
         nano_cpus: i64,
