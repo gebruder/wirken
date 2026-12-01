@@ -1880,6 +1880,12 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 match client.load_tools().await {
                     Ok(n) => {
                         println!("  MCP: {n} tools for agent:{agent_id}");
+                        for s in client.skipped() {
+                            println!(
+                                "  MCP: '{}' not started for agent:{agent_id}: {}",
+                                s.server, s.reason
+                            );
+                        }
                         cfg.mcp_client = Some(Arc::new(tokio::sync::Mutex::new(client)));
                     }
                     Err(e) => {

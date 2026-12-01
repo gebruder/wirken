@@ -99,6 +99,15 @@ pub(crate) struct Tools {
     pub ask_first: u64,
     pub names: Vec<String>,
     pub skills: Vec<String>,
+    /// MCP servers that did not start, with why.
+    pub skipped: Vec<SkippedServer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct SkippedServer {
+    pub server: String,
+    pub reason: String,
 }
 
 /// The result of a chain check.
@@ -287,14 +296,22 @@ pub(crate) fn panels(status: &Status, verified: Option<&Verified>) -> Vec<Panel>
     let tools = match t.count {
         _ if t.busy => vec!["a turn is running; shown after it".to_string()],
         None => vec!["not known".to_string()],
-        Some(n) => vec![
-            format!(
-                "{n} tools · {} ask first · {} skills",
-                t.ask_first,
-                t.skills.len()
-            ),
-            t.names.join(", "),
-        ],
+        Some(n) => {
+            let mut lines = vec![
+                format!(
+                    "{n} tools · {} ask first · {} skills",
+                    t.ask_first,
+                    t.skills.len()
+                ),
+                t.names.join(", "),
+            ];
+            lines.extend(
+                t.skipped
+                    .iter()
+                    .map(|s| format!("MCP {} not started: {}", s.server, s.reason)),
+            );
+            lines
+        }
     };
 
     vec![
@@ -413,6 +430,23 @@ mod tests {
             "tools": { "count": 13, "ask_first": 5, "names": ["exec", "read_file"], "skills": [] }
         }))
         .unwrap()
+    }
+
+    /// An MCP server the proxy did not start is listed under the tools,
+    /// with why.
+    #[test]
+    fn the_tools_panel_lists_an_mcp_server_that_did_not_start_with_why() {
+        let mut s = status();
+        s.tools.skipped = vec![SkippedServer {
+            server: "crm".into(),
+            reason: "MCP HTTP initialize returned 406 Not Acceptable".into(),
+        }];
+        let tools = text(&panels(&s, None), "Tools");
+        assert!(
+            tools.contains("MCP crm not started: MCP HTTP initialize returned 406 Not Acceptable"),
+            "{tools}"
+        );
+        assert!(!text(&panels(&status(), None), "Tools").contains("not started"));
     }
 
     fn text(panels: &[Panel], title: &str) -> String {

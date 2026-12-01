@@ -35,6 +35,12 @@ tagged.
   the server answered
   (`each_call_after_initialize_carries_the_version_the_server_answered`).
   Reported by @wf-jaxley in #323.
+- An HTTP MCP server that does not start is listed with its error, without its
+  URL, in the `wirken chat` Tools panel and in the Connectors of the WebChat
+  Gateway page, not only in the log
+  (`an_http_server_that_does_not_start_is_listed_with_why`,
+  `the_tools_panel_lists_an_mcp_server_that_did_not_start_with_why`,
+  `a_connector_the_proxy_did_not_start_carries_why`).
 - `wirken chat` shows image syntax as written: `![alt](src)` reaches the
   reader as typed, not as a link (`an_image_shows_as_written`).
 - A turn cancelled while the exec sandbox is creating a container leaves no

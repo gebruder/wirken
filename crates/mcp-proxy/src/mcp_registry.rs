@@ -33,7 +33,7 @@ use crate::mcp_config::{McpAuth, McpConfig, McpServerConfig, StdioSandbox};
 use crate::mcp_signing::{McpVerifyResult, bundled_mcp_pubkey, verify_mcp_entry};
 use crate::mcp_transport::{HttpTransport, StdioTransport, Transport};
 use crate::supervise::{Failure, Pending};
-use crate::wire::ToolDefWire;
+use crate::wire::{SkippedServer, ToolDefWire};
 
 /// Sentinel session id for cross-cutting MCP load-time events.
 /// Parallels `gateway-hooks` used by the hook accept loop.
@@ -78,6 +78,37 @@ enum PreSpawnDecision {
 /// provider and the stdio start path. See [`crate::credentials`].
 pub use crate::credentials::SharedCredentials;
 
+/// The longest reason a skipped server is listed with.
+const SKIP_REASON_CHARS: usize = 300;
+
+/// Why an HTTP server did not start, as the surfaces that list tools
+/// show it: the entry's URL replaced, since those surfaces leave it in
+/// the config file, the server's own words on one line without control
+/// characters, and cut to [`SKIP_REASON_CHARS`].
+pub(crate) fn skip_reason(error: &str, url: &str) -> String {
+    let mut text = error.to_string();
+    let mut urls = vec![url.to_string()];
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        urls.push(parsed.to_string());
+    }
+    urls.sort_by_key(|u| std::cmp::Reverse(u.len()));
+    for u in urls.iter().filter(|u| !u.is_empty()) {
+        text = text.replace(u.as_str(), "the entry's URL");
+    }
+    let one_line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let words: Vec<&str> = one_line.split_whitespace().collect();
+    let joined = words.join(" ");
+    if joined.chars().count() <= SKIP_REASON_CHARS {
+        joined
+    } else {
+        let cut: String = joined.chars().take(SKIP_REASON_CHARS).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
 /// All MCP clients owned by the proxy, keyed by agent id.
 pub struct ProxyRegistry {
     /// agent_id → server_name → client
@@ -117,6 +148,9 @@ pub struct ProxyRegistry {
     /// when a vault value it reads changes. Contained ones have a
     /// supervisor for that.
     host_servers: Vec<HostServer>,
+    /// HTTP servers that did not start, per agent, with why, for the
+    /// surfaces that list an agent's tools.
+    skipped: HashMap<String, Vec<SkippedServer>>,
 }
 
 /// A stdio server run on the host, as loaded.
@@ -144,6 +178,7 @@ impl ProxyRegistry {
             deferred: Default::default(),
             audit: None,
             host_servers: Vec::new(),
+            skipped: HashMap::new(),
         }
     }
 
@@ -282,6 +317,7 @@ impl ProxyRegistry {
     ) -> Result<usize, ProxyError> {
         self.deferred.remove(agent_id);
         let mut clients = HashMap::new();
+        let mut skipped = Vec::new();
         let bundled_root = bundled_mcp_pubkey();
         if let Some(log) = audit {
             self.audit = Some(log.clone());
@@ -486,6 +522,10 @@ impl ProxyRegistry {
                             tracing::warn!(
                                 "MCP http server '{name}' (agent '{agent_id}') construction failed: {e}"
                             );
+                            skipped.push(SkippedServer {
+                                server: name.clone(),
+                                reason: skip_reason(&e.to_string(), url),
+                            });
                             continue;
                         }
                     };
@@ -494,6 +534,10 @@ impl ProxyRegistry {
                         tracing::warn!(
                             "MCP http server '{name}' (agent '{agent_id}') skipped: {e}"
                         );
+                        skipped.push(SkippedServer {
+                            server: name.clone(),
+                            reason: skip_reason(&e.to_string(), url),
+                        });
                         continue;
                     }
                     clients.insert(name.clone(), client);
@@ -502,6 +546,12 @@ impl ProxyRegistry {
         }
 
         let count = clients.len();
+        if skipped.is_empty() {
+            self.skipped.remove(agent_id);
+        } else {
+            skipped.sort_by(|a, b| a.server.cmp(&b.server));
+            self.skipped.insert(agent_id.to_string(), skipped);
+        }
         // Every configured server's costs, not only the ones that
         // started: a server a supervisor starts later is gated the same.
         let costs: HashMap<String, HashMap<String, u64>> = config
@@ -554,11 +604,18 @@ impl ProxyRegistry {
     /// Whether an agent has MCP servers: loaded now, or under a
     /// supervisor that may start them later. An agent whose servers all
     /// failed at load keeps its proxy connection on this, so the tools a
-    /// restart brings are offered on its next turn.
+    /// restart brings are offered on its next turn, and an agent whose
+    /// HTTP servers did not start keeps it so their reasons are listed.
     pub fn has_agent(&self, agent_id: &str) -> bool {
         self.by_agent.contains_key(agent_id)
             || self.supervised_agents.contains(agent_id)
             || self.deferred.contains(agent_id)
+            || self.skipped.contains_key(agent_id)
+    }
+
+    /// The agent's HTTP servers that did not start at its load, with why.
+    pub fn skipped(&self, agent_id: &str) -> Vec<SkippedServer> {
+        self.skipped.get(agent_id).cloned().unwrap_or_default()
     }
 
     /// Whether `agent_id` has servers loaded or under supervision, as
@@ -603,6 +660,7 @@ impl ProxyRegistry {
         self.host_servers.retain(|h| h.agent_id != agent_id);
         self.pending.retain(|p| p.agent_id != agent_id);
         self.supervised_agents.remove(agent_id);
+        self.skipped.remove(agent_id);
         self.deferred.insert(agent_id.to_string());
         count
     }

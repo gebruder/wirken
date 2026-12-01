@@ -25,7 +25,8 @@ use wirken_ipc::BoxStream;
 
 use wirken_mcp_proxy::wire::{
     AuthChallenge, AuthChallengeKind, AuthResponse, AuthResponseKind, HelloAck, HelloAckKind,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, ToolDefWire, handshake_signed_payload,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, SkippedServer, ToolDefWire,
+    handshake_signed_payload,
 };
 
 use crate::error::AgentError;
@@ -50,6 +51,9 @@ pub struct McpProxyClient {
     /// prefixed tool name, for the tools that declare one. A tool
     /// absent here has no declared cost and is not budget gated.
     tool_costs: std::collections::HashMap<String, u64>,
+    /// The HTTP servers the proxy did not start, from the last
+    /// [`Self::load_tools`].
+    skipped: Vec<SkippedServer>,
     has_servers: bool,
 }
 
@@ -135,6 +139,7 @@ impl McpProxyClient {
             next_id: 1,
             cached_tools: Vec::new(),
             tool_costs: std::collections::HashMap::new(),
+            skipped: Vec::new(),
             has_servers: ack.has_servers,
         })
     }
@@ -154,7 +159,8 @@ impl McpProxyClient {
         let req = Request::ListTools { id };
         let resp = self.rpc(req).await?;
         match resp {
-            Response::ListToolsResult { tools, .. } => {
+            Response::ListToolsResult { tools, skipped, .. } => {
+                self.skipped = skipped;
                 self.tool_costs = tools
                     .iter()
                     .filter_map(|t| t.cost_usd_micros.map(|c| (t.name.clone(), c)))
@@ -167,6 +173,12 @@ impl McpProxyClient {
                 "unexpected response to list_tools: {other:?}"
             ))),
         }
+    }
+
+    /// The HTTP servers the proxy did not start, each with why, as of
+    /// the most recent [`Self::load_tools`] call.
+    pub fn skipped(&self) -> &[SkippedServer] {
+        &self.skipped
     }
 
     /// Tool definitions cached from the most recent [`Self::load_tools`] call.

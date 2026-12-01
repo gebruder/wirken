@@ -275,7 +275,7 @@ async fn server_round_trip_empty_registry_with_auth() {
 
     let resp: Response = read_one_line(&mut stream).await;
     match resp {
-        Response::ListToolsResult { id, tools } => {
+        Response::ListToolsResult { id, tools, .. } => {
             assert_eq!(id, 1);
             assert!(tools.is_empty(), "empty registry should return zero tools");
         }
@@ -805,7 +805,10 @@ mod streamable_http {
 
     use crate::auth::NoAuth;
     use crate::mcp_client::McpClient;
+    use crate::mcp_config::McpConfig;
+    use crate::mcp_registry::ProxyRegistry;
     use crate::mcp_transport::{HttpTransport, Transport};
+    use crate::wire::{Response, SkippedServer};
 
     /// How the mock server answers.
     #[derive(Clone, Copy)]
@@ -817,12 +820,15 @@ mod streamable_http {
         stream: bool,
         /// The version `initialize` answers with.
         version: &'static str,
+        /// Answer `initialize` with this status line and body instead.
+        refuse: Option<(&'static str, &'static str)>,
     }
 
     const MOCK: Mock = Mock {
         session: None,
         stream: false,
         version: "2025-06-18",
+        refuse: None,
     };
 
     /// What one request carried.
@@ -914,6 +920,9 @@ mod streamable_http {
             );
         }
         let initialize = seen.method == "initialize";
+        if let (true, Some((status, body))) = (initialize, mock.refuse) {
+            return reply(status, "", "text/plain", body);
+        }
         if let (false, Some(issued)) = (initialize, mock.session) {
             match seen.session.as_deref() {
                 None => return reply("400 Bad Request", "", "text/plain", "no session id"),
@@ -1094,5 +1103,89 @@ mod streamable_http {
             versions,
             [None, answered.clone(), answered.clone(), answered]
         );
+    }
+
+    /// An HTTP server that does not start is kept with why: on one line,
+    /// without its URL, for the agent's list of tools. The agent keeps
+    /// its proxy connection for it, and the field is left out of a frame
+    /// when nothing was skipped, so an older peer reads the frame.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn an_http_server_that_does_not_start_is_listed_with_why() {
+        let (url, _) = streamable_server(Mock {
+            refuse: Some((
+                "500 Internal Server Error",
+                "upstream\r\n\x1b[31mdown\x1b[0m",
+            )),
+            ..MOCK
+        });
+        let (good, _) = streamable_server(MOCK);
+        let config: McpConfig = serde_json::from_value(serde_json::json!({"servers": {
+            "crm": {"transport": "http", "url": url},
+            "docs": {"transport": "http", "url": good},
+        }}))
+        .unwrap();
+        let mut registry = ProxyRegistry::new();
+        let credentials = Arc::new(crate::credentials::ProxyCredentials::new(
+            Default::default(),
+            None,
+        ));
+        let loaded = registry
+            .load_agent("agent-1", &config, credentials, None)
+            .await
+            .unwrap();
+        assert_eq!(loaded, 1);
+        let skipped = registry.skipped("agent-1");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].server, "crm");
+        let reason = &skipped[0].reason;
+        assert!(reason.contains("500 Internal Server Error"), "{reason}");
+        assert!(reason.contains("upstream"), "{reason}");
+        assert!(
+            !reason.contains(&url),
+            "the URL stays in the config: {reason}"
+        );
+        assert!(!reason.chars().any(char::is_control), "{reason:?}");
+        assert!(registry.has_agent("agent-1"));
+
+        let frame = serde_json::to_value(Response::ListToolsResult {
+            id: 1,
+            tools: Vec::new(),
+            skipped: skipped.clone(),
+        })
+        .unwrap();
+        assert_eq!(frame["skipped"][0]["server"], "crm");
+        let empty = serde_json::to_value(Response::ListToolsResult {
+            id: 1,
+            tools: Vec::new(),
+            skipped: Vec::new(),
+        })
+        .unwrap();
+        assert!(empty.get("skipped").is_none(), "{empty}");
+        let older: Response =
+            serde_json::from_str(r#"{"kind":"list_tools_result","id":1,"tools":[]}"#).unwrap();
+        assert!(matches!(
+            older,
+            Response::ListToolsResult { skipped, .. } if skipped == Vec::<SkippedServer>::new()
+        ));
+
+        // An agent whose only server did not start still has it listed.
+        let only: McpConfig = serde_json::from_value(serde_json::json!({"servers": {
+            "crm": {"transport": "http", "url": url},
+        }}))
+        .unwrap();
+        let mut registry = ProxyRegistry::new();
+        let credentials = Arc::new(crate::credentials::ProxyCredentials::new(
+            Default::default(),
+            None,
+        ));
+        let loaded = registry
+            .load_agent("agent-2", &only, credentials, None)
+            .await
+            .unwrap();
+        assert_eq!(loaded, 0);
+        assert!(registry.has_agent("agent-2"));
+        assert_eq!(registry.skipped("agent-2")[0].server, "crm");
+        registry.shutdown().await;
     }
 }

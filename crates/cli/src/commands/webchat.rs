@@ -3957,9 +3957,13 @@ function renderVaultRows(grid) {
         if (t && t.verified === true) right += ' · admitted';
         else if (t && t.verified === false) right += ' · refused';
         if (t && t.not_started) right += ' · not started (' + t.not_started + ')';
+        // An HTTP server the proxy did not start; the reason is the
+        // error it got, without the URL.
+        if (c.skipped) right += ' · not started';
         const parts = ['auth ' + (c.auth || 'none')];
         if (c.provider) parts.push('via ' + c.provider);
         if (Array.isArray(c.credentials) && c.credentials.length) parts.push('uses ' + c.credentials.join(', '));
+        if (c.skipped) parts.push('not started: ' + c.skipped);
         capRow(list, c.name, right, parts.join(' · '));
       }
       kvRow(grid, 'Connectors', disclosure(el('span', null, v.connectors.length + ' MCP'), list));
@@ -4760,7 +4764,8 @@ fn route_credentials(req: &Request<'_>, shared: &Shared) -> Response {
         Ok(agent) => agent,
         Err(body) => return Response::Complete(json_bad_request(body)),
     };
-    let body = credentials_snapshot(&shared.cfg, &agent);
+    let skipped = shared.factory.mcp_skipped(&agent);
+    let body = credentials_snapshot(&shared.cfg, &agent, skipped.as_deref());
     let body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
     Response::Complete(json_ok(&body))
 }
@@ -7289,9 +7294,12 @@ pub async fn capabilities_snapshot(
 /// Credential names without the vault key, and the MCP connectors
 /// reduced to what a panel may say. Withheld: every value in the vault,
 /// connector URLs and commands, environment values, key material.
+/// `skipped` is the proxy's list of HTTP servers that did not start,
+/// `None` when it could not be read.
 pub fn credentials_snapshot(
     cfg: &wirken_gateway::config::GatewayConfig,
     agent_id: &str,
+    skipped: Option<&[wirken_mcp_proxy::wire::SkippedServer]>,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     // An absent vault file is an empty store; a vault that cannot be
@@ -7433,6 +7441,9 @@ pub fn credentials_snapshot(
                         "signer_fingerprint": fp(signer_key),
                         "priced_tools": priced,
                         "trust": trust.get(name).cloned().unwrap_or(Value::Null),
+                        "skipped": skipped
+                            .and_then(|list| list.iter().find(|s| &s.server == name))
+                            .map(|s| s.reason.clone()),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -10521,6 +10532,39 @@ mod tests {
         );
     }
 
+    /// A connector the proxy did not start carries why, and the
+    /// Gateway page says it was not started and shows the reason.
+    #[test]
+    fn a_connector_the_proxy_did_not_start_carries_why() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = cfg_at(dir.path());
+        let mcp = cfg.mcp_config_path("default");
+        std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mcp,
+            r#"{"servers":{"crm":{"transport":"http","url":"https://crm.example/mcp"},"docs":{"transport":"http","url":"https://docs.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let skipped = [wirken_mcp_proxy::wire::SkippedServer {
+            server: "crm".into(),
+            reason: "MCP HTTP initialize returned 406 Not Acceptable".into(),
+        }];
+        let snap = credentials_snapshot(&cfg, "default", Some(&skipped));
+        let connectors = snap["connectors"].as_array().unwrap();
+        assert_eq!(connectors[0]["name"], "crm");
+        assert_eq!(
+            connectors[0]["skipped"],
+            "MCP HTTP initialize returned 406 Not Acceptable"
+        );
+        assert!(connectors[1]["skipped"].is_null());
+        let unread = credentials_snapshot(&cfg, "default", None);
+        assert!(unread["connectors"][0]["skipped"].is_null());
+
+        let script = page_script();
+        assert!(script.contains("if (c.skipped) right += ' · not started';"));
+        assert!(script.contains("if (c.skipped) parts.push('not started: ' + c.skipped);"));
+    }
+
     /// Credential rows are names only, and say so, until the store
     /// exposes dates. Connectors carry name, transport, auth kind and
     /// credential names; the command, its arguments, environment
@@ -10563,7 +10607,7 @@ mod tests {
             )
             .unwrap();
         }
-        let snap = credentials_snapshot(&cfg, "default");
+        let snap = credentials_snapshot(&cfg, "default", None);
         let text = serde_json::to_string(&snap).unwrap();
         for leak in [
             "mcp.example.internal",
@@ -10621,7 +10665,7 @@ mod tests {
 
         // An unreadable config is unknown, not "none configured".
         std::fs::write(&mcp, "{not json").unwrap();
-        assert!(credentials_snapshot(&cfg, "default")["connectors"].is_null());
+        assert!(credentials_snapshot(&cfg, "default", None)["connectors"].is_null());
 
         let script = page_script();
         let vault = script
@@ -10680,7 +10724,7 @@ mod tests {
                 log.append(&handle, TrustLevel::System, event).unwrap();
             }
         }
-        let snap = credentials_snapshot(&cfg, "default");
+        let snap = credentials_snapshot(&cfg, "default", None);
         assert_eq!(
             snap["connectors"][0]["trust"],
             serde_json::json!({

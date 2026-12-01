@@ -252,9 +252,10 @@ async fn dispatch(
 ) -> Response {
     match request {
         Request::ListTools { id } => {
-            let defs = registry.lock().await.definitions(agent_id);
-            let tools: Vec<ToolDefWire> = defs.into_iter().collect();
-            Response::ListToolsResult { id, tools }
+            let registry = registry.lock().await;
+            let tools: Vec<ToolDefWire> = registry.definitions(agent_id).into_iter().collect();
+            let skipped = registry.skipped(agent_id);
+            Response::ListToolsResult { id, tools, skipped }
         }
         Request::CallTool {
             id,

@@ -190,6 +190,7 @@ async fn tools(factory: &AgentFactory, agent: &str, session_id: &str) -> Value {
         "ask_first": ask_first,
         "names": names,
         "skills": skills,
+        "skipped": factory.mcp_skipped(agent).unwrap_or_default(),
     })
 }
 

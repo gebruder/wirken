@@ -1154,7 +1154,9 @@ fn draw_panels(frame: &mut Frame<'_>, app: &App, area: Rect) {
         for (j, text) in texts.iter().enumerate() {
             if is_tools && j == 1 {
                 let names: Vec<&str> = status.tools.names.iter().map(String::as_str).collect();
-                let left = room.saturating_sub(rows.len());
+                // Rows kept for the servers that did not start, which
+                // follow the names.
+                let left = room.saturating_sub(rows.len() + status.tools.skipped.len());
                 for r in tool_names(&names, inner, left) {
                     rows.push(row(vec![Span::styled(r, on_bg(TEXT))]));
                 }

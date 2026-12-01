@@ -202,6 +202,11 @@ pub enum Response {
     ListToolsResult {
         id: u64,
         tools: Vec<ToolDefWire>,
+        /// The agent's HTTP servers the proxy did not start, each with
+        /// why. Left out of the frame when empty, so either side of
+        /// this field talks to the other.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<SkippedServer>,
     },
     CallToolResult {
         id: u64,
@@ -226,6 +231,14 @@ impl Response {
             | Response::Error { id, .. } => *id,
         }
     }
+}
+
+/// An HTTP MCP server the proxy did not start, and the error that
+/// stopped it, without the server's URL and on one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedServer {
+    pub server: String,
+    pub reason: String,
 }
 
 /// Wire form of a tool definition. Mirrors `wirken_agent::tool::ToolDef`

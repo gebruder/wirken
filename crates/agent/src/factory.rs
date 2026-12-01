@@ -881,6 +881,23 @@ impl AgentFactory {
         self.static_configs.contains_key(agent_id)
     }
 
+    /// The agent's HTTP MCP servers the proxy did not start, each with
+    /// why: empty when it has no proxy connection, `None` while a call
+    /// holds the connection.
+    pub fn mcp_skipped(
+        &self,
+        agent_id: &str,
+    ) -> Option<Vec<wirken_mcp_proxy::wire::SkippedServer>> {
+        let Some(mcp) = self
+            .static_configs
+            .get(agent_id)
+            .and_then(|c| c.mcp_client.as_ref())
+        else {
+            return Some(Vec::new());
+        };
+        mcp.try_lock().ok().map(|c| c.skipped().to_vec())
+    }
+
     /// Wake the agent that owns `session_id`. Returns the cached
     /// `Arc<Mutex<Agent>>` if present (cache mode), or a fresh Agent
     /// reconstructed by replaying the session log (cache miss or
