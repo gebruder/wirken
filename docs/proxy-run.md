@@ -23,7 +23,7 @@ when the client exits. Its exit status is the client's.
 | | |
 |---|---|
 | Files | The workspace read-write at `/workspace`; each `--read-only` folder at `/mnt/ro/<its name>`, up to eight; a home at `/home/wirken`; a 64 MB `/tmp`. Nothing else: the root is read-only. |
-| Network | The listener at `http://127.0.0.1:18791` on the container's own loopback, and HTTPS on 443 or HTTP on 80 to the `--egress` hosts through its sidecar. No other host, no address, no resolver. |
+| Network | The listener at `http://127.0.0.1:18791` on the container's own loopback, and HTTPS on 443 or HTTP on 80 to the `--egress` hosts through its sidecar, and with `--egress-ask` to a host the operator allows when asked. No other host, no address, no resolver. |
 | Credentials | One token, minted for the run from the grant flags, the same flags `proxy token issue` takes. No provider key and no MCP server's credential. |
 | Limits | 4 GiB of memory, 1024 processes, two CPUs. Every capability dropped and none added back, `no-new-privileges`, the seccomp profile, and `runsc` where `sandbox.json` sets `gvisor`, as for an `exec` ([sandbox-properties.md](sandbox-properties.md#container-hardening-applies-to-execonly-and-gvisor)). It runs as the operator's uid. |
 
@@ -68,6 +68,31 @@ Docker's default runtime is needed, as for a contained MCP server with
 egress: rootless Docker, Podman and Windows are refused. The image must be
 on the host; a run does not pull. The relay and the sidecar run the static
 `wirken` binary, `sandbox.json`'s `sidecar_binary` where it is set.
+
+## Asking for a host
+
+With `--egress-ask`, a request to a host `--egress` does not name is not
+refused at once. The run puts it to the operator through the running
+gateway, as a pending approval with agent `proxy-run`, the run's lane as its
+session and `network:<host>:<port>` as its action:
+
+```bash
+wirken permissions pending list
+wirken permissions pending approve <id>
+```
+
+The client's request waits for the answer, up to the approval deadline (300
+seconds by default), and a question nobody answers is a refusal. An answer,
+allowed or refused, holds for that host and port for the rest of the run, so a
+host is asked about once. One question is open at a time; a request for
+another unnamed host waits behind it. A request refused for its shape, an IP
+address, a port other than 443 or 80, is refused without asking, and an
+allowed host whose address is not global unicast is still refused. With no
+gateway running, nothing can be asked and the request is refused.
+
+Each answered request is a `sandbox_egress_verdict` row like any other, with
+`escalated` set and `sensitivity_basis` naming the operator key that answered,
+`operator:<key>`, or `operator:unanswered`.
 
 ## The client's home
 
@@ -236,8 +261,9 @@ removed.
   can reach, not what it runs.
 - It does not intercept TLS. The client holds no provider key, so there is
   none to swap, and it reaches the provider only through the listener.
-- An allowed host is allowed for the whole run. Hosts are named at the
-  start; none can be added while the run lasts, and nothing asks.
+- An allowed host is allowed for the whole run. Without `--egress-ask`,
+  hosts are named at the start and none can be added while the run lasts.
+  With it, an answer cannot be taken back during the run.
 - A package registry named with `--egress` serves whatever it serves. No age
   gate or allowlist applies to the packages fetched from it.
 - No Docker inside the container.

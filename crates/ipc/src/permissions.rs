@@ -70,6 +70,18 @@ pub enum PermissionsRequest {
     /// stop: start the agent's MCP servers again. Refused for an agent
     /// the store still holds stopped.
     AgentResume { agent_id: String },
+    /// `wirken proxy run --egress-ask`: a host the run does not name,
+    /// put to the operator as a pending approval. The connection stays
+    /// open until it is decided or its time runs out, and is answered
+    /// with `EgressAnswer`.
+    EgressAsk {
+        /// The run's lane, `proxy-<token id>`.
+        lane: String,
+        host: String,
+        port: u16,
+        /// `CONNECT`, or the method of a plain HTTP request.
+        method: String,
+    },
 }
 
 /// One line back from the gateway to the CLI. Variants per request
@@ -98,6 +110,12 @@ pub enum PermissionsResponse {
     AgentResumed {
         /// Whether the MCP proxy was told to start the agent's servers.
         mcp_told: bool,
+    },
+    /// The operator's answer to an `EgressAsk`. `decided_by` is the
+    /// decision's actor, absent when nobody answered in time.
+    EgressAnswer {
+        allowed: bool,
+        decided_by: Option<String>,
     },
     /// Protocol-level error: malformed request, gateway internal
     /// error. Distinct from `Decision { UnknownKey }` which is the

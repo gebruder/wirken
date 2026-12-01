@@ -1559,6 +1559,10 @@ enum ProxyCommands {
         /// for more. Without it the client reaches the listener only.
         #[arg(long = "egress")]
         egress: Vec<String>,
+        /// Put a host --egress does not name to the operator, through
+        /// `wirken permissions pending`. An answer holds for the run.
+        #[arg(long)]
+        egress_ask: bool,
         /// An upstream from proxy.json the run's token may reach.
         /// Repeat for more.
         #[arg(long = "upstream")]
@@ -2548,6 +2552,7 @@ async fn main() -> Result<()> {
             workspace,
             read_only,
             egress,
+            egress_ask,
             upstreams,
             models,
             ceiling_usd,
@@ -2573,6 +2578,7 @@ async fn main() -> Result<()> {
                 workspace,
                 read_only,
                 egress,
+                egress_ask,
                 grant,
                 command,
             })

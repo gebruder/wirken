@@ -2673,6 +2673,10 @@ pub enum SessionEvent {
         /// Empty means the listener only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         egress_hosts: Vec<String>,
+        /// `--egress-ask`: a host `egress_hosts` does not name is put to
+        /// the operator.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        egress_ask: bool,
         memory_bytes: i64,
         pids: i64,
         nano_cpus: i64,

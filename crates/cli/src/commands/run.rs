@@ -5013,6 +5013,12 @@ async fn handle_permissions_request(
     }
 
     let response = match serde_json::from_str::<PermissionsRequest>(line.trim_end()) {
+        Ok(PermissionsRequest::EgressAsk {
+            lane,
+            host,
+            port,
+            method,
+        }) => ask_egress(&queue, lane, host, port, method).await,
         Ok(req) => process_permissions_request(req, &queue, &permissions, mcp.as_deref(), &key_id),
         Err(e) => PermissionsResponse::Error {
             message: format!("invalid request JSON: {e}"),
@@ -5033,6 +5039,106 @@ async fn handle_permissions_request(
         .await
         .context("permissions: shutdown response")?;
     Ok(())
+}
+
+/// Put a `proxy run` host to the operator as a pending approval and
+/// wait for the answer, until the approval deadline every gate uses.
+/// Nobody answering is a refusal.
+#[cfg(unix)]
+async fn ask_egress(
+    queue: &wirken_gateway::pending_approvals::PendingApprovalQueue,
+    lane: String,
+    host: String,
+    port: u16,
+    method: String,
+) -> wirken_ipc::permissions::PermissionsResponse {
+    use wirken_gateway::pending_approvals::{PendingDecision, PendingRequest, resolve_cli_timeout};
+    use wirken_ipc::permissions::PermissionsResponse;
+    let wait = resolve_cli_timeout();
+    let deadline = std::time::Instant::now() + wait;
+    let (request_id, rx) = queue.register(PendingRequest {
+        agent_id: super::proxy_run::RUN_AGENT.to_string(),
+        session_id: lane.clone(),
+        tool_name: "proxy_run_egress".to_string(),
+        action_key: format!("network:{host}:{port}"),
+        requested_tier: "tier3".to_string(),
+        trigger_message: Some(format!(
+            "{lane} asks to reach {host}:{port} ({method}), a host the run does not name"
+        )),
+        arguments: None,
+        assistant_text: None,
+        exec_location: None,
+        exec_runtime: None,
+        exec_network: None,
+        prompt_conversation: None,
+        deadline,
+    });
+    let decision = tokio::time::timeout_at(deadline.into(), rx).await;
+    let (allowed, decided_by) = match decision {
+        Ok(Ok(PendingDecision::Allow { actor })) => (true, actor.map(|a| a.id)),
+        Ok(Ok(PendingDecision::Deny { actor, .. })) => (false, actor.map(|a| a.id)),
+        Ok(Ok(PendingDecision::Timeout)) | Ok(Err(_)) => (false, None),
+        Err(_) => {
+            queue.forget(&request_id);
+            (false, None)
+        }
+    };
+    PermissionsResponse::EgressAnswer {
+        allowed,
+        decided_by,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod egress_ask_tests {
+    use super::ask_egress;
+    use wirken_gateway::pending_approvals::{DecisionActor, PendingApprovalQueue, PendingDecision};
+    use wirken_ipc::permissions::PermissionsResponse;
+
+    /// A run's question is a pending approval naming its lane and the
+    /// host, and the operator's answer, with who gave it, goes back to
+    /// the run.
+    #[tokio::test]
+    async fn a_run_egress_question_is_a_pending_approval_the_operator_answers() {
+        let queue = PendingApprovalQueue::new();
+        let asking = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                ask_egress(
+                    &queue,
+                    "proxy-t1".into(),
+                    "pypi.org".into(),
+                    443,
+                    "CONNECT".into(),
+                )
+                .await
+            })
+        };
+        let entry = loop {
+            if let Some(e) = queue.list().into_iter().next() {
+                break e;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(entry.action_key, "network:pypi.org:443");
+        assert_eq!(entry.agent_id, "proxy-run");
+        queue.resolve(
+            &entry.request_id,
+            PendingDecision::Allow {
+                actor: Some(DecisionActor::new("key-1")),
+            },
+        );
+        match asking.await.unwrap() {
+            PermissionsResponse::EgressAnswer {
+                allowed,
+                decided_by,
+            } => {
+                assert!(allowed);
+                assert_eq!(decided_by.as_deref(), Some("key-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5122,6 +5228,10 @@ fn process_permissions_request(
             agent_id,
             stopped_by,
         } => stop_running_agent(&agent_id, &stopped_by, queue, permissions, mcp, key_id),
+        // Answered by the connection, which waits for the operator.
+        PermissionsRequest::EgressAsk { .. } => PermissionsResponse::Error {
+            message: "an egress ask is answered on its own connection".into(),
+        },
         PermissionsRequest::AgentResume { agent_id } => {
             resume_running_agent(&agent_id, permissions, mcp)
         }

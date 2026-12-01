@@ -87,6 +87,8 @@ pub struct RunRequest {
     pub workspace: Option<PathBuf>,
     pub read_only: Vec<PathBuf>,
     pub egress: Vec<String>,
+    /// Put a host the run does not name to the operator.
+    pub egress_ask: bool,
     pub grant: TokenGrant,
     pub command: Vec<String>,
 }
@@ -127,6 +129,7 @@ pub struct RunPlan {
     pub image: String,
     pub binds: Vec<Bind>,
     pub egress: Vec<String>,
+    pub egress_ask: bool,
     pub command: Vec<String>,
     /// Where the host's listener answers.
     pub listener: SocketAddr,
@@ -268,6 +271,7 @@ pub fn plan(
         image: request.image.clone(),
         binds,
         egress,
+        egress_ask: request.egress_ask,
         command: request.command.clone(),
         listener: listener_address(config)?,
     })
@@ -412,6 +416,52 @@ pub struct RunEgress {
     pub sender: String,
     pub hosts: Vec<String>,
     pub audit: Option<Arc<dyn SessionLog>>,
+    /// Put a host the run does not name to the operator, through the
+    /// running gateway's pending approvals.
+    pub ask: Option<Arc<dyn AskOperator>>,
+    /// The operator's answers, by host and port, for the rest of the
+    /// run: (allowed, who decided).
+    pub answers: std::sync::Mutex<Answered>,
+    /// Held while one question is open, so a host is asked about once.
+    pub asking: tokio::sync::Mutex<()>,
+}
+
+/// The operator's answers, by host and port: allowed, and who decided.
+pub type Answered = HashMap<(String, u16), (bool, Option<String>)>;
+
+/// Who answers for a host a run does not name.
+#[async_trait::async_trait]
+pub trait AskOperator: Send + Sync {
+    /// Whether the operator allows the run's `lane` to reach
+    /// `host:port`, and who decided. Refused when nobody answers.
+    async fn ask(&self, lane: &str, host: &str, port: u16, method: &str) -> (bool, Option<String>);
+}
+
+/// Asks through the running gateway's `wirken permissions pending`.
+pub struct GatewayAsk;
+
+#[async_trait::async_trait]
+impl AskOperator for GatewayAsk {
+    async fn ask(&self, lane: &str, host: &str, port: u16, method: &str) -> (bool, Option<String>) {
+        use wirken_ipc::permissions::{PermissionsRequest, PermissionsResponse};
+        let request = PermissionsRequest::EgressAsk {
+            lane: lane.to_string(),
+            host: host.to_string(),
+            port,
+            method: method.to_string(),
+        };
+        match super::permission::gateway_rpc(&request).await {
+            Ok(Some(PermissionsResponse::EgressAnswer {
+                allowed,
+                decided_by,
+            })) => (allowed, decided_by),
+            Ok(_) => (false, None),
+            Err(e) => {
+                tracing::warn!("proxy run: the egress question did not reach the gateway: {e}");
+                (false, None)
+            }
+        }
+    }
 }
 
 impl RunEgress {
@@ -446,9 +496,52 @@ impl EgressDecider for RunEgress {
         host: &str,
         port: u16,
         kind: RequestKind,
-        _seen: RequestSeen<'_>,
+        seen: RequestSeen<'_>,
     ) -> Verdict {
-        self.check(host, port, kind)
+        let verdict = self.check(host, port, kind);
+        let Some(ask) = &self.ask else {
+            return verdict;
+        };
+        if verdict.allowed
+            || verdict.reason != Some(wirken_audit::SandboxEgressDenyReason::NotAllowed)
+        {
+            return verdict;
+        }
+        let key = (host.to_ascii_lowercase(), port);
+        let answered =
+            |answers: &std::sync::Mutex<HashMap<(String, u16), (bool, Option<String>)>>| {
+                answers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .cloned()
+            };
+        let (allowed, decided_by) = match answered(&self.answers) {
+            Some(answer) => answer,
+            None => {
+                let _one_at_a_time = self.asking.lock().await;
+                match answered(&self.answers) {
+                    Some(answer) => answer,
+                    None => {
+                        let answer = ask.ask(&self.lane, host, port, seen.method).await;
+                        self.answers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.clone(), answer.clone());
+                        answer
+                    }
+                }
+            }
+        };
+        Verdict {
+            allowed,
+            reason: (!allowed).then_some(wirken_audit::SandboxEgressDenyReason::NotAllowed),
+            escalated: true,
+            basis: vec![match decided_by {
+                Some(by) => format!("operator:{by}"),
+                None => "operator:unanswered".to_string(),
+            }],
+        }
     }
 
     fn record(&self, host: &str, port: u16, method: &str, verdict: &Verdict) -> Result<(), String> {
@@ -838,6 +931,11 @@ async fn contained(
         sender: format!("proxy-token:{token_id}"),
         hosts: plan.egress.clone(),
         audit: Some(log.clone()),
+        ask: plan
+            .egress_ask
+            .then(|| Arc::new(GatewayAsk) as Arc<dyn AskOperator>),
+        answers: Default::default(),
+        asking: Default::default(),
     };
     let route = wirken_sandbox::egress_net::provision(docker, spec, Arc::new(decider))
         .await
@@ -933,6 +1031,7 @@ async fn attached(
             command: plan.command.clone(),
             mounts: plan.binds.iter().map(Bind::summary).collect(),
             egress_hosts: plan.egress.clone(),
+            egress_ask: plan.egress_ask,
             memory_bytes: MEMORY_BYTES,
             pids: PIDS,
             nano_cpus: NANO_CPUS,
@@ -1061,12 +1160,68 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    /// Answers from a table, counting each question.
+    struct Answers {
+        allow: Vec<&'static str>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AskOperator for Answers {
+        async fn ask(
+            &self,
+            _lane: &str,
+            host: &str,
+            _port: u16,
+            _method: &str,
+        ) -> (bool, Option<String>) {
+            self.asked.lock().unwrap().push(host.to_string());
+            (self.allow.contains(&host), Some("key-1 (op)".into()))
+        }
+    }
+
+    /// With `--egress-ask`, a host the run does not name is put to the
+    /// operator once and the answer holds for the run, allowed or not.
+    /// A named host is not asked about, and a request refused for its
+    /// shape never reaches the operator.
+    #[tokio::test]
+    async fn an_unnamed_host_is_asked_about_once_and_the_answer_holds() {
+        let answers = Arc::new(Answers {
+            allow: vec!["pypi.org"],
+            asked: Default::default(),
+        });
+        let egress = RunEgress {
+            lane: "proxy-t".into(),
+            sender: "proxy-token:t".into(),
+            hosts: vec!["registry.npmjs.org".into()],
+            audit: None,
+            ask: Some(answers.clone()),
+            answers: Default::default(),
+            asking: Default::default(),
+        };
+        let seen = RequestSeen {
+            method: "CONNECT",
+            path: "",
+        };
+        let decide = |host: &'static str| egress.decide(host, 443, RequestKind::Connect, seen);
+        assert!(decide("registry.npmjs.org").await.allowed);
+        let first = decide("pypi.org").await;
+        assert!(first.allowed && first.escalated);
+        assert_eq!(first.basis, ["operator:key-1 (op)"]);
+        assert!(decide("pypi.org").await.allowed);
+        assert!(!decide("evil.example").await.allowed);
+        assert!(!decide("evil.example").await.allowed);
+        assert!(!decide("10.0.0.1").await.allowed);
+        assert_eq!(*answers.asked.lock().unwrap(), ["pypi.org", "evil.example"]);
+    }
+
     fn request(dirs: &Path) -> RunRequest {
         RunRequest {
             image: "node:22-slim".into(),
             workspace: Some(dirs.join("work")),
             read_only: vec![dirs.join("docs")],
             egress: vec!["registry.npmjs.org".into(), "*.github.com".into()],
+            egress_ask: false,
             grant: TokenGrant::default(),
             command: vec!["my-agent".into()],
         }
@@ -1278,6 +1433,9 @@ mod tests {
             sender: "proxy-token:t".into(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             audit: None,
+            ask: None,
+            answers: Default::default(),
+            asking: Default::default(),
         };
         let named = egress(&["registry.npmjs.org", "*.github.com"]);
         assert!(

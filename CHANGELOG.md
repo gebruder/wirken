@@ -42,6 +42,12 @@ tagged.
   `force_overwrites_and_destroyed_content_is_unavailable`). It runs at a
   terminal, refuses inside an `exec`, and records a `workspace_restored` row on
   the `gateway-operator` lane.
+- `wirken proxy run --egress-ask` puts a host `--egress` does not name to the
+  operator as a pending approval through the running gateway, and the answer
+  holds for that host for the rest of the run
+  (`an_unnamed_host_is_asked_about_once_and_the_answer_holds`,
+  `a_run_egress_question_is_a_pending_approval_the_operator_answers`). An
+  unanswered question is a refusal; `proxy_run_started` records `egress_ask`.
 
 ## [3.6.4] - 2026-12-01
 
