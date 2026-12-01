@@ -79,6 +79,9 @@ tagged.
   `basic_and_query_put_the_credential_where_they_say`,
   `a_route_rate_refuses_past_its_burst`). Refusals are `method_not_allowed`
   and `rate_limited`.
+- The requests an egress sidecar turns away before asking its broker are
+  counted by reason into one `sandbox_egress_unasked` row when the broker goes
+  away (`unasked_refusals_are_counted_and_recorded_once_at_teardown`).
 
 ### Changed
 

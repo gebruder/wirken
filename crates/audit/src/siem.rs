@@ -886,6 +886,16 @@ fn extract_identity_for_sentinel(
         // A sequence range and a signature; none of the three.
         SessionEvent::ChainHead { .. } => (None, None, None),
         SessionEvent::LaneHeadRecorded { .. } => (None, None, None),
+        SessionEvent::SandboxEgressUnasked {
+            adapter_id,
+            sender_id,
+            agent_id,
+            ..
+        } => (
+            adapter_id.clone(),
+            sender_id.clone(),
+            Some(agent_id.clone()),
+        ),
         SessionEvent::ObservationSources { .. } => (None, None, None),
         // A sequence and a count; none of the three.
         SessionEvent::Rewind { .. } => (None, None, None),
@@ -1173,6 +1183,12 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>()
                 .join(",")
+        ),
+        SessionEvent::SandboxEgressUnasked {
+            refused, agent_id, ..
+        } => format!(
+            "sandbox_egress_unasked agent={agent_id} refused={}",
+            refused.values().sum::<u64>()
         ),
         SessionEvent::LaneHeadRecorded { lane, head_seq, .. } => {
             format!("lane_head_recorded lane={lane} seq={head_seq}")

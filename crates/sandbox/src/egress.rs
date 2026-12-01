@@ -224,6 +224,14 @@ pub const SIDECAR_HELLO: &str = "hello";
 /// [`InjectRoute`].
 pub const SIDECAR_INJECT: &str = "inject";
 
+/// First word of a line the sidecar sends for a request it turned away
+/// before asking, followed by the reason: counted by the broker and
+/// written as one summary row when it goes away.
+pub const SIDECAR_UNASKED: &str = "unasked";
+
+/// The reasons counts are kept under, by what the sidecar saw.
+pub type UnaskedCounts = std::collections::BTreeMap<String, u64>;
+
 /// A byte stream between the sandbox and the host.
 pub trait InjectStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
@@ -322,6 +330,13 @@ pub trait EgressDecider: Send + Sync + 'static {
     /// then refuses the request as `RecordFailed`: the connection
     /// never happens unrecorded.
     fn record(&self, host: &str, port: u16, method: &str, verdict: &Verdict) -> Result<(), String>;
+
+    /// Record the requests the sidecar turned away before asking, by
+    /// reason, when the broker goes away. Not called when there were
+    /// none.
+    fn record_unasked(&self, _refused: &UnaskedCounts) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -337,6 +352,8 @@ pub struct EgressBroker {
     socket_path: std::path::PathBuf,
     task: tokio::task::JoinHandle<()>,
     ready: tokio::sync::oneshot::Receiver<()>,
+    decider: Arc<dyn EgressDecider>,
+    unasked: Arc<std::sync::Mutex<UnaskedCounts>>,
 }
 
 #[cfg(unix)]
@@ -360,6 +377,9 @@ impl EgressBroker {
         let listener = tokio::net::UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(socket_mode))?;
         let (ready_tx, ready) = tokio::sync::oneshot::channel();
+        let unasked: Arc<std::sync::Mutex<UnaskedCounts>> = Arc::default();
+        let counts = unasked.clone();
+        let kept = decider.clone();
         let task = tokio::spawn(async move {
             let mut ready_tx = Some(ready_tx);
             loop {
@@ -370,9 +390,10 @@ impl EgressBroker {
                 // the readiness signal.
                 let decider = decider.clone();
                 let inject = inject.clone();
+                let counts = counts.clone();
                 let tx = ready_tx.take();
                 tokio::spawn(async move {
-                    if let Err(e) = serve_decision(stream, decider, inject, tx).await {
+                    if let Err(e) = serve_decision(stream, decider, inject, tx, counts).await {
                         tracing::debug!("sandbox egress decision ended: {e}");
                     }
                 });
@@ -382,6 +403,8 @@ impl EgressBroker {
             socket_path,
             task,
             ready,
+            decider: kept,
+            unasked,
         })
     }
 
@@ -410,6 +433,12 @@ impl Drop for EgressBroker {
     fn drop(&mut self) {
         self.task.abort();
         let _ = std::fs::remove_file(&self.socket_path);
+        let refused = std::mem::take(&mut *self.unasked.lock().unwrap_or_else(|e| e.into_inner()));
+        if !refused.is_empty()
+            && let Err(e) = self.decider.record_unasked(&refused)
+        {
+            tracing::error!("sandbox egress: the unasked refusals were not recorded: {e}");
+        }
     }
 }
 
@@ -421,6 +450,7 @@ async fn serve_decision(
     decider: Arc<dyn EgressDecider>,
     inject: Option<Arc<dyn InjectRoute>>,
     ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    unasked: Arc<std::sync::Mutex<UnaskedCounts>>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -437,6 +467,25 @@ async fn serve_decision(
         return Ok(());
     }
 
+    if let Some(reason) = line.trim().strip_prefix(SIDECAR_UNASKED) {
+        let reason = reason.trim();
+        // A reason is one word the sidecar chose; anything else is
+        // counted as malformed rather than carried onto a row.
+        let reason = if !reason.is_empty()
+            && reason.len() <= 32
+            && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            reason.to_string()
+        } else {
+            "malformed".to_string()
+        };
+        *unasked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(reason)
+            .or_insert(0) += 1;
+        return Ok(());
+    }
     if line.trim() == SIDECAR_HELLO {
         if let Some(tx) = ready_tx {
             let _ = tx.send(());
@@ -699,6 +748,29 @@ async fn ask_broker(
     serde_json::from_str(&line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// A refusal's reason as one word for an unasked notice.
+fn reason_label(reason: SandboxEgressDenyReason) -> &'static str {
+    match reason {
+        SandboxEgressDenyReason::IpLiteral => "ip_literal",
+        SandboxEgressDenyReason::PortNotAllowed => "port_not_allowed",
+        SandboxEgressDenyReason::MethodNotAllowed => "method_not_allowed",
+        _ => "malformed",
+    }
+}
+
+#[cfg(unix)]
+/// Tell the broker of a request turned away before asking. Best effort:
+/// a broker that cannot be reached has nothing to count it for.
+async fn tell_unasked(socket_path: &std::path::Path, reason: &str) {
+    use tokio::io::AsyncWriteExt as _;
+    if let Ok(mut s) = tokio::net::UnixStream::connect(socket_path).await {
+        let _ = s
+            .write_all(format!("{SIDECAR_UNASKED} {reason}\n").as_bytes())
+            .await;
+        let _ = s.shutdown().await;
+    }
+}
+
 #[cfg(unix)]
 /// Serve one client connection inside the sidecar.
 async fn sidecar_connection(
@@ -709,15 +781,20 @@ async fn sidecar_connection(
         Ok(Ok(head)) => head,
         Ok(Err(reason)) => {
             let _ = write_refusal(&mut stream, reason).await;
+            tell_unasked(&socket_path, reason_label(reason)).await;
             return Ok(());
         }
-        Err(_) => return Ok(()),
+        Err(_) => {
+            tell_unasked(&socket_path, "head_timeout").await;
+            return Ok(());
+        }
     };
 
     let request = match parse_request(&head.bytes[..head.head_len]) {
         Ok(r) => r,
         Err(reason) => {
             let _ = write_refusal(&mut stream, reason).await;
+            tell_unasked(&socket_path, reason_label(reason)).await;
             return Ok(());
         }
     };
@@ -1225,6 +1302,67 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    /// Counts what the broker hands it when it goes away.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Counting {
+        unasked: std::sync::Mutex<Vec<UnaskedCounts>>,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl EgressDecider for Counting {
+        async fn decide(
+            &self,
+            _host: &str,
+            _port: u16,
+            _kind: RequestKind,
+            _seen: RequestSeen<'_>,
+        ) -> Verdict {
+            Verdict::deny(SandboxEgressDenyReason::NotAllowed)
+        }
+        fn record(&self, _: &str, _: u16, _: &str, _: &Verdict) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_unasked(&self, refused: &UnaskedCounts) -> Result<(), String> {
+            self.unasked.lock().unwrap().push(refused.clone());
+            Ok(())
+        }
+    }
+
+    /// The refusals a sidecar makes before asking are counted by reason,
+    /// a reason that is not one word as malformed, and handed over once
+    /// when the broker goes away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unasked_refusals_are_counted_and_recorded_once_at_teardown() {
+        let dir = std::env::temp_dir().join(format!("wirken-unasked-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("b.sock");
+        let decider = Arc::new(Counting::default());
+        let broker = EgressBroker::bind(socket.clone(), decider.clone(), None, 0o600)
+            .await
+            .unwrap();
+        for reason in ["malformed", "head_timeout", "Not One Word!", "malformed"] {
+            tell_unasked(&socket, reason).await;
+        }
+        // Let the broker read them.
+        for _ in 0..100 {
+            if broker.unasked.lock().unwrap().values().sum::<u64>() == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(broker);
+        let recorded = decider.unasked.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            UnaskedCounts::from([("head_timeout".into(), 1), ("malformed".into(), 3)])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A decider whose log is broken: every record fails.

@@ -500,6 +500,28 @@ impl wirken_sandbox::egress::EgressDecider for SandboxEgressContext {
     fn record(&self, host: &str, port: u16, method: &str, verdict: &Verdict) -> Result<(), String> {
         self.record_verdict(host, port, method, verdict)
     }
+
+    fn record_unasked(
+        &self,
+        refused: &wirken_sandbox::egress::UnaskedCounts,
+    ) -> Result<(), String> {
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let event = SessionEvent::SandboxEgressUnasked {
+            refused: refused.clone(),
+            agent_id: self.attribution.agent_id.clone(),
+            channel: self.attribution.channel.clone(),
+            adapter_id: self.attribution.adapter_id.clone(),
+            sender_id: self.attribution.sender_id.clone(),
+            mcp_server: None,
+        };
+        audit
+            .log
+            .append(&audit.handle, TrustLevel::System, event)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

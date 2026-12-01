@@ -3148,6 +3148,23 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_server: Option<String>,
     },
+    /// The requests a sandbox's sidecar turned away before asking the
+    /// broker, which write no `SandboxEgressVerdict`, counted by reason
+    /// (`malformed`, `head_timeout`, ...) and written once when the
+    /// broker goes away. Absent when there were none. Attributed as the
+    /// verdicts of the same sandbox are.
+    SandboxEgressUnasked {
+        refused: std::collections::BTreeMap<String, u64>,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapter_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
+    },
     /// Sandbox egress was configured for a channel on a platform with
     /// no transport for the decision broker, so the `exec` was
     /// refused. Not a request verdict: nothing reached a proxy.

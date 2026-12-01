@@ -148,6 +148,30 @@ impl EgressDecider for McpEgressPolicy {
             .map(|_| ())
             .map_err(|e| format!("could not record MCP server egress verdict: {e}"))
     }
+
+    fn record_unasked(
+        &self,
+        refused: &wirken_sandbox::egress::UnaskedCounts,
+    ) -> Result<(), String> {
+        let Some(log) = &self.audit else {
+            return Ok(());
+        };
+        let handle = log.handle_for(SessionId::new(MCP_SENTINEL_SESSION));
+        log.append(
+            &handle,
+            TrustLevel::System,
+            SessionEvent::SandboxEgressUnasked {
+                refused: refused.clone(),
+                agent_id: self.agent_id.clone(),
+                channel: None,
+                adapter_id: None,
+                sender_id: None,
+                mcp_server: Some(self.server.clone()),
+            },
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

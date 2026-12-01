@@ -4516,6 +4516,14 @@ fn every_session_event() -> Vec<SessionEvent> {
             forced: false,
             run_by: String::new(),
         },
+        SessionEvent::SandboxEgressUnasked {
+            refused: Default::default(),
+            agent_id: String::new(),
+            channel: None,
+            adapter_id: None,
+            sender_id: None,
+            mcp_server: None,
+        },
     ]
 }
 
@@ -4563,6 +4571,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "Attestation",
         SessionEvent::ChainHead { .. } => "ChainHead",
         SessionEvent::LaneHeadRecorded { .. } => "LaneHeadRecorded",
+        SessionEvent::SandboxEgressUnasked { .. } => "SandboxEgressUnasked",
         SessionEvent::ObservationSources { .. } => "ObservationSources",
         SessionEvent::ProxyRunTerminalChunk { .. } => "ProxyRunTerminalChunk",
         SessionEvent::WorkspaceChanged { .. } => "WorkspaceChanged",
@@ -4644,7 +4653,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 111;
+const SESSION_EVENT_VARIANTS: usize = 112;
 
 /// The list covers the enum.
 #[test]

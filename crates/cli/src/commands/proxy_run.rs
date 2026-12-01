@@ -692,6 +692,29 @@ impl EgressDecider for RunEgress {
         .map(|_| ())
         .map_err(|e| e.to_string())
     }
+
+    fn record_unasked(
+        &self,
+        refused: &wirken_sandbox::egress::UnaskedCounts,
+    ) -> Result<(), String> {
+        let Some(log) = &self.audit else {
+            return Ok(());
+        };
+        log.append(
+            &log.handle_for(SessionId::new(self.lane.clone())),
+            TrustLevel::System,
+            SessionEvent::SandboxEgressUnasked {
+                refused: refused.clone(),
+                agent_id: RUN_AGENT.to_string(),
+                channel: None,
+                adapter_id: None,
+                sender_id: Some(self.sender.clone()),
+                mcp_server: None,
+            },
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// Whether process `pid` is alive on this host.

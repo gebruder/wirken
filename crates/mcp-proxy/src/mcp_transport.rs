@@ -121,7 +121,7 @@ pub struct StdioTransport {
 /// What the stdio stream is attached to.
 enum StdioProcess {
     Host(Child),
-    Container(ContainerHandle),
+    Container(Box<ContainerHandle>),
 }
 
 impl StdioTransport {
@@ -284,7 +284,7 @@ impl StdioTransport {
             rx.recv().await.map(|item| (item, rx))
         });
         Ok(Self {
-            process: StdioProcess::Container(handle),
+            process: StdioProcess::Container(Box::new(handle)),
             stdin: attached.input,
             reader: Box::pin(tokio_util::io::StreamReader::new(Box::pin(stdout))),
             next_id: 1,
