@@ -519,6 +519,16 @@ impl ToolRegistry {
         })
     }
 
+    /// What `sandbox.json`'s command rules say of this `exec` call:
+    /// under mode `landlock` only; any other mode allows.
+    pub fn command_decision(&self, args: &serde_json::Value) -> crate::sandbox::CommandDecision {
+        if self.sandbox_config.mode != SandboxMode::Landlock {
+            return crate::sandbox::CommandDecision::Allow;
+        }
+        let command = extract_exec_command(args).unwrap_or_default();
+        self.sandbox_config.command_rules.decide(&command)
+    }
+
     /// The credentials the operator granted to this agent's `exec`.
     pub fn set_exec_grants(&self, grants: Vec<crate::exec_credentials::ExecGrant>) {
         if let Ok(mut g) = self.exec_grants.write() {
@@ -2175,6 +2185,14 @@ const SHELL_METACHARS: &[&str] = &["|", ";", "&", "$(", "`", ">", "<", "\n"];
 /// refuses to store an approval for it. The leading `:` keeps it
 /// from colliding with any plausible binary name.
 const PIPELINE_SENTINEL: &str = ":pipeline:";
+
+/// The action an `exec` a command rule says to ask about is gated as:
+/// Tier 3, never stored, so the operator is asked each time.
+pub fn always_asked_exec() -> Action {
+    Action::ShellExec {
+        pattern: PIPELINE_SENTINEL.to_string(),
+    }
+}
 
 /// How confidential the data a tool reads is, for the purpose of
 /// deciding whether a session that has read it may still egress

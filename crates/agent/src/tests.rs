@@ -1412,6 +1412,56 @@ async fn a_landlock_exec_reaches_the_workspace_and_nothing_beside_it() {
     assert_eq!(provenance.mode, wirken_audit::SandboxModeLabel::Landlock);
 }
 
+/// Command rules match a command's words, the first by its file name,
+/// in each simple command of a list; the strictest wins; a command whose
+/// words cannot be told apart is asked at least; outside mode `landlock`
+/// they do not apply.
+#[test]
+fn command_rules_match_words_and_the_strictest_wins() {
+    use crate::sandbox::{CommandDecision::*, CommandRules, SandboxConfig, SandboxMode};
+    let rules: CommandRules = serde_json::from_value(serde_json::json!({
+        "default": "allow",
+        "rules": [
+            {"argv": ["git", "push"], "decision": "deny"},
+            {"argv": ["rm"], "decision": "ask"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(rules.decide("git status"), Allow);
+    assert_eq!(rules.decide("git push origin main"), Deny);
+    assert_eq!(rules.decide("/usr/bin/git push"), Deny);
+    assert_eq!(rules.decide("cd x && git push"), Deny);
+    assert_eq!(rules.decide("rm -rf build"), Ask);
+    assert_eq!(rules.decide("ls | rm -f x; git push"), Deny);
+    assert_eq!(rules.decide("echo $(cat x)"), Ask);
+    let strict: CommandRules = serde_json::from_value(serde_json::json!({
+        "default": "ask",
+        "rules": [{"argv": ["ls"], "decision": "allow"}]
+    }))
+    .unwrap();
+    assert_eq!(strict.decide("ls -l"), Allow);
+    assert_eq!(strict.decide("cat x"), Ask);
+
+    let tmp = TempDir::new().unwrap();
+    let tools = |mode| {
+        ToolRegistry::new(
+            tmp.path().to_path_buf(),
+            ToolConfig {
+                sandbox: SandboxConfig {
+                    mode,
+                    command_rules: rules.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let push = serde_json::json!({"command": "git push"});
+    assert_eq!(tools(SandboxMode::Landlock).command_decision(&push), Deny);
+    assert_eq!(tools(SandboxMode::ExecOnly).command_decision(&push), Allow);
+}
+
 /// With no history set, `write_file` and `exec` keep nothing and write
 /// no change rows.
 #[cfg(unix)]

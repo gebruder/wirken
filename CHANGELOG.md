@@ -118,6 +118,10 @@ tagged.
   (`a_landlock_exec_reaches_the_workspace_and_nothing_beside_it`,
   `a_confined_child_reaches_only_what_its_rules_allow`). `wirken doctor`
   reports the Landlock ABI.
+- Under sandbox mode `landlock`, `sandbox.json`'s `commands` rules allow, ask
+  or deny an `exec` by its command and arguments; a denial is a
+  `permission_denied` row of `denial_source` `command_rule`
+  (`command_rules_match_words_and_the_strictest_wins`).
 
 ### Changed
 

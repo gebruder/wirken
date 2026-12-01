@@ -115,6 +115,7 @@ pub fn config() -> GatewayConfig {
 /// quietly joining the set the loader ignores.
 pub(crate) const SANDBOX_KEYS: &[&str] = &[
     "cgroup_parent",
+    "commands",
     "image",
     "memory_mb",
     "mode",
@@ -318,12 +319,20 @@ fn sandbox_json_config(data_dir: &Path) -> Result<SandboxConfig, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
+    // Rules on an exec's command and arguments under `landlock`. A block
+    // that does not read is refused, not taken for none.
+    let command_rules = match val.get("commands") {
+        None | Some(serde_json::Value::Null) => Default::default(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("{}: `commands`: {e}", path.display()))?,
+    };
     Ok(SandboxConfig {
         mode,
         network,
         shell,
         sidecar_binary,
         cgroup_parent,
+        command_rules,
         image,
         memory_bytes,
         pids_limit,

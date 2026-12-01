@@ -113,6 +113,29 @@ the ABI, the namespaces and the cgroup an `exec` runs under. The row of each
 `a_confined_child_reaches_only_what_its_rules_allow`
 (`crates/sandbox/src/confine.rs`), run on the kernel the tests run on.
 
+**Command rules.** Under `landlock`, `sandbox.json` can carry rules on an
+`exec`'s command and arguments:
+
+```json
+"commands": {
+  "default": "allow",
+  "rules": [
+    {"argv": ["git", "push"], "decision": "deny"},
+    {"argv": ["rm"], "decision": "ask"}
+  ]
+}
+```
+
+A rule matches a command whose words begin with `argv`, the first word by its
+file name, in each simple command between `;`, `&`, `|` and newlines; the
+strictest rule that matches wins, and with none `default` does. `deny`
+refuses the call before the permission gate with a `permission_denied` row of
+`denial_source` `command_rule`; `ask` sends it to the operator every time,
+whatever grant is stored; `allow` leaves it to the gate. A command with a
+substitution, a backquote, a redirection or a backslash is asked at least.
+The rules read the command the model sent, not the programs it starts: a
+script that runs `git push` is matched as the script.
+
 What it does not do: the command runs as the operator's uid, so a file the
 ruleset admits is reached with the operator's rights; a process outside the
 ruleset at the same uid is not shielded from it by Landlock beyond what Yama

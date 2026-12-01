@@ -4860,6 +4860,46 @@ impl Agent {
             }
         }
 
+        // An `exec` a command rule denies goes no further, as a blocked
+        // tool does.
+        let rule = if name == "exec" {
+            let args: serde_json::Value =
+                serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+            self.tools.command_decision(&args)
+        } else {
+            crate::sandbox::CommandDecision::Allow
+        };
+        if rule == crate::sandbox::CommandDecision::Deny {
+            let args: serde_json::Value =
+                serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+            let action_key = tool_to_action(name, &args)
+                .map(|a| a.approval_key())
+                .unwrap_or_else(|| name.to_string());
+            self.log_event(
+                TrustLevel::System,
+                SessionEvent::PermissionDenied {
+                    tool: name.to_string(),
+                    action_key,
+                    denial_source: wirken_audit::DenialSource::CommandRule,
+                    tier: None,
+                    agent_id: self.audited_agent_id(),
+                    trigger: self.current_trigger.clone(),
+                    denied_via: None,
+                    denial_reason: Some("a command rule in sandbox.json denies it".into()),
+                    adapter_id: self.current_inbound.adapter_id.clone(),
+                    sender_id: self.current_inbound.sender_id.clone(),
+                    exec_location: None,
+                    denied_by: None,
+                    denier_display: None,
+                },
+            )?;
+            return Ok(crate::tool::ToolResult {
+                output: "exec refused: a command rule in sandbox.json denies this command".into(),
+                success: false,
+                sandbox: None,
+            });
+        }
+
         // Permission check before execution. Every dispatched call
         // reaches it: a replay-only agent was refused above.
         let ToolGate::Store(ref perms) = self.permissions else {
@@ -4874,6 +4914,11 @@ impl Agent {
             // is default-denied via `UnknownTool` (Tier 3) so it cannot
             // run ungated.
             let action = match tool_to_action(name, &args) {
+                // A command rule says ask: the operator is asked whatever
+                // is stored.
+                Some(_) if rule == crate::sandbox::CommandDecision::Ask => {
+                    Some(crate::tool::always_asked_exec())
+                }
                 Some(action) => Some(action),
                 None => Some(wirken_gateway::permissions::Action::UnknownTool {
                     tool: name.to_string(),

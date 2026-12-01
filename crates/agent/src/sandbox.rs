@@ -318,6 +318,9 @@ pub struct SandboxConfig {
     /// `memory_bytes` and `pids_limit`. `None`, or one that cannot be
     /// used, runs it unlimited, and the lane's sources say so.
     pub cgroup_parent: Option<std::path::PathBuf>,
+    /// Rules on an `exec`'s command and arguments under mode
+    /// `landlock`.
+    pub command_rules: CommandRules,
     /// Names the data directory on container labels, as MCP server
     /// containers carry it. Empty labels nothing with an instance, and
     /// [`sweep_leftovers`] then removes nothing.
@@ -357,6 +360,7 @@ impl Default for SandboxConfig {
             shell: ShellMode::Auto,
             sidecar_binary: None,
             cgroup_parent: None,
+            command_rules: CommandRules::default(),
             instance: String::new(),
             workspace_scope: None,
         }
@@ -1343,6 +1347,87 @@ impl DockerSandbox {
 /// Where the relay binary is mounted in an `exec` container that holds
 /// a granted credential's placeholder.
 pub const EXEC_RELAY_TARGET: &str = "/wirken-relay";
+
+/// What a command rule says of an `exec`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandDecision {
+    /// The permission gate decides, as without a rule.
+    #[default]
+    Allow,
+    /// The operator is asked, every time: no stored grant covers it.
+    Ask,
+    /// Refused before the gate, with a row.
+    Deny,
+}
+
+/// One rule: a command whose words begin with `argv`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CommandRule {
+    pub argv: Vec<String>,
+    pub decision: CommandDecision,
+}
+
+/// `sandbox.json`'s `commands`: rules on an `exec`'s command and
+/// arguments, under mode `landlock`. The strictest rule that matches
+/// wins; with none, `default`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct CommandRules {
+    #[serde(default)]
+    pub default: CommandDecision,
+    #[serde(default)]
+    pub rules: Vec<CommandRule>,
+}
+
+impl CommandRules {
+    /// What the rules say of `command`. Each simple command between
+    /// `;`, `&`, `|` and newlines is matched on its words, the first
+    /// by its file name; one the words of which cannot be told apart,
+    /// a substitution or a redirection, is asked at least.
+    pub fn decide(&self, command: &str) -> CommandDecision {
+        if self.rules.is_empty() && self.default == CommandDecision::Allow {
+            return CommandDecision::Allow;
+        }
+        let opaque = ["$(", "`", ">", "<", "\\"]
+            .iter()
+            .any(|m| command.contains(m));
+        let mut decision = CommandDecision::Allow;
+        let mut any = false;
+        for segment in command.split([';', '&', '|', '\n']) {
+            let words: Vec<String> = segment
+                .split_whitespace()
+                .map(|w| w.trim_matches(|c| c == '\'' || c == '"').to_string())
+                .collect();
+            let Some(first) = words.first() else {
+                continue;
+            };
+            any = true;
+            let name = std::path::Path::new(first)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first);
+            let segment_decision = self
+                .rules
+                .iter()
+                .filter(|rule| {
+                    rule.argv.first().is_some_and(|a| a == name)
+                        && rule.argv.len() <= words.len()
+                        && rule.argv[1..] == words[1..rule.argv.len()]
+                })
+                .map(|rule| rule.decision)
+                .max()
+                .unwrap_or(self.default);
+            decision = decision.max(segment_decision);
+        }
+        if !any {
+            decision = self.default;
+        }
+        if opaque {
+            decision = decision.max(CommandDecision::Ask);
+        }
+        decision
+    }
+}
 
 pub fn egress_decision(policy_present: bool, proxy_network: Option<&str>) -> EgressDecision<'_> {
     match (policy_present, proxy_network) {

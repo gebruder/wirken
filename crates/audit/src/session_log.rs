@@ -224,6 +224,9 @@ pub enum DenialSource {
     /// Org-policy block: the tool name was on the org's denylist or
     /// outside its allowlist. `tier` is `None` for this source.
     OrgPolicy,
+    /// An `exec` command rule in `sandbox.json` denied the command.
+    /// `tier` is `None` for this source.
+    CommandRule,
 }
 
 /// Outcome recorded on a [`SessionEvent::BudgetExceeded`] row: whether
