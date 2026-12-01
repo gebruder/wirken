@@ -28,7 +28,7 @@
 //! [`AuditLog`]: crate::AuditLog
 //! [`SessionEvent`]: crate::SessionEvent
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use wirken_time::{Timestamp, TimestampExt};
 
@@ -36,7 +36,8 @@ use crate::error::AuditError;
 use crate::event::{ActorKind, AuditEvent, StoredEvent};
 use crate::log::{AuditQuery, VerifyResult};
 use crate::session_log::{
-    SessionEvent, SessionId, SessionLog, SessionVerifyResult, SqliteSessionLog, TrustLevel,
+    GATEWAY_HEADS_SESSION, SessionEvent, SessionId, SessionLog, SessionVerifyResult,
+    SqliteSessionLog, TrustLevel,
 };
 
 fn classify_legacy_actor(actor: &str) -> ActorKind {
@@ -553,6 +554,18 @@ pub(crate) fn verify_legacy(
         schema_drift_records.extend(sigres.schema_drift_records);
     }
 
+    // Phase 3: every lane against the newest head the heads lane
+    // recorded for it. A lane that ends before that head was cut.
+    if let Some(cut) = recorded_head_break(log)? {
+        return Ok(VerifyResult::Broken {
+            session_id: SessionId::new(cut.lane),
+            seq: cut.head_seq,
+            expected_hash: cut.recorded_hash,
+            actual_hash: cut.stored_hash,
+            verified_count: total as u64,
+        });
+    }
+
     if total == 0 {
         Ok(VerifyResult::Empty)
     } else {
@@ -568,6 +581,77 @@ pub(crate) fn verify_legacy(
             schema_drift_records,
         })
     }
+}
+
+/// A lane that no longer holds the head the heads lane last recorded
+/// for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedHeadBreak {
+    pub lane: String,
+    pub head_seq: u64,
+    pub recorded_hash: String,
+    /// The hash at `head_seq` now, empty when the row is gone.
+    pub stored_hash: String,
+}
+
+/// The first lane, by name, whose newest recorded head is not on it:
+/// the row is gone or its hash moved. Read in one transaction, so a
+/// head and the row recording it are seen together. A head numbered
+/// below the lane's first row was pruned from the front with the rows
+/// before it, and is not held against the lane.
+pub(crate) fn recorded_head_break(
+    log: &SqliteSessionLog,
+) -> Result<Option<RecordedHeadBreak>, AuditError> {
+    log.with_conn(|conn| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)?;
+        let mut newest: std::collections::BTreeMap<String, (u64, String)> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT payload FROM session_events WHERE session_id = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![GATEWAY_HEADS_SESSION], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for payload in rows {
+                if let Ok(SessionEvent::LaneHeadRecorded {
+                    lane,
+                    head_seq,
+                    head_hash,
+                }) = serde_json::from_str::<SessionEvent>(&payload?)
+                {
+                    newest.insert(lane, (head_seq, head_hash.0));
+                }
+            }
+        }
+        for (lane, (head_seq, recorded_hash)) in newest {
+            let first: Option<i64> = tx.query_row(
+                "SELECT MIN(seq) FROM session_events WHERE session_id = ?1",
+                params![lane],
+                |row| row.get(0),
+            )?;
+            if first.is_some_and(|first| head_seq < first as u64) {
+                continue;
+            }
+            let stored_hash: Option<String> = tx
+                .query_row(
+                    "SELECT hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
+                    params![lane, head_seq as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored_hash.as_deref() != Some(recorded_hash.as_str()) {
+                return Ok(Some(RecordedHeadBreak {
+                    lane,
+                    head_seq,
+                    recorded_hash,
+                    stored_hash: stored_hash.unwrap_or_default(),
+                }));
+            }
+        }
+        Ok(None)
+    })
 }
 
 pub(crate) fn list_session_ids(log: &SqliteSessionLog) -> Result<Vec<String>, AuditError> {

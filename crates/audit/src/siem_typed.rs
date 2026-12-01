@@ -72,6 +72,7 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 /// - `ReadSensitivityExempted`: an agent's setting leaving exec and
 ///   MCP output out of that escalation.
 /// - `ChainHead`: per-session signed-head feed.
+/// - `LaneHeadRecorded`: each signed head, recorded on `gateway-heads`.
 /// - `McpEntryVerified`, `McpEntryRefused`: MCP load-time signature
 ///   and sandbox posture on the `gateway-mcp` sentinel session.
 /// - `McpServerSandboxed`, `McpServerUnsandboxed`: what each stdio MCP
@@ -164,6 +165,9 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::ReadSensitivityObserved { .. } => true,
         SessionEvent::ReadSensitivityExempted { .. } => true,
         SessionEvent::ChainHead { .. } => true,
+        // A copy of each recorded head off the box is what makes a lane
+        // cut together with its heads visible.
+        SessionEvent::LaneHeadRecorded { .. } => true,
         SessionEvent::McpEntryVerified { .. } => true,
         SessionEvent::McpEntryRefused { .. } => true,
         SessionEvent::McpServerSandboxed { .. } => true,
@@ -365,6 +369,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ExternalToolOutput { .. } => "external_tool_output",
         SessionEvent::Attestation { .. } => "attestation",
         SessionEvent::ChainHead { .. } => "chain_head",
+        SessionEvent::LaneHeadRecorded { .. } => "lane_head_recorded",
         SessionEvent::SystemPromptSet { .. } => "system_prompt_set",
         SessionEvent::ChildOpened { .. } => "child_opened",
         SessionEvent::Rewind { .. } => "rewind",

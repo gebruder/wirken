@@ -64,7 +64,7 @@ activity.
 Default forward: `AssistantToolCalls`, `ToolResult`, `HttpFetch`,
 `PermissionDenied`, `PermissionGrantExpired`, `PermissionGrantPruned`,
 `SkillPermissionDenied`, `SubagentSpawned`, `SubagentSessionBound`,
-`SubagentResult`, `ReadSensitivityObserved`, `ReadSensitivityExempted`, `ChainHead`, `McpEntryVerified`, `McpEntryRefused`,
+`SubagentResult`, `ReadSensitivityObserved`, `ReadSensitivityExempted`, `ChainHead`, `LaneHeadRecorded`, `McpEntryVerified`, `McpEntryRefused`,
 `McpServerSandboxed`, `McpServerUnsandboxed`, `McpServerExited`,
 `McpServerRestart`, `McpServerRestartAbandoned`, `McpCredentialRefetched`,
 `McpCredentialInjected`, `McpInjectRefused`,

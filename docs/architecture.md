@@ -248,8 +248,11 @@ executes, with per-agent Ed25519 attestation over the chain head. The audit
 crate's own operations can redact a row (recorded in a signed
 `RedactionRecord`), prune old rows to a checkpoint, or rewind the latest rows
 behind a `Rewind` marker; any other edit, deletion or reordering breaks the
-chain, except rows cut from the end of a session, which leave a shorter chain
-that still verifies. Owned by [audit-cli.md](audit-cli.md).
+chain. Every signed head is also recorded on the `gateway-heads` lane, and
+verification holds each session to the newest head recorded for it, so rows
+cut from the end of a session, its heads among them, are a break; rows written
+after a session's newest head are not covered until the next head. Owned by
+[audit-cli.md](audit-cli.md).
 
 **Crash recovery.** Agents are stateless between turns. The `AgentFactory`
 wakes each agent by replaying its session log. An incomplete tool round, an

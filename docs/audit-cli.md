@@ -81,6 +81,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `system_prompt_set` | `agent_id` | New effective system prompt. |
 | `attestation` | `signer_pubkey`, `signature` | Per-agent Ed25519 signature over the chain head. |
 | `chain_head` | `signing_pubkey` | Signed chain-head record. A `reason` of `redaction` also carries `superseded_chain_hash` and `superseded_signature`. A `reason` of `session_start` carries `build`, the `version`, `commit` and `dirty` state of the binary that opened the session, so every chain segment names the build that wrote it however it was installed; `build` is row content covered by the row hash, not part of the signed message. |
+| `lane_head_recorded` | `lane`, `head_seq`, `head_hash` | A signed head written on another lane, recorded on the `gateway-heads` lane in the same transaction. `wirken audit verify` holds each lane to the newest of these naming it. Forwarded by default. |
 | `binary_installed` | none | `wirken update` replaced the binary, or `--rollback` restored the one it replaced, on the `gateway-install` lane, sealed by a chain head right after it. Carries `from_version`, `to_version`, `binary_sha256`, `target`, `verifying_key` (the fingerprint of the release key whose signed manifest the sha256 was checked against) and `rollback`. It records that the operator ran the command; it does not prove the file was not changed by other means. Forwarded by default. See [update](update.md). |
 | `update_refused` | none | `wirken update` was invoked inside a Wirken `exec` and refused before fetching or writing anything, on the `gateway-install` lane, sealed by a chain head right after it. Carries `invocation` (`check`, `install` or `rollback`) and `reason` (`inside_exec`). Forwarded by default. See [update](update.md#inside-an-exec). |
 | `inbound_sender_refused` | `adapter_id`, `sender_id` | The gateway dropped an inbound message whose sender and conversation are not on the sender allowlist for its channel, before it scanned, recorded, routed or created a session for it, on the `gateway-inbound` lane. Carries `channel`, `conversation_id` and `reason` (`not_allowed`, or `allowlist_unreadable` when the allowlist could not be read); never the message text. At most one row per sender per minute and thirty per minute in all: `suppressed` counts this sender's drops since its previous row and `suppressed_on_lane` every sender's since the lane's previous row. Forwarded by default, at `warn`. See [channels](channels.md#who-reaches-the-agent). |
@@ -229,7 +230,13 @@ Source: `chain_hex()` at `crates/audit/src/session_log.rs:3258-3263`.
 binding the schema version, the session's sequence range, the previous chain
 hash, and the current chain hash. Heads are written at session boundaries, on
 a cadence of every 1000 appends or 5 minutes of wall-clock since the last
-head, and on log rotation.
+head, on log rotation, after a redaction, and over the marker of a rewind.
+
+Each head on any other lane is recorded, in the same transaction, as a
+`lane_head_recorded` row on the `gateway-heads` lane, which has heads of its
+own. A redaction and a rewind write their head in the transaction that
+rewrites or deletes the rows, so the newest recorded head of a lane is always
+on it.
 
 ```text
 "wirken/audit-chain-head/v1\0"        (domain separator, including the NUL)
@@ -421,8 +428,15 @@ signature on every `ChainHead` row.
   not in the anchor set is rejected, so a gateway that minted a fresh key
   cannot pass off a fabricated chain that otherwise verifies.
 
-Exit `0` for an intact chain; exit `1` when a per-session chain is broken, a
-`ChainHead` signature did not verify, `--require-signed` found a session with
+A session is also held to the newest head the `gateway-heads` lane recorded
+for it: the row at that head's number must be there with the hash recorded.
+A session that ends before it was cut, and is reported as broken at that
+head, with `Actual hash: none, the row is gone`. A recorded head numbered
+below a session's first row went with rows pruned from its front and is not
+checked.
+
+Exit `0` for an intact chain; exit `1` when a per-session chain is broken or
+cut, a `ChainHead` signature did not verify, `--require-signed` found a session with
 no signed heads, or a chain-head is signed by a key outside the anchor set.
 The output identifies which case fired and the session and seq involved.
 

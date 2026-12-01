@@ -521,6 +521,7 @@ impl OtelProjector {
             SessionEvent::Attestation { .. } => Vec::new(),
             // A signed chain head.
             SessionEvent::ChainHead { .. } => Vec::new(),
+            SessionEvent::LaneHeadRecorded { .. } => Vec::new(),
             // Set before the run opens.
             SessionEvent::SystemPromptSet { .. } => Vec::new(),
             SessionEvent::ChildOpened { .. } => Vec::new(),

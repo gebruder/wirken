@@ -6868,6 +6868,8 @@ pub fn session_events(
             // approvals route is where the page learns a request is still
             // open.
             SessionEvent::PermissionApprovalRefused { .. } => None,
+            // Written to the heads lane, which no conversation shows.
+            SessionEvent::LaneHeadRecorded { .. } => None,
             // Written to the verify lane, which no conversation shows.
             SessionEvent::ExecLocationDisagreement { .. } => None,
             SessionEvent::BinaryInstalled { .. } => None,

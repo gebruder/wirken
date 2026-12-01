@@ -10,6 +10,18 @@ tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Every signed chain head is recorded on the `gateway-heads` lane, in the
+  transaction that writes the head, and `wirken audit verify` holds each
+  session to the newest head recorded for it: rows cut from the end of a
+  session, its heads among them, are a break
+  (`a_lane_cut_at_its_end_with_its_heads_is_a_break`). A redaction and a rewind
+  write their head in the transaction that changes the rows, so a lane still
+  holds its newest recorded head
+  (`a_redaction_and_a_rewind_leave_the_recorded_heads_whole`). The
+  `lane_head_recorded` rows are forwarded to a typed SIEM by default.
+
 ## [3.6.4] - 2026-12-01
 
 ### Changed

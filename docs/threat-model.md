@@ -219,9 +219,13 @@ What the controls protect, in the order a loss matters:
     reads it offline. In scope: an edit, deletion or reorder that
     verification passes, a head signature accepted from a key it should not
     accept, and a row that misattributes its actor, channel, agent or key id.
-    Truncation from the end of a session is not detected: the rows that
-    remain still verify, signed heads included. A forwarded row the chain no
-    longer holds shows the cut in the SIEM forwarder's copy.
+    Each signed head is recorded on the `gateway-heads` lane, and
+    verification holds each session to the newest head recorded for it, so
+    rows cut from the end of a session with its heads are a break. Not
+    detected: rows after a session's newest head cut alone, and the end of
+    `gateway-heads` cut together with every session's newest heads. The
+    SIEM forwarder's copy of the heads lane, forwarded by default, shows
+    that cut.
     What the hash covers is in [audit-cli.md](audit-cli.md), "Hash chain
     construction": the leaf hash is over the row's canonical-JSON payload,
     chained per session.

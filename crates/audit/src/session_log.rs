@@ -1924,6 +1924,17 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<BuildIdentity>,
     },
+    /// A signed [`SessionEvent::ChainHead`] written on another lane,
+    /// recorded on [`GATEWAY_HEADS_SESSION`] in the same transaction
+    /// as the head. `head_seq` is the head row's number on `lane` and
+    /// `head_hash` its chain hash. `wirken audit verify` holds each
+    /// lane to the newest of these naming it, so rows cut from the end
+    /// of a lane, heads included, are a break.
+    LaneHeadRecorded {
+        lane: String,
+        head_seq: u64,
+        head_hash: HashHex,
+    },
     /// The harness records its current effective system prompt as a
     /// session event before the first
     /// `LlmRequest` of every session, and again whenever the prompt
@@ -3392,6 +3403,10 @@ pub const OPERATOR_COMMANDS_SESSION: &str = "gateway-operator";
 /// Lane for `wirken approvers` changes.
 pub const OPERATOR_APPROVERS_SESSION: &str = "gateway-approvers";
 
+/// Lane for [`SessionEvent::LaneHeadRecorded`]: one row for each signed
+/// chain head written on any other lane.
+pub const GATEWAY_HEADS_SESSION: &str = "gateway-heads";
+
 /// Why an inbound message was dropped at the sender allowlist.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -4008,17 +4023,23 @@ impl SqliteSessionLog {
             .cloned()
             .ok_or_else(|| AuditError::RedactionRefused("the log has no signing key".into()))?;
         let conn = self.conn.lock().expect("session log mutex");
+        // The rewrite, its head and the row recording that head are one
+        // transaction, so no reader sees the rewritten rows under a
+        // recorded head that no longer matches them.
+        let heads_fresh = self.heads_lane_fresh(&conn, handle);
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
 
         // The head that currently covers this row, captured before
         // anything moves. Its hash and signature are what make the
         // rewrite visible afterwards.
-        let superseded = self.head_covering(&conn, handle.id.as_str(), seq)?;
+        let superseded = self.head_covering(&tx, handle.id.as_str(), seq)?;
 
         // The leaf hash of the row as it stands, read before it is
         // overwritten. The payload is about to be gone; this is what
         // is left of it, and it is what lets a copy held elsewhere be
         // confirmed as the row that was cut.
-        let original_leaf_hash: String = conn
+        let original_leaf_hash: String = tx
             .query_row(
                 "SELECT leaf_hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
                 params![handle.id.as_str(), seq as i64],
@@ -4035,7 +4056,7 @@ impl SqliteSessionLog {
         let redacted_leaf_hash = sha256_hex(&payload_bytes);
         let payload_str =
             String::from_utf8(payload_bytes.clone()).expect("serde_json output is valid utf-8");
-        let changed = conn.execute(
+        let changed = tx.execute(
             "UPDATE session_events SET payload = ?1
               WHERE session_id = ?2 AND seq = ?3",
             params![payload_str, handle.id.as_str(), seq as i64],
@@ -4050,7 +4071,7 @@ impl SqliteSessionLog {
         // Re-hash from the rewritten row to the end of the session.
         // `prev_hash` for the rewritten row is whatever the row
         // before it ended on, which the rewrite did not touch.
-        let mut prev_hash: String = conn
+        let mut prev_hash: String = tx
             .query_row(
                 "SELECT hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
                 params![handle.id.as_str(), (seq as i64) - 1],
@@ -4059,7 +4080,7 @@ impl SqliteSessionLog {
             .unwrap_or_default();
 
         let tail: Vec<(u64, String)> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT seq, payload FROM session_events
                   WHERE session_id = ?1 AND seq >= ?2
                   ORDER BY seq ASC",
@@ -4076,7 +4097,7 @@ impl SqliteSessionLog {
         for (row_seq, payload) in tail {
             let leaf_hash = sha256_hex(payload.as_bytes());
             let row_hash = chain_hex(&prev_hash, &leaf_hash);
-            conn.execute(
+            tx.execute(
                 "UPDATE session_events SET leaf_hash = ?1, prev_hash = ?2, hash = ?3
                   WHERE session_id = ?4 AND seq = ?5",
                 params![
@@ -4094,8 +4115,8 @@ impl SqliteSessionLog {
         // The range starts at the head before the rewrite so the new
         // head covers every row whose hash moved.
         self.reset_checkpoint_before(handle.id.as_str(), seq);
-        self.append_chain_head_superseding(
-            &conn,
+        let head = self.insert_chain_head(
+            &tx,
             handle,
             ChainHeadReason::Redaction,
             &signer,
@@ -4107,7 +4128,10 @@ impl SqliteSessionLog {
                 operator: operator.to_string(),
                 reason: reason.to_string(),
             }),
-        )
+        )?;
+        tx.commit()?;
+        self.after_chain_head(&conn, handle, head, heads_fresh)?;
+        Ok(head)
     }
 
     /// The most recent signed head whose range covers `seq`, as
@@ -4194,8 +4218,57 @@ impl SqliteSessionLog {
 
     /// The head builder, with the head this one replaces when the
     /// range was rewritten. `superseded` is `None` for every ordinary
-    /// head.
+    /// head. The head and its [`SessionEvent::LaneHeadRecorded`] row
+    /// are one transaction.
     fn append_chain_head_superseding(
+        &self,
+        conn: &Connection,
+        handle: &SessionHandle<OwnSession>,
+        reason: ChainHeadReason,
+        signer: &AuditSigningKey,
+        superseded: Option<(HashHex, HexBytes)>,
+        redaction: Option<RedactionRecord>,
+    ) -> Result<u64, AuditError> {
+        let heads_fresh = self.heads_lane_fresh(conn, handle);
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let seq = self.insert_chain_head(&tx, handle, reason, signer, superseded, redaction)?;
+        tx.commit()?;
+        self.after_chain_head(conn, handle, seq, heads_fresh)?;
+        Ok(seq)
+    }
+
+    /// Whether the next head on `handle` opens [`GATEWAY_HEADS_SESSION`].
+    /// Read before the transaction that writes its first row.
+    fn heads_lane_fresh(&self, conn: &Connection, handle: &SessionHandle<OwnSession>) -> bool {
+        handle.id.as_str() != GATEWAY_HEADS_SESSION
+            && self.signer.is_some()
+            && self.is_session_start(conn, GATEWAY_HEADS_SESSION)
+    }
+
+    /// What follows a committed head: the checkpoint state of its lane,
+    /// and the cadence of [`GATEWAY_HEADS_SESSION`], which the head
+    /// added a row to. A head on that lane records nothing, so this
+    /// does not recurse.
+    fn after_chain_head(
+        &self,
+        conn: &Connection,
+        handle: &SessionHandle<OwnSession>,
+        head_seq: u64,
+        heads_fresh: bool,
+    ) -> Result<(), AuditError> {
+        self.update_checkpoint_state(handle.id.as_str(), head_seq, Timestamp::now());
+        if handle.id.as_str() != GATEWAY_HEADS_SESSION {
+            let heads = SessionHandle::new(SessionId::new(GATEWAY_HEADS_SESSION.to_string()));
+            self.cadence_after_append(conn, &heads, heads_fresh)?;
+        }
+        Ok(())
+    }
+
+    /// Build, sign and insert a head inside the caller's transaction,
+    /// and, for any lane but [`GATEWAY_HEADS_SESSION`], the row there
+    /// that records it. Leaves the checkpoint state to the caller.
+    fn insert_chain_head(
         &self,
         conn: &Connection,
         handle: &SessionHandle<OwnSession>,
@@ -4287,9 +4360,28 @@ impl SqliteSessionLog {
                 .flatten(),
         };
 
-        let next_seq = append_inner(conn, handle, TrustLevel::System, event, None)?;
-        self.update_checkpoint_state(handle.id.as_str(), next_seq, Timestamp::now());
-        Ok(next_seq)
+        let head_seq = insert_row(conn, handle, TrustLevel::System, event, None, None)?;
+        if handle.id.as_str() != GATEWAY_HEADS_SESSION {
+            let head_hash: String = conn.query_row(
+                "SELECT hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
+                params![handle.id.as_str(), head_seq as i64],
+                |row| row.get(0),
+            )?;
+            let heads = SessionHandle::new(SessionId::new(GATEWAY_HEADS_SESSION.to_string()));
+            insert_row(
+                conn,
+                &heads,
+                TrustLevel::System,
+                SessionEvent::LaneHeadRecorded {
+                    lane: handle.id.as_str().to_string(),
+                    head_seq,
+                    head_hash: HashHex(head_hash),
+                },
+                None,
+                None,
+            )?;
+        }
+        Ok(head_seq)
     }
 
     fn read_checkpoint_state(&self, session_id: &str) -> SessionCheckpointState {
@@ -5129,6 +5221,7 @@ impl SessionLog for SqliteSessionLog {
             )
             .map(|n| n as u64)
             .unwrap_or(0);
+        let heads_fresh = self.heads_lane_fresh(&tx, handle);
         let deleted = tx.execute(
             "DELETE FROM session_events WHERE session_id = ?1 AND seq >= ?2",
             params![session_id, cutoff as i64],
@@ -5153,7 +5246,6 @@ impl SessionLog for SqliteSessionLog {
             None,
             Some(old_last_seq + 1),
         )?;
-        tx.commit()?;
 
         // A head the DELETE removed cannot anchor the next head's
         // range; start that range after the last row that survived.
@@ -5162,7 +5254,22 @@ impl SessionLog for SqliteSessionLog {
         {
             self.reset_checkpoint_before(session_id, cutoff);
         }
-        self.cadence_after_append(&conn, handle, fresh)?;
+        // The DELETE can take the head the heads lane last recorded for
+        // this lane. A head over the marker, in the same transaction,
+        // is recorded in its place.
+        let Some(signer) = self.signer.clone() else {
+            tx.commit()?;
+            self.cadence_after_append(&conn, handle, fresh)?;
+            return Ok(deleted);
+        };
+        let reason = if fresh {
+            ChainHeadReason::SessionStart
+        } else {
+            ChainHeadReason::Checkpoint
+        };
+        let head = self.insert_chain_head(&tx, handle, reason, &signer, None, None)?;
+        tx.commit()?;
+        self.after_chain_head(&conn, handle, head, heads_fresh)?;
 
         Ok(deleted)
     }

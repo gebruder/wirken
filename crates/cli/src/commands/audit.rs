@@ -523,7 +523,11 @@ fn print_verify_human(
             println!("  Session: {session_id}");
             println!("  Hash chain broken at seq {seq}.");
             println!("  Expected hash: {expected_hash}");
-            println!("  Actual hash:   {actual_hash}");
+            if actual_hash.is_empty() {
+                println!("  Actual hash:   none, the row is gone");
+            } else {
+                println!("  Actual hash:   {actual_hash}");
+            }
             println!(
                 "  {verified_count} events verified before the break; events at and after seq {seq} in this session should not be relied on."
             );

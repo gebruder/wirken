@@ -53,6 +53,7 @@ Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a
         "read_sensitivity_observed",
         "read_sensitivity_exempted",
         "chain_head",
+        "lane_head_recorded",
         "mcp_entry_verified",
         "mcp_entry_refused",
         "mcp_server_sandboxed",

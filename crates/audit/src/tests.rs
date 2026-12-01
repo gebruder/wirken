@@ -2041,7 +2041,8 @@ mod chain_head_signing {
         // A hook that has read all of it.
         let cursor = 9;
 
-        // Rows 6, 7 (the head) and 8 go; the marker is 9, not 6.
+        // Rows 6, 7 (the head) and 8 go; the marker is 9, not 6, and a
+        // head over it is 10.
         assert_eq!(log.rewind(&h, 3, "user_undo").unwrap(), 3);
         log.append(&h, TrustLevel::User, user_msg("after 0"))
             .unwrap();
@@ -2061,15 +2062,17 @@ mod chain_head_signing {
                             ..
                         }
                     ),
-                    (10, SessionEvent::UserMessage { .. }),
+                    (10, SessionEvent::ChainHead { .. }),
                     (11, SessionEvent::UserMessage { .. }),
+                    (12, SessionEvent::UserMessage { .. }),
                 ]
             ),
             "the hook's next pull: {pulled:?}"
         );
         record(&log);
 
-        // The newest two rows, 10 and 11, go; the marker is 12.
+        // The newest two rows, 11 and 12, go; the marker is 13 and its
+        // head 14.
         assert_eq!(log.rewind(&h, 2, "user_undo").unwrap(), 2);
         log.append(&h, TrustLevel::User, user_msg("last")).unwrap();
         log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
@@ -2078,25 +2081,25 @@ mod chain_head_signing {
         record(&log);
         let rows = log.get_since(&h, 0).unwrap();
         let seqs: Vec<u64> = rows.iter().map(|r| r.seq).collect();
-        assert_eq!(seqs, [0, 1, 2, 3, 4, 5, 9, 12, 13, 14]);
+        assert_eq!(seqs, [0, 1, 2, 3, 4, 5, 9, 10, 13, 14, 15, 16]);
         assert!(matches!(
-            rows[7].event,
+            rows[8].event,
             SessionEvent::Rewind {
-                old_last_seq: 11,
+                old_last_seq: 12,
                 deleted_count: 2,
                 ..
             }
         ));
 
-        // The last head starts after the last row the first rewind
-        // left, not after the head it removed.
+        // The head over the first rewind's marker starts after the last
+        // row that rewind left, not after the head it removed.
         let SessionEvent::ChainHead {
             sequence_range_start,
             prev_chain_hash,
             ..
-        } = &rows[9].event
+        } = &rows[7].event
         else {
-            panic!("expected a head at 14, got {:?}", rows[9].event);
+            panic!("expected a head at 10, got {:?}", rows[7].event);
         };
         assert_eq!(*sequence_range_start, 6);
         assert_eq!(prev_chain_hash.0, rows[5].hash.0);
@@ -2883,6 +2886,12 @@ mod chain_head_signing {
         // events still needs to recompute correctly, so we rebuild
         // each leaf/prev/chain hash from the surviving payloads.
         let conn = inner.raw_conn_for_test().lock().unwrap();
+        // A transition-era log has no heads lane either.
+        conn.execute(
+            "DELETE FROM session_events WHERE session_id = ?1",
+            params![crate::GATEWAY_HEADS_SESSION],
+        )
+        .unwrap();
         conn.execute(
             "DELETE FROM session_events
              WHERE session_id = 'losing-heads'
@@ -2980,7 +2989,9 @@ mod chain_head_signing {
                 signed_heads_count,
                 ..
             } => {
-                assert_eq!(signed_heads_count, 2);
+                // One head per session, and the head that opened the
+                // heads lane.
+                assert_eq!(signed_heads_count, 3);
                 assert_eq!(signing_key_ids_seen.len(), 2);
                 assert!(signing_key_ids_seen.contains(&signer_a.key_id_hex()));
                 assert!(signing_key_ids_seen.contains(&signer_b.key_id_hex()));
@@ -3356,6 +3367,211 @@ mod chain_head_signing {
             write!(&mut s, "{b:02x}").unwrap();
         }
         s
+    }
+
+    /// Each signed head on a lane is recorded on the heads lane, with
+    /// the head's number and chain hash.
+    #[test]
+    fn every_signed_head_is_recorded_on_the_heads_lane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("lane-a"));
+        log.append(&h, TrustLevel::User, user_msg("one")).unwrap();
+        let head = log
+            .emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+
+        let heads = log.handle_for(SessionId::new(crate::GATEWAY_HEADS_SESSION.to_string()));
+        let recorded: Vec<(String, u64, String)> = log
+            .get_since(&heads, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                SessionEvent::LaneHeadRecorded {
+                    lane,
+                    head_seq,
+                    head_hash,
+                } => Some((lane, head_seq, head_hash.0)),
+                _ => None,
+            })
+            .collect();
+        let rows = log.get_since(&h, 0).unwrap();
+        let stored = |seq: u64| {
+            rows.iter()
+                .find(|r| r.seq == seq)
+                .map(|r| r.hash.0.clone())
+                .unwrap()
+        };
+        // The SessionStart head at 1 and the checkpoint.
+        assert_eq!(
+            recorded,
+            [
+                ("lane-a".to_string(), 1, stored(1)),
+                ("lane-a".to_string(), head, stored(head)),
+            ]
+        );
+    }
+
+    /// Rows cut from the end of a lane, its newest head among them,
+    /// leave a shorter chain that verifies on its own. The heads lane
+    /// still names the head, so the cut is a break at that head.
+    #[test]
+    fn a_lane_cut_at_its_end_with_its_heads_is_a_break() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("cut"));
+        for n in 0..4 {
+            log.append(&h, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        let head = log
+            .emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+        log.append(&h, TrustLevel::User, user_msg("after")).unwrap();
+        let recorded_hash = log
+            .get_since(&h, head)
+            .unwrap()
+            .first()
+            .map(|r| r.hash.0.clone())
+            .unwrap();
+        match audit.verify_require_signed().unwrap() {
+            VerifyResult::Ok { .. } => {}
+            other => panic!("the whole log does not verify: {other:?}"),
+        }
+
+        // Cut the head and the row after it.
+        log.raw_conn_for_test()
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM session_events WHERE session_id = 'cut' AND seq >= ?1",
+                params![head as i64],
+            )
+            .unwrap();
+        // The lane alone still verifies.
+        assert!(matches!(
+            log.verify(&h).unwrap(),
+            crate::session_log::SessionVerifyResult::Ok { .. }
+        ));
+        match audit.verify_require_signed().unwrap() {
+            VerifyResult::Broken {
+                session_id,
+                seq,
+                expected_hash,
+                actual_hash,
+                ..
+            } => {
+                assert_eq!(session_id.as_str(), "cut");
+                assert_eq!(seq, head);
+                assert_eq!(expected_hash, recorded_hash);
+                assert_eq!(actual_hash, "");
+            }
+            other => panic!("a cut tail verified: {other:?}"),
+        }
+    }
+
+    /// A redaction rewrites hashes under heads the heads lane recorded,
+    /// and a rewind deletes one. Each writes a head in the same
+    /// transaction, recorded in turn, so the log still verifies.
+    #[test]
+    fn a_redaction_and_a_rewind_leave_the_recorded_heads_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("kept"));
+        for n in 0..4 {
+            log.append(&h, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+        log.append(&h, TrustLevel::User, user_msg("later")).unwrap();
+        log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+
+        log.redact(&h, 2, &user_msg("[removed]"), "op", "test")
+            .unwrap();
+        match audit.verify_require_signed().unwrap() {
+            VerifyResult::Ok { .. } => {}
+            other => panic!("a redacted log does not verify: {other:?}"),
+        }
+
+        let r = log.handle_for(SessionId::new("rewound"));
+        for n in 0..4 {
+            log.append(&r, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        log.emit_chain_head(&r, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+        log.append(&r, TrustLevel::User, user_msg("later")).unwrap();
+        // The newest head and the row after it go.
+        log.rewind(&r, 2, "user_undo").unwrap();
+        match audit.verify_require_signed().unwrap() {
+            VerifyResult::Ok { .. } => {}
+            other => panic!("a rewound log does not verify: {other:?}"),
+        }
+    }
+
+    /// A recorded head numbered below a lane's first row went with the
+    /// rows pruned from its front, and is not held against the lane. A
+    /// recorded head inside the lane's range that is gone is.
+    #[test]
+    fn a_head_pruned_from_the_front_is_not_held_against_its_lane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("pruned"));
+        // 0, its SessionStart head at 1, then 2..=5.
+        for n in 0..5 {
+            log.append(&h, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        let delete_below = |seq: i64| {
+            log.raw_conn_for_test()
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM session_events WHERE session_id = 'pruned' AND seq < ?1",
+                    params![seq],
+                )
+                .unwrap();
+        };
+        delete_below(3);
+        assert_eq!(
+            crate::legacy_compat::recorded_head_break(&log).unwrap(),
+            None
+        );
+
+        // Rows 1..=5 again, the head among them, then the head cut on
+        // its own from inside the range.
+        let h2 = log.handle_for(SessionId::new("holed"));
+        for n in 0..5 {
+            log.append(&h2, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        log.raw_conn_for_test()
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM session_events WHERE session_id = 'holed' AND seq = 1",
+                [],
+            )
+            .unwrap();
+        let cut = crate::legacy_compat::recorded_head_break(&log)
+            .unwrap()
+            .expect("a break");
+        assert_eq!((cut.lane.as_str(), cut.head_seq), ("holed", 1));
     }
 }
 
@@ -4212,6 +4428,11 @@ fn every_session_event() -> Vec<SessionEvent> {
             exempted: Vec::new(),
             still_escalated: false,
         },
+        SessionEvent::LaneHeadRecorded {
+            lane: String::new(),
+            head_seq: 0,
+            head_hash: HashHex(String::new()),
+        },
     ]
 }
 
@@ -4258,6 +4479,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ExternalToolOutput { .. } => "ExternalToolOutput",
         SessionEvent::Attestation { .. } => "Attestation",
         SessionEvent::ChainHead { .. } => "ChainHead",
+        SessionEvent::LaneHeadRecorded { .. } => "LaneHeadRecorded",
         SessionEvent::SystemPromptSet { .. } => "SystemPromptSet",
         SessionEvent::ChildOpened { .. } => "ChildOpened",
         SessionEvent::Rewind { .. } => "Rewind",
@@ -4334,7 +4556,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 105;
+const SESSION_EVENT_VARIANTS: usize = 106;
 
 /// The list covers the enum.
 #[test]
