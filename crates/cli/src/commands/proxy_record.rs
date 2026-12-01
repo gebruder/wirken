@@ -11,17 +11,22 @@
 //! each piece is one `proxy_run_terminal_chunk` row on the run's lane
 //! naming its hash.
 
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use wirken_agent::workspace_history::WorkspaceHistory;
-use wirken_audit::{SessionEvent, SessionId, SessionLog, TrustLevel};
+use wirken_audit::{SessionEvent, SessionId, SessionLog};
+#[cfg(unix)]
 use wirken_gateway::leak::LeakMatcher;
 
+#[cfg(unix)]
 /// The size a piece is kept at.
 const PIECE_BYTES: usize = 1024 * 1024;
 
+#[cfg(unix)]
 /// One direction of the terminal.
 struct Stream {
     /// `o` for what the client printed, `i` for what was typed.
@@ -31,6 +36,7 @@ struct Stream {
     pending: Vec<u8>,
 }
 
+#[cfg(unix)]
 /// Keeps a run's terminal.
 pub struct Recorder {
     history: Arc<WorkspaceHistory>,
@@ -48,6 +54,7 @@ pub struct Recorder {
     failed: Option<String>,
 }
 
+#[cfg(unix)]
 /// Where `pending` can be cut so that no secret still arriving is
 /// written and no complete one is split: `hold` bytes before the end,
 /// moved back to the start of a secret that crosses that point and to
@@ -69,6 +76,7 @@ fn cut_point(pending: &[u8], found: &[(usize, usize, String)], hold: usize, last
     cut
 }
 
+#[cfg(unix)]
 /// `bytes` with each secret in `found` that lies wholly before `cut`
 /// replaced, and how many were.
 fn redact(bytes: &[u8], found: &[(usize, usize, String)], cut: usize) -> (Vec<u8>, u64) {
@@ -88,6 +96,7 @@ fn redact(bytes: &[u8], found: &[(usize, usize, String)], cut: usize) -> (Vec<u8
     (out, n)
 }
 
+#[cfg(unix)]
 impl Recorder {
     /// A recorder for the run on `lane`. `leak` knows the stored
     /// secrets; the caller teaches it the run token. The asciicast
@@ -178,7 +187,7 @@ impl Recorder {
             self.log
                 .append(
                     &self.log.handle_for(SessionId::new(self.lane.clone())),
-                    TrustLevel::System,
+                    wirken_audit::TrustLevel::System,
                     SessionEvent::ProxyRunTerminalChunk {
                         token_id: self.token_id.clone(),
                         index: self.index,
@@ -305,7 +314,7 @@ pub fn check(
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
