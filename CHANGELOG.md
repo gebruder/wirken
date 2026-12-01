@@ -66,10 +66,12 @@ tagged.
   (`redacting_a_recorded_run_destroys_its_pieces`).
 - Each agent session opens with an `observation_sources` row naming the
   recorders watching it, live or not and why: rollback, the exec sandbox,
-  syscalls the exec seccomp profile refuses (not recorded), Landlock and
-  terminal capture. It is written again when the set changes
+  syscalls the exec seccomp profile refuses (not recorded), Landlock, exec
+  credentials, the sidecar's unasked refusals and terminal capture. It is
+  written again when the set changes
   (`a_lane_opens_with_the_recorders_watching_it`). A `wirken proxy run` lane
-  opens with its own. `wirken sessions verify` prints them.
+  opens with its own, the recording archive among them. `wirken sessions
+  verify` prints them.
 - An MCP `inject` block's path rules can list `methods`, and the block can send
   the value as HTTP Basic credentials (`basic`) or a query parameter (`query`)
   and limit its requests (`rate`). Each is inside the signed entry hash, and a

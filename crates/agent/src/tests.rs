@@ -3124,6 +3124,8 @@ mod wake {
         assert!(live("rollback"));
         assert!(!live("container_syscalls"));
         assert!(!live("terminal_capture"));
+        assert!(!live("exec_credentials"));
+        assert!(sources[0].iter().any(|s| s.name == "egress_unasked"));
     }
 
     /// Summarising trimmed messages is a model call like any other: on

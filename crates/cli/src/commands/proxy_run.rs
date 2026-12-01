@@ -929,7 +929,11 @@ fn random_id() -> String {
 }
 
 /// The recorders that watch a run, live or not.
-fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationSource> {
+fn run_sources(
+    plan: &RunPlan,
+    recorded: bool,
+    archived: bool,
+) -> Vec<wirken_audit::ObservationSource> {
     let source = |name: &str, live: bool, detail: &str| wirken_audit::ObservationSource {
         name: name.to_string(),
         live,
@@ -940,6 +944,12 @@ fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationS
             "egress_broker",
             true,
             "every request to the sidecar is a sandbox_egress_verdict row",
+        ),
+        source(
+            "egress_unasked",
+            true,
+            "refusals the sidecar makes before asking are counted into one \
+             sandbox_egress_unasked row at teardown",
         ),
         if recorded {
             source(
@@ -973,6 +983,24 @@ fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationS
             "commands the client runs inside its container are not recorded",
         ),
         source("rollback", plan.workspace_kept.0, &plan.workspace_kept.1),
+        match (recorded, archived) {
+            (true, true) => source(
+                "recording_archive",
+                true,
+                "the pieces go to the archive bucket at the end of the run; a \
+                 proxy_run_recording_archived row names them",
+            ),
+            (true, false) => source(
+                "recording_archive",
+                false,
+                "proxy.json configures no archive; the pieces stay on this host",
+            ),
+            (false, _) => source(
+                "recording_archive",
+                false,
+                "the run was not started with --record",
+            ),
+        },
         source(
             "landlock",
             false,
@@ -1374,7 +1402,11 @@ async fn attached(
         &log.handle_for(SessionId::new(lane.to_string())),
         TrustLevel::System,
         SessionEvent::ObservationSources {
-            sources: run_sources(plan, recording.is_some()),
+            sources: run_sources(
+                plan,
+                recording.is_some(),
+                recording.as_ref().is_some_and(|r| r.archive.is_some()),
+            ),
         },
     )
     .map_err(|e| anyhow::anyhow!("the run could not be recorded, so it was not started: {e}"))?;

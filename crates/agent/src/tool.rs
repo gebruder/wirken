@@ -826,7 +826,8 @@ impl ToolRegistry {
                 source(
                     "rollback",
                     true,
-                    "write_file and exec keep what they replace; each change is a row",
+                    "write_file, generate_image and exec keep what they replace; each change \
+                     is a row",
                 )
             } else {
                 source(
@@ -860,6 +861,19 @@ impl ToolRegistry {
                     "exec_credentials",
                     false,
                     "no credential is granted to exec",
+                ),
+            },
+            match self.sandbox_config.mode {
+                SandboxMode::Off | SandboxMode::Landlock => source(
+                    "egress_unasked",
+                    false,
+                    "exec runs with no egress sidecar under this sandbox mode",
+                ),
+                _ => source(
+                    "egress_unasked",
+                    true,
+                    "refusals the exec sidecar makes before asking are counted into one \
+                     sandbox_egress_unasked row when the exec ends",
                 ),
             },
             source(
