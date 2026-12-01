@@ -23,6 +23,8 @@ tagged.
 
 ### Fixed
 
+- `wirken chat` shows image syntax as written: `![alt](src)` reaches the
+  reader as typed, not as a link (`an_image_shows_as_written`).
 - A turn cancelled while the exec sandbox is creating a container leaves no
   container once the daemon has finished the create. The create runs on a task
   of its own that removes what it made when the turn has gone, for the exec's

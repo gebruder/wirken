@@ -1055,7 +1055,8 @@ function mdInline(parent, text) {
         continue;
       }
     }
-    if (c === '[') {
+    // A `[` after `!` is image syntax, shown as written.
+    if (c === '[' && g[i - 1] !== '!') {
       const close = g.indexOf(']', i + 1);
       const end = close > 0 && g[close + 1] === '(' ? g.indexOf(')', close + 2) : -1;
       if (end > 0) {
@@ -8090,6 +8091,14 @@ mod tests {
         assert!(inline.contains(
             "put(el('span', 'md-addr', ' (' + g.slice(close + 2, end).join('') + ')'));"
         ));
+    }
+
+    #[test]
+    fn a_reply_image_shows_as_written() {
+        // `![alt](src)` is not a link: its `[` falls through to text.
+        let inline = markdown_fn("mdInline");
+        assert!(inline.contains("if (c === '[' && g[i - 1] !== '!') {"));
+        assert!(inline.contains("plain += c;"));
     }
 
     /// The inline pass gets one line at a time, so a closer on a later

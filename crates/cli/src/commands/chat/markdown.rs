@@ -349,7 +349,9 @@ fn inline(text: &str, base: Style) -> Vec<Piece> {
             i = j + 1;
             continue;
         }
+        // A `[` after `!` is image syntax, shown as written.
         if g[i] == "["
+            && (i == 0 || g[i - 1] != "!")
             && let Some(close) = (i + 1..g.len()).find(|&j| g[j] == "]")
             && g.get(close + 1) == Some(&"(")
             && let Some(end) = (close + 2..g.len()).find(|&j| g[j] == ")")
@@ -524,6 +526,14 @@ mod tests {
             styled_span("[docs](u)", 40, "docs")
                 .add_modifier
                 .contains(Modifier::UNDERLINED)
+        );
+    }
+
+    #[test]
+    fn an_image_shows_as_written() {
+        assert_eq!(
+            plain("see ![a chart](chart.png) here", 60),
+            vec!["see ![a chart](chart.png) here"]
         );
     }
 
