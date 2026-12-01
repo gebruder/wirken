@@ -749,6 +749,7 @@ async fn ask_broker(
 }
 
 /// A refusal's reason as one word for an unasked notice.
+#[cfg(unix)]
 fn reason_label(reason: SandboxEgressDenyReason) -> &'static str {
     match reason {
         SandboxEgressDenyReason::IpLiteral => "ip_literal",
