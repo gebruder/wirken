@@ -995,6 +995,7 @@ fn extract_identity_for_sentinel(
         // A run's container: its token is the principal, and no agent
         // of Wirken's runs it.
         SessionEvent::ProxyRunStarted { token_id, .. }
+        | SessionEvent::ProxyRunTerminalChunk { token_id, .. }
         | SessionEvent::ProxyRunEnded { token_id, .. } => {
             (None, Some(proxy_token_actor(token_id)), None)
         }
@@ -1559,6 +1560,16 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "proxy_run_started token={token_id} image={image} egress_hosts={}",
             egress_hosts.len()
+        ),
+        SessionEvent::ProxyRunTerminalChunk {
+            token_id,
+            index,
+            bytes,
+            redactions,
+            ..
+        } => format!(
+            "proxy_run_terminal_chunk token={token_id} index={index} bytes={bytes} \
+             redactions={redactions}"
         ),
         SessionEvent::ProxyRunEnded {
             token_id,

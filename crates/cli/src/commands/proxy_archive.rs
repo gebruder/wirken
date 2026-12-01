@@ -1322,6 +1322,31 @@ pub async fn verify_session(session_id: &str, skip_archive: bool) -> anyhow::Res
         }
     }
 
+    // A recorded run: each piece against its row.
+    let pieces = count(|e| matches!(e, SessionEvent::ProxyRunTerminalChunk { .. }));
+    if pieces > 0 {
+        let passphrase = super::cached_vault_passphrase()?;
+        let keychain = wirken_vault::probe_keychain(&cfg.data_dir, move || passphrase);
+        let vault = wirken_vault::CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
+            .context("open the vault for the history key")?;
+        let key = super::rollback::history_key(&vault, false).map_err(|e| anyhow::anyhow!(e))?;
+        let history = wirken_agent::workspace_history::WorkspaceHistory::open(&cfg.data_dir, key)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let checked = super::proxy_record::check(&history, &rows);
+        if checked.broken.is_empty() {
+            println!(
+                "  recording: OK ({} pieces, {} redacted)",
+                checked.pieces, checked.redacted
+            );
+        } else {
+            println!("  recording: BROKEN");
+            for why in &checked.broken {
+                println!("    {why}");
+            }
+            return Ok(3);
+        }
+    }
+
     let archive_config = wirken_gateway::proxy::ProxyConfig::load(&cfg.data_dir)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .and_then(|c| c.archive);

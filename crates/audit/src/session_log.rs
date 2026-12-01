@@ -2695,9 +2695,26 @@ pub enum SessionEvent {
         instructions: Vec<InstructionFile>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         instructions_signed: bool,
+        /// `--record`: what the client showed and was told is kept, one
+        /// `ProxyRunTerminalChunk` row per piece.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recorded: bool,
         memory_bytes: i64,
         pids: i64,
         nano_cpus: i64,
+    },
+    /// One piece of a recorded `wirken proxy run`: the client's output
+    /// and the operator's input, as asciicast v2 lines, with every stored
+    /// secret and the run token replaced by `[redacted:<name>]`. The
+    /// piece is kept encrypted under a key of its own, named by
+    /// `sha256`. On the run token's lane, in `index` order from 0.
+    ProxyRunTerminalChunk {
+        token_id: String,
+        index: u64,
+        sha256: HashHex,
+        bytes: u64,
+        /// Stored secrets replaced in this piece.
+        redactions: u64,
     },
     /// The container of a `wirken proxy run` exited, or was stopped
     /// because the run was. Its token is revoked after this row. On

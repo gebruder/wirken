@@ -51,6 +51,7 @@ pub mod proxy_identity;
 pub mod proxy_mcp;
 pub mod proxy_oidc;
 #[cfg(unix)]
+pub mod proxy_record;
 pub mod proxy_run;
 pub mod proxy_server;
 pub mod rollback;

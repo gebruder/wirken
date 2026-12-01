@@ -109,7 +109,10 @@ A `workspace_changed` row is rewritten the same way: its paths become
 and after each change, is destroyed in the
 [workspace history](permissions-and-identity.md#rolling-back-what-an-agent-wrote):
 its key is removed from `workspace_history_keys.db` and its file from
-`workspace-history/`. The same content kept for another row goes too.
+`workspace-history/`. The same content kept for another row goes too. Each
+piece of a [recorded run](proxy-run.md#recording-the-terminal) named by a
+`proxy_run_terminal_chunk` row on the session is destroyed the same way; the
+row, which holds only its hash, stays.
 
 What it does not do:
 

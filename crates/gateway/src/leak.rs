@@ -108,6 +108,26 @@ impl LeakMatcher {
         Some(state.patterns[found.pattern().as_usize()].name.clone())
     }
 
+    /// Every stored secret in `bytes`, as (start, end, name), in order
+    /// and not overlapping. For removing them where content is kept
+    /// rather than refused.
+    pub fn matches(&self, bytes: &[u8]) -> Vec<(usize, usize, String)> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(automaton) = state.automaton.as_ref() else {
+            return Vec::new();
+        };
+        automaton
+            .find_iter(bytes)
+            .map(|m| {
+                (
+                    m.start(),
+                    m.end(),
+                    state.patterns[m.pattern().as_usize()].name.clone(),
+                )
+            })
+            .collect()
+    }
+
     /// The length in bytes of the longest part known, zero when none
     /// is. A stream that holds back this many bytes less one cannot have
     /// sent part of a secret it has not yet checked.

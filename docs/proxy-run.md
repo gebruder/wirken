@@ -110,6 +110,35 @@ The bytes that verified are copied beside the run's home and mounted
 read-only over the file's path, so the client reads what was checked and
 cannot rewrite it during the run.
 
+## Recording the terminal
+
+With `--record`, the run keeps what the client showed and what was typed to
+it, as asciicast v2: the terminal's size, then each piece of output and input
+with its time from the start. Every secret the vault holds, and the run's
+token, is replaced with `[redacted:<name>]` before a byte is kept. Each
+direction holds back the bytes that could still be the start of a secret, so
+one split across two reads is found whole. Values under 8 bytes and encoded
+forms are not matched, as for [leak detection](architecture.md#2-credential-lifecycle).
+
+The recording is kept in pieces of up to 1 MiB in `workspace-history/`, each
+encrypted under a key of its own wrapped under the vault entry
+`workspace-history-key`, and each piece is one `proxy_run_terminal_chunk` row
+on the run's lane naming its hash. The vault is opened at the start of the
+run, at the terminal; a run asked to record that cannot open it does not
+start. If a piece cannot be kept during the run, recording stops, the run
+goes on, and the run says so when it ends.
+
+```bash
+wirken proxy recording proxy-<token id> > run.cast
+wirken sessions verify proxy-<token id>
+```
+
+`wirken proxy recording` writes the recording to stdout. `sessions verify`
+checks each piece against its row: present, decrypting and hashing to it.
+`wirken proxy archive redact --session proxy-<token id>` destroys every piece.
+Both read commands refuse inside a Wirken `exec`. The recording is not
+uploaded to the archive bucket.
+
 ## The client's home
 
 A workspace has one home, kept between runs, under
@@ -246,8 +275,9 @@ On the run token's lane, `proxy-<token id>`:
 
 | Row | When |
 |---|---|
-| `proxy_run_started` | The container is created, before it starts: the image and its id and registry digest, the runtime, the command, the mounts, the egress hosts and the limits. |
+| `proxy_run_started` | The container is created, before it starts: the image and its id and registry digest, the runtime, the command, the mounts, the egress hosts, whether `--egress-ask` and `--record` are set, the instruction files with their hashes, and the limits. |
 | `sandbox_egress_verdict` | Each request to the sidecar, allowed or refused, with the token as its sender and `proxy-run` as its agent. |
+| `proxy_run_terminal_chunk` | With `--record`, each piece of the recording as it is kept: its index, hash, size and how many secrets it had removed. |
 | `proxy_run_ended` | The container exited, with its exit code, or was stopped because the run was. |
 
 The token's minting and its revocation are `operator_command` rows on the
@@ -272,9 +302,10 @@ removed.
 
 ## What it does not do
 
-- It does not gate or record what the client does inside the container. A
-  shell command there is not an `exec`: what is bounded is what the client
-  can reach, not what it runs.
+- It does not gate what the client does inside the container, or record it
+  one command at a time. A shell command there is not an `exec`: what is
+  bounded is what the client can reach, not what it runs. `--record` keeps
+  what its terminal showed, which is not every command it ran.
 - It does not intercept TLS. The client holds no provider key, so there is
   none to swap, and it reaches the provider only through the listener.
 - An allowed host is allowed for the whole run. Without `--egress-ask`,

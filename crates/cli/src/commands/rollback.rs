@@ -67,9 +67,11 @@ pub(crate) fn open_history(
 }
 
 /// Every hash of kept content a row names: the before and after of each
-/// change on a `WorkspaceChanged` row. Empty for any other row.
+/// change on a `WorkspaceChanged` row, a recorded run's piece. Empty for
+/// any other row.
 pub(crate) fn kept_hashes(event: &wirken_audit::SessionEvent) -> Vec<String> {
     match event {
+        wirken_audit::SessionEvent::ProxyRunTerminalChunk { sha256, .. } => vec![sha256.0.clone()],
         wirken_audit::SessionEvent::WorkspaceChanged { changes, .. } => changes
             .iter()
             .flat_map(|c| [&c.before, &c.after])

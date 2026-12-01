@@ -94,6 +94,8 @@ pub struct RunRequest {
     /// Refuse the run unless each instruction file present verifies
     /// against the skill registry root.
     pub require_signed_instructions: bool,
+    /// Keep what the client showed and was told.
+    pub record: bool,
     pub grant: TokenGrant,
     pub command: Vec<String>,
 }
@@ -859,6 +861,12 @@ fn random_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a recorded run keeps its terminal with.
+pub struct Recording {
+    history: Arc<wirken_agent::workspace_history::WorkspaceHistory>,
+    leak: Arc<wirken_gateway::leak::LeakMatcher>,
+}
+
 /// How the client's container ended.
 struct Ended {
     exit_code: Option<i64>,
@@ -933,9 +941,40 @@ pub async fn run(request: RunRequest) -> Result<i32> {
         )
     })?;
 
+    // A recording needs the vault, for the secrets it removes and the key
+    // it keeps pieces under. It is opened here, before anything starts
+    // and while the terminal can still ask for the passphrase; a run
+    // asked to record that cannot does not start.
+    let recording = if request.record {
+        let passphrase = super::cached_vault_passphrase()?;
+        let keychain = wirken_vault::probe_keychain(&data_dir, move || passphrase);
+        let vault = wirken_vault::CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
+            .context("--record keeps the terminal under a key in the vault, which did not open")?;
+        let history = super::rollback::open_history(&vault, &data_dir)
+            .map_err(|e| anyhow::anyhow!("--record: {e}"))?;
+        let leak = wirken_gateway::leak::LeakMatcher::seeded(
+            vault
+                .secrets_for_matching()
+                .context("--record: read the vault's secrets")?,
+        );
+        Some(Recording {
+            history: Arc::new(history),
+            leak: Arc::new(leak),
+        })
+    } else {
+        None
+    };
+
     let mut grant = request.grant.clone();
     grant.name = format!("run-{}", random_id());
     let (token, value) = super::proxy::issue_recorded(&data_dir, &grant)?;
+    if let Some(recording) = &recording {
+        recording.leak.learn(
+            "proxy-run-token",
+            &value,
+            wirken_vault::CredentialKind::Secret,
+        );
+    }
     let lane = proxy_session(&token.id, None);
     let log: Arc<dyn SessionLog> = super::open_signed_session_log(&cfg)?;
     let started = Instant::now();
@@ -951,6 +990,7 @@ pub async fn run(request: RunRequest) -> Result<i32> {
         (&token.id, &value),
         &lane,
         log.clone(),
+        recording,
     )
     .await;
 
@@ -1017,6 +1057,7 @@ async fn contained(
     (token_id, token): (&str, &str),
     lane: &str,
     log: Arc<dyn SessionLog>,
+    recording: Option<Recording>,
 ) -> std::result::Result<(Option<String>, Ended), (Option<String>, anyhow::Error)> {
     let fail = |id: Option<String>| move |e: anyhow::Error| (id, e);
     let user = wirken_sandbox::operator_user(rootless);
@@ -1097,7 +1138,7 @@ async fn contained(
     };
     let runtime = wirken_sandbox::runtime_label(host.runtime.as_deref());
     let result = attached(
-        docker, &container, plan, image, runtime, token_id, lane, &log,
+        docker, &container, plan, image, runtime, token_id, lane, &log, recording,
     )
     .await;
     let _ = docker
@@ -1129,6 +1170,7 @@ async fn attached(
     token_id: &str,
     lane: &str,
     log: &Arc<dyn SessionLog>,
+    recording: Option<Recording>,
 ) -> Result<Ended> {
     use futures_util::StreamExt as _;
     use tokio::io::AsyncWriteExt as _;
@@ -1151,6 +1193,7 @@ async fn attached(
             egress_ask: plan.egress_ask,
             instructions: plan.instructions.clone(),
             instructions_signed: plan.instructions_signed,
+            recorded: recording.is_some(),
             memory_bytes: MEMORY_BYTES,
             pids: PIDS,
             nano_cpus: NANO_CPUS,
@@ -1215,13 +1258,27 @@ async fn attached(
         container,
         None::<bollard::query_parameters::WaitContainerOptions>,
     );
+    let mut recorder = recording.map(|r| {
+        super::proxy_record::Recorder::new(
+            r.history,
+            r.leak,
+            log.clone(),
+            lane,
+            token_id,
+            crossterm::terminal::size().unwrap_or((80, 24)),
+        )
+    });
     let mut stdout = tokio::io::stdout();
     let mut stopped = false;
     let exit_code = loop {
         tokio::select! {
             chunk = output.next() => match chunk {
                 Some(Ok(chunk)) => {
-                    let _ = stdout.write_all(&chunk.into_bytes()).await;
+                    let bytes = chunk.into_bytes();
+                    if let Some(recorder) = recorder.as_mut() {
+                        recorder.output(&bytes);
+                    }
+                    let _ = stdout.write_all(&bytes).await;
                     let _ = stdout.flush().await;
                 }
                 // The attach is done; the exit code is the wait's.
@@ -1236,6 +1293,9 @@ async fn attached(
                 }
             },
             Some(bytes) = keys.recv() => {
+                if let Some(recorder) = recorder.as_mut() {
+                    recorder.input(&bytes);
+                }
                 if input.write_all(&bytes).await.is_err() {
                     continue;
                 }
@@ -1248,6 +1308,9 @@ async fn attached(
         }
     };
     drop(raw);
+    if let Some(why) = recorder.and_then(super::proxy_record::Recorder::finish) {
+        eprintln!("  The recording stopped before the run ended: {why}");
+    }
     if stopped {
         let _ = docker
             .stop_container(
@@ -1343,6 +1406,7 @@ mod tests {
             egress_ask: false,
             instructions: vec!["AGENTS.md".into()],
             require_signed_instructions: false,
+            record: false,
             grant: TokenGrant::default(),
             command: vec!["my-agent".into()],
         }

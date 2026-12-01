@@ -448,10 +448,7 @@ fn redact_rows_in(
         if done.contains(&row.seq) {
             continue;
         }
-        let Some(replacement) = redacted_row(&row.event) else {
-            continue;
-        };
-        // The content a change row names is destroyed before the row is
+        // The content a row names is destroyed before the row is
         // rewritten, as a body's key is.
         let kept = super::rollback::kept_hashes(&row.event);
         if !kept.is_empty() {
@@ -462,6 +459,9 @@ fn redact_rows_in(
                 )
             })?;
         }
+        let Some(replacement) = redacted_row(&row.event) else {
+            continue;
+        };
         log.redact(&handle, row.seq, &replacement, operator, reason)
             .with_context(|| format!("row {} of {lane} was not rewritten", row.seq))?;
         rewritten += 1;
@@ -632,6 +632,40 @@ pub fn token_list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Redacting a recorded run's lane destroys each recorded piece. The
+    /// row stays as it is: it holds a hash, not content.
+    #[test]
+    fn redacting_a_recorded_run_destroys_its_pieces() {
+        use wirken_agent::workspace_history::{Kept, WorkspaceHistory};
+        use wirken_audit::{HashHex, SessionEvent, SessionLog as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let history =
+            WorkspaceHistory::open(tmp.path(), zeroize::Zeroizing::new(vec![3; 32])).unwrap();
+        let (piece, _) = history.keep(b"[0.1,\"o\",\"hello\"]\n").unwrap();
+        let log = wirken_audit::SqliteSessionLog::open_in_memory_with_signer(std::sync::Arc::new(
+            wirken_audit::AuditSigningKey::generate(),
+        ))
+        .unwrap();
+        let handle = log.handle_for(wirken_audit::SessionId::new("proxy-t".to_string()));
+        log.append(
+            &handle,
+            wirken_audit::TrustLevel::System,
+            SessionEvent::ProxyRunTerminalChunk {
+                token_id: "t".into(),
+                index: 0,
+                sha256: HashHex(piece.clone()),
+                bytes: 20,
+                redactions: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            redact_rows_in(&log, tmp.path(), "proxy-t", "asked", "op").unwrap(),
+            0
+        );
+        assert_eq!(history.state(&piece).unwrap(), Kept::Destroyed);
+    }
 
     /// Redacting a lane that holds a change row destroys the kept
     /// content the row names, removes its objects, and leaves the row

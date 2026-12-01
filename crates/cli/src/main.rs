@@ -1559,6 +1559,12 @@ enum ProxyCommands {
     /// Start a client in a container that reaches the proxy listener
     /// and the --egress hosts, and nothing else, with a token minted
     /// for the run and revoked when it ends. Run at a terminal.
+    /// Write a recorded `proxy run` to stdout as asciicast v2, read
+    /// back from the run's lane. Opens the vault for the history key.
+    Recording {
+        /// The run's lane, `proxy-<token id>`.
+        lane: String,
+    },
     Run {
         /// The image the client runs in. It must be on this host: a
         /// run does not pull.
@@ -1590,6 +1596,10 @@ enum ProxyCommands {
         /// verified.
         #[arg(long)]
         require_signed_instructions: bool,
+        /// Keep what the client showed and was told, with stored
+        /// secrets removed, encrypted under a key in the vault.
+        #[arg(long)]
+        record: bool,
         /// An upstream from proxy.json the run's token may reach.
         /// Repeat for more.
         #[arg(long = "upstream")]
@@ -1915,6 +1925,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
             },
         ),
         Commands::Proxy(ProxyCommands::Run { .. }) => ("proxy", "run"),
+        Commands::Proxy(ProxyCommands::Recording { .. }) => ("proxy", "recording"),
         Commands::Proxy(ProxyCommands::Archive(ProxyArchiveCommands::Redact { .. })) => {
             ("proxy", "archive redact")
         }
@@ -2583,6 +2594,7 @@ async fn main() -> Result<()> {
             egress_ask,
             instructions,
             require_signed_instructions,
+            record,
             upstreams,
             models,
             ceiling_usd,
@@ -2611,12 +2623,14 @@ async fn main() -> Result<()> {
                 egress_ask,
                 instructions,
                 require_signed_instructions,
+                record,
                 grant,
                 command,
             })
             .await?;
             std::process::exit(code);
         }
+        Commands::Proxy(ProxyCommands::Recording { lane }) => commands::proxy_record::print(&lane),
         Commands::Proxy(ProxyCommands::Sessions { token }) => {
             commands::proxy::sessions(token.as_deref())
         }

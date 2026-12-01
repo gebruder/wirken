@@ -600,6 +600,7 @@ impl OtelProjector {
             SessionEvent::ProxyToolRefused { .. } => Vec::new(),
             SessionEvent::ProxyTokenExchanged { .. } => Vec::new(),
             SessionEvent::ProxyRunStarted { .. } => Vec::new(),
+            SessionEvent::ProxyRunTerminalChunk { .. } => Vec::new(),
             SessionEvent::ProxyRunEnded { .. } => Vec::new(),
             SessionEvent::ProxyArchiveRedacted { .. } => Vec::new(),
             SessionEvent::McpCredentialRefreshDiscarded { .. } => Vec::new(),

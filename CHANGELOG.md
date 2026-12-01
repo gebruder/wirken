@@ -56,6 +56,14 @@ tagged.
   `wirken skills sign-instruction` signs one, bound to its path, under a
   domain no skill signature verifies in
   (`an_instruction_file_verifies_only_as_signed`).
+- `wirken proxy run --record` keeps what the client showed and was told, as
+  asciicast v2 with every stored secret and the run token replaced, a secret
+  split across reads included
+  (`a_recording_keeps_the_terminal_without_its_secrets`). Pieces are encrypted
+  per piece and named by `proxy_run_terminal_chunk` rows; `wirken sessions
+  verify` checks them, `wirken proxy recording <lane>` reads one back, and
+  `wirken proxy archive redact --session` destroys them
+  (`redacting_a_recorded_run_destroys_its_pieces`).
 
 ## [3.6.4] - 2026-12-01
 

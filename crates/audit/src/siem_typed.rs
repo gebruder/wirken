@@ -192,6 +192,9 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::ProxyTokenExchanged { .. } => true,
         // A client Wirken started in a container, and how it ended.
         SessionEvent::ProxyRunStarted { .. } => true,
+        // The hash of each recorded piece, off the box beside the run's
+        // start and end.
+        SessionEvent::ProxyRunTerminalChunk { .. } => true,
         SessionEvent::ProxyRunEnded { .. } => true,
         SessionEvent::ProxyArchiveRedacted { .. } => true,
         // A refresh that lost to a removal or a new sign-in.
@@ -433,6 +436,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyToolRefused { .. } => "proxy_tool_refused",
         SessionEvent::ProxyTokenExchanged { .. } => "proxy_token_exchanged",
         SessionEvent::ProxyRunStarted { .. } => "proxy_run_started",
+        SessionEvent::ProxyRunTerminalChunk { .. } => "proxy_run_terminal_chunk",
         SessionEvent::ProxyRunEnded { .. } => "proxy_run_ended",
         SessionEvent::ProxyArchiveRedacted { .. } => "proxy_archive_redacted",
         SessionEvent::McpCredentialRefreshDiscarded { .. } => "mcp_credential_refresh_discarded",
