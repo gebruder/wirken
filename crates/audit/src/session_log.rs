@@ -3548,6 +3548,23 @@ pub const OPERATOR_COMMANDS_SESSION: &str = "gateway-operator";
 /// Lane for `wirken approvers` changes.
 pub const OPERATOR_APPROVERS_SESSION: &str = "gateway-approvers";
 
+/// Every hash of kept content a row names: the before and after of each
+/// change on a `WorkspaceChanged` row, and a recorded run's piece. Empty
+/// for any other row. What is kept under these hashes goes when the
+/// rows naming them are redacted or pruned.
+pub fn kept_hashes(event: &SessionEvent) -> Vec<String> {
+    match event {
+        SessionEvent::ProxyRunTerminalChunk { sha256, .. } => vec![sha256.0.clone()],
+        SessionEvent::WorkspaceChanged { changes, .. } => changes
+            .iter()
+            .flat_map(|c| [&c.before, &c.after])
+            .flatten()
+            .map(|h| h.0.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Lane for [`SessionEvent::LaneHeadRecorded`]: one row for each signed
 /// chain head written on any other lane.
 pub const GATEWAY_HEADS_SESSION: &str = "gateway-heads";

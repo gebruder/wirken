@@ -66,22 +66,6 @@ pub(crate) fn open_history(
     WorkspaceHistory::open(data_dir, history_key(vault, true)?)
 }
 
-/// Every hash of kept content a row names: the before and after of each
-/// change on a `WorkspaceChanged` row, a recorded run's piece. Empty for
-/// any other row.
-pub(crate) fn kept_hashes(event: &wirken_audit::SessionEvent) -> Vec<String> {
-    match event {
-        wirken_audit::SessionEvent::ProxyRunTerminalChunk { sha256, .. } => vec![sha256.0.clone()],
-        wirken_audit::SessionEvent::WorkspaceChanged { changes, .. } => changes
-            .iter()
-            .flat_map(|c| [&c.before, &c.after])
-            .flatten()
-            .map(|h| h.0.clone())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// The workspace `wirken run` gives agent `id`: its own under `agents/`,
 /// or for the implicit `default` agent with no registered config, the
 /// data directory's `workspace/`.

@@ -187,6 +187,16 @@ impl VerifyResult {
     }
 }
 
+/// What a prune removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Rows deleted.
+    pub deleted: usize,
+    /// Hashes of kept content the deleted rows named and no surviving
+    /// row does.
+    pub orphaned: Vec<String>,
+}
+
 /// Façade over [`SqliteSessionLog`] that preserves the legacy
 /// [`AuditLog`] API.
 pub struct AuditLog {
@@ -282,6 +292,13 @@ impl AuditLog {
     /// are preserved by keeping the most recent event before the
     /// cutoff in each session as a checkpoint.
     pub fn prune(&self, retention_days: u32) -> Result<usize, AuditError> {
+        Ok(self.prune_reporting(retention_days)?.deleted)
+    }
+
+    /// [`Self::prune`], also naming the kept content only the deleted
+    /// rows named: the hashes ([`crate::kept_hashes`]) no surviving row
+    /// names. The caller removes what is kept under them.
+    pub fn prune_reporting(&self, retention_days: u32) -> Result<PruneReport, AuditError> {
         legacy_compat::prune_legacy(&self.inner, retention_days)
     }
 }

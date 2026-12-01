@@ -454,7 +454,7 @@ pub(crate) fn redact_rows_in(
         }
         // The content a row names is destroyed before the row is
         // rewritten, as a body's key is.
-        let kept = super::rollback::kept_hashes(&row.event);
+        let kept = wirken_audit::kept_hashes(&row.event);
         if !kept.is_empty() {
             wirken_agent::workspace_history::destroy_in(data_dir, &kept).map_err(|e| {
                 anyhow::anyhow!(

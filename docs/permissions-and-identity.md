@@ -418,8 +418,8 @@ rows name, removing their files ([audit-cli.md](audit-cli.md#redaction)).
 What is not kept: a change made by anything other than `write_file` and
 `exec` (an image `generate_image` saves, the operator's own edits), a change
 an `exec` makes between two of its own writes to one file, and files under
-the left-out directories. Kept content stays until it is redacted; nothing
-removes it when rows are pruned.
+the left-out directories. Kept content stays until it is redacted. No
+command prunes the audit log's rows.
 
 ```bash
 wirken agents rollback <id> [--session <lane>] [--to <seq>] [--dry-run] [--force]

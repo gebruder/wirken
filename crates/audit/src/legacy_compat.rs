@@ -678,13 +678,15 @@ pub(crate) fn list_session_ids(log: &SqliteSessionLog) -> Result<Vec<String>, Au
 pub(crate) fn prune_legacy(
     log: &SqliteSessionLog,
     retention_days: u32,
-) -> Result<usize, AuditError> {
+) -> Result<crate::log::PruneReport, AuditError> {
     let cutoff = Timestamp::now() - wirken_time::days(retention_days as i64);
     let cutoff_str = cutoff.to_rfc3339();
 
     log.with_conn(|conn| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let session_ids: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT DISTINCT session_id FROM session_events")?;
+            let mut stmt = tx.prepare("SELECT DISTINCT session_id FROM session_events")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut out = Vec::new();
             for row in rows {
@@ -694,11 +696,12 @@ pub(crate) fn prune_legacy(
         };
 
         let mut total_deleted = 0usize;
+        let mut named: std::collections::BTreeSet<String> = Default::default();
         for sid in &session_ids {
             // Find the most recent event in this session before the
             // cutoff. We keep it as a checkpoint so the chain stays
             // valid.
-            let checkpoint_seq: Option<i64> = conn
+            let checkpoint_seq: Option<i64> = tx
                 .query_row(
                     "SELECT seq FROM session_events
                      WHERE session_id = ?1 AND ts < ?2
@@ -709,7 +712,21 @@ pub(crate) fn prune_legacy(
                 .ok();
 
             if let Some(keep_seq) = checkpoint_seq {
-                let deleted = conn.execute(
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT payload FROM session_events
+                         WHERE session_id = ?1 AND ts < ?2 AND seq < ?3",
+                    )?;
+                    let rows = stmt.query_map(params![sid, cutoff_str, keep_seq], |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                    for payload in rows {
+                        if let Ok(event) = serde_json::from_str::<SessionEvent>(&payload?) {
+                            named.extend(crate::session_log::kept_hashes(&event));
+                        }
+                    }
+                }
+                let deleted = tx.execute(
                     "DELETE FROM session_events
                      WHERE session_id = ?1 AND ts < ?2 AND seq < ?3",
                     params![sid, cutoff_str, keep_seq],
@@ -720,7 +737,27 @@ pub(crate) fn prune_legacy(
             // session is recent — nothing to prune.
         }
 
-        Ok(total_deleted)
+        // Content a surviving row still names stays.
+        if !named.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT payload FROM session_events
+                 WHERE payload LIKE '%\"workspace_changed\"%'
+                    OR payload LIKE '%\"proxy_run_terminal_chunk\"%'",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for payload in rows {
+                if let Ok(event) = serde_json::from_str::<SessionEvent>(&payload?) {
+                    for sha in crate::session_log::kept_hashes(&event) {
+                        named.remove(&sha);
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(crate::log::PruneReport {
+            deleted: total_deleted,
+            orphaned: named.into_iter().collect(),
+        })
     })
 }
 

@@ -217,6 +217,44 @@ fn query_with_limit() {
     assert_eq!(results.len(), 10);
 }
 
+/// A prune names the kept content only the rows it deleted named: a
+/// hash a surviving row still names is not orphaned.
+#[test]
+fn a_prune_names_the_kept_content_its_rows_alone_named() {
+    use crate::session_log::{
+        HashHex, SessionEvent, SessionId, SessionLog, TrustLevel, WorkspaceChange,
+    };
+    let tmp = TempDir::new().unwrap();
+    let log = AuditLog::open(&tmp.path().join("audit.db")).unwrap();
+    let inner = log.session_log();
+    let h = inner.handle_for(SessionId::new("a/web/1"));
+    let change = |before: &str, after: &str| SessionEvent::WorkspaceChanged {
+        agent_id: "a".into(),
+        tool: "exec".into(),
+        changes: vec![WorkspaceChange {
+            path: "f".into(),
+            before: Some(HashHex(before.repeat(64))),
+            after: Some(HashHex(after.repeat(64))),
+        }],
+        excluded: Vec::new(),
+        unobserved: Vec::new(),
+    };
+    let old = Timestamp::now() - wirken_time::days(100);
+    inner
+        .append_with_ts(&h, TrustLevel::Tool, change("1", "2"), old)
+        .unwrap();
+    inner
+        .append_with_ts(&h, TrustLevel::Tool, change("2", "3"), old)
+        .unwrap();
+    inner
+        .append(&h, TrustLevel::Tool, change("3", "4"))
+        .unwrap();
+    let report = log.prune_reporting(90).unwrap();
+    // The first row goes; the second is kept as the checkpoint.
+    assert_eq!(report.deleted, 1);
+    assert_eq!(report.orphaned, ["1".repeat(64)]);
+}
+
 #[test]
 fn prune_old_events() {
     let tmp = TempDir::new().unwrap();

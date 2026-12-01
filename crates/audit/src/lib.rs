@@ -29,7 +29,7 @@ pub use alarm_log::{
 };
 pub use error::AuditError;
 pub use event::{ActorKind, AuditEvent, StoredEvent};
-pub use log::{AuditLog, AuditQuery, VerifyResult};
+pub use log::{AuditLog, AuditQuery, PruneReport, VerifyResult};
 pub use otel_exporter::{FederatedIdentity, OtelConfig, OtelError, StaticFederatedIdentity};
 pub use otel_projector::{OtelProjector, Span, SpanId, SpanKind, SpanStatus, TraceId};
 pub use session_log::{
@@ -49,7 +49,7 @@ pub use session_log::{
     SessionHandle, SessionId, SessionLog, SessionScope, SessionVerifyResult, SkillDeniedReason,
     SqliteSessionLog, StoredSessionEvent, SubagentCrossCheck, SubagentStatus, ToolCallRecord,
     ToolsHashVersion, TrustLevel, WorkspaceChange, cross_check_spawned_children,
-    cross_check_subagent_session, proxy_session, set_build_identity,
+    cross_check_subagent_session, kept_hashes, proxy_session, set_build_identity,
 };
 pub use siem::{
     SentinelTypedEndpoint, SiemConfig, SiemForwarder, SiemTarget, build_datadog_payload,

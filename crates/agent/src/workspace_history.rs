@@ -550,6 +550,35 @@ pub fn destroy_in(data_dir: &Path, hashes: &[String]) -> Result<usize, String> {
     Ok(destroyed)
 }
 
+/// Remove what `data_dir`'s history keeps under these hashes, key and
+/// object, leaving no mark: the rows that named them were pruned, and
+/// the same content may be kept again later. Returns how many were
+/// held.
+pub fn forget_in(data_dir: &Path, hashes: &[String]) -> Result<usize, String> {
+    let history = WorkspaceHistory::open_with(data_dir, None)?;
+    let mut forgotten = 0;
+    for sha256 in hashes {
+        let path = history.object_path(sha256)?;
+        let conn = history.conn();
+        forgotten += conn
+            .execute(
+                "DELETE FROM object_keys WHERE sha256 = ?1 AND wrapped IS NOT NULL",
+                params![sha256],
+            )
+            .map_err(|e| e.to_string())?;
+        drop(conn);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let _ = history
+        .conn()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(forgotten)
+}
+
 /// `path` as a row names it: its parts from the workspace root, joined
 /// by `/`. `None` for a path that leaves the root or names nothing.
 pub fn row_path(path: &str) -> Option<String> {
@@ -956,6 +985,25 @@ mod tests {
             ])
         );
         let _ = orig;
+    }
+
+    /// Forgetting removes the key and the object and leaves no mark: the
+    /// same content can be kept again. A redacted hash stays redacted.
+    #[test]
+    fn forgotten_content_can_be_kept_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = history(tmp.path());
+        let (sha, _) = h.keep(b"pruned").unwrap();
+        let (gone, _) = h.keep(b"redacted").unwrap();
+        h.destroy(&gone).unwrap();
+        assert_eq!(
+            forget_in(tmp.path(), &[sha.clone(), gone.clone()]).unwrap(),
+            1
+        );
+        assert_eq!(h.state(&sha).unwrap(), Kept::Absent);
+        assert!(!h.object_path(&sha).unwrap().exists());
+        assert_eq!(h.state(&gone).unwrap(), Kept::Destroyed);
+        assert_eq!(h.keep(b"pruned").unwrap().1, Kept::Held);
     }
 
     #[test]
