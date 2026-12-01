@@ -6872,6 +6872,8 @@ pub fn session_events(
             SessionEvent::LaneHeadRecorded { .. } => None,
             // A run's lane, which no conversation shows.
             SessionEvent::ProxyRunTerminalChunk { .. } => None,
+            // What watched the lane, not what was said on it.
+            SessionEvent::ObservationSources { .. } => None,
             // The thread shows the call and its result; what it changed on
             // disk is read from the chain.
             SessionEvent::WorkspaceChanged { .. } | SessionEvent::WorkspaceUnobserved { .. } => {

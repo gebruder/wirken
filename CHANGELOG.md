@@ -64,6 +64,12 @@ tagged.
   verify` checks them, `wirken proxy recording <lane>` reads one back, and
   `wirken proxy archive redact --session` destroys them
   (`redacting_a_recorded_run_destroys_its_pieces`).
+- Each agent session opens with an `observation_sources` row naming the
+  recorders watching it, live or not and why: rollback, the exec sandbox,
+  syscalls the exec seccomp profile refuses (not recorded), Landlock and
+  terminal capture. It is written again when the set changes
+  (`a_lane_opens_with_the_recorders_watching_it`). A `wirken proxy run` lane
+  opens with its own. `wirken sessions verify` prints them.
 
 ## [3.6.4] - 2026-12-01
 

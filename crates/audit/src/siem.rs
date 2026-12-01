@@ -886,6 +886,7 @@ fn extract_identity_for_sentinel(
         // A sequence range and a signature; none of the three.
         SessionEvent::ChainHead { .. } => (None, None, None),
         SessionEvent::LaneHeadRecorded { .. } => (None, None, None),
+        SessionEvent::ObservationSources { .. } => (None, None, None),
         // A sequence and a count; none of the three.
         SessionEvent::Rewind { .. } => (None, None, None),
         // The child's id and grants; the parent's identity is on its own
@@ -1158,6 +1159,21 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             exempted.join(",")
         ),
         SessionEvent::ChainHead { reason, .. } => format!("chain_head reason={reason:?}"),
+        SessionEvent::ObservationSources { sources } => format!(
+            "observation_sources live={} not_live={}",
+            sources
+                .iter()
+                .filter(|s| s.live)
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            sources
+                .iter()
+                .filter(|s| !s.live)
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         SessionEvent::LaneHeadRecorded { lane, head_seq, .. } => {
             format!("lane_head_recorded lane={lane} seq={head_seq}")
         }

@@ -3153,6 +3153,28 @@ impl Agent {
         Ok(())
     }
 
+    /// Record the recorders watching this lane before its first turn,
+    /// and again when they differ from the last recorded, as a later
+    /// process can start with a different set.
+    fn maybe_log_observation_sources(&self) -> Result<(), AgentError> {
+        let current = self.tools.observation_sources();
+        let rows = self
+            .session_log
+            .get_since(&self.session_handle, 0)
+            .map_err(|e| AgentError::SessionLog(e.to_string()))?;
+        let last = rows.iter().rev().find_map(|r| match &r.event {
+            SessionEvent::ObservationSources { sources } => Some(sources),
+            _ => None,
+        });
+        if last == Some(&current) {
+            return Ok(());
+        }
+        self.log_event(
+            TrustLevel::System,
+            SessionEvent::ObservationSources { sources: current },
+        )
+    }
+
     /// Write a [`SessionEvent::SystemPromptSet`] for the current
     /// effective system prompt, but only if it has
     /// drifted from the most recently recorded value (or has never
@@ -3705,6 +3727,7 @@ impl Agent {
         // Record the current system prompt (if it drifted) so the
         // verifier can later reconstruct the
         // exact conversation prefix that was hashed into LlmRequest.
+        self.maybe_log_observation_sources()?;
         self.maybe_log_system_prompt()?;
 
         // Run pre-LLM interceptor chain (slash, Zirkel keep/skip,
@@ -4122,6 +4145,7 @@ impl Agent {
             });
         }
 
+        self.maybe_log_observation_sources()?;
         self.maybe_log_system_prompt()?;
 
         // Run pre-LLM interceptor chain. Same shape as

@@ -605,6 +605,19 @@ pub enum SandboxRuntimeLabel {
     Host,
 }
 
+/// One recorder a lane is watched by, and whether it is live for it:
+/// what the chain can show of the lane, and what it cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationSource {
+    /// `rollback`, `landlock`, `terminal_capture`, `exec_sandbox`,
+    /// `container_syscalls`, `egress_broker`, `instruction_files`, or
+    /// `container_commands`.
+    pub name: String,
+    pub live: bool,
+    /// What it covers when live, or why it is not.
+    pub detail: String,
+}
+
 /// An instruction file a `proxy run` client reads, as the run found it
 /// at start: its path from the workspace root, the SHA-256 of its
 /// content, and, when its signature was checked, the signer's key.
@@ -2280,6 +2293,11 @@ pub enum SessionEvent {
         /// The open error.
         error: String,
     },
+    /// The recorders watching this lane, live or not. Written before a
+    /// lane's first turn and again when the set changes, and at the
+    /// start of a `wirken proxy run`, so a quiet lane can be told from
+    /// one the chain could not see.
+    ObservationSources { sources: Vec<ObservationSource> },
     /// What a `write_file` or an `exec` changed in the agent's
     /// workspace, on the session's lane after the call. The content
     /// each change replaced is kept, encrypted under a key of its own,

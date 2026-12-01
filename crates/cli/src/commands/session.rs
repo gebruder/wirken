@@ -613,6 +613,12 @@ pub async fn verify(
         println!("        sub-agent ceiling or a sub-agent's restricted tool set. They verify");
         println!("        against the tools recorded at the time, which did not include either.");
     }
+    {
+        let handle = session_log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+        if let Ok(rows) = session_log.get_since(&handle, 0) {
+            print_sources(&rows);
+        }
+    }
     match &report.chain_status {
         wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
             println!("  chain:               OK ({rows_verified} rows)");
@@ -907,5 +913,24 @@ fn truncate_for_display(s: &str, max: usize) -> String {
             end -= 1;
         }
         format!("{}…", &s[..end])
+    }
+}
+
+/// The recorders the lane last named, live and not, as `sessions verify`
+/// prints them beside its verdict. Nothing for a lane that names none.
+pub(crate) fn print_sources(rows: &[wirken_audit::StoredSessionEvent]) {
+    let Some(sources) = rows.iter().rev().find_map(|r| match &r.event {
+        wirken_audit::SessionEvent::ObservationSources { sources } => Some(sources),
+        _ => None,
+    }) else {
+        return;
+    };
+    for source in sources {
+        let state = if source.live { "live" } else { "not live" };
+        println!(
+            "  {:<20} {state}: {}",
+            format!("{}:", source.name),
+            source.detail
+        );
     }
 }

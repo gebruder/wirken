@@ -861,6 +861,55 @@ fn random_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The recorders that watch a run, live or not.
+fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationSource> {
+    let source = |name: &str, live: bool, detail: &str| wirken_audit::ObservationSource {
+        name: name.to_string(),
+        live,
+        detail: detail.to_string(),
+    };
+    vec![
+        source(
+            "egress_broker",
+            true,
+            "every request to the sidecar is a sandbox_egress_verdict row",
+        ),
+        if recorded {
+            source(
+                "terminal_capture",
+                true,
+                "output and input, stored secrets removed, one row per piece",
+            )
+        } else {
+            source(
+                "terminal_capture",
+                false,
+                "the run was not started with --record",
+            )
+        },
+        if plan.instructions_signed {
+            source(
+                "instruction_files",
+                true,
+                "hashed at start, verified, and mounted read-only",
+            )
+        } else {
+            source(
+                "instruction_files",
+                true,
+                "hashed at start; not verified, and the client can change them",
+            )
+        },
+        source(
+            "container_commands",
+            false,
+            "commands the client runs inside its container are not recorded",
+        ),
+        source("rollback", false, "a run's workspace is not kept"),
+        source("landlock", false, "this build has no Landlock confinement"),
+    ]
+}
+
 /// What a recorded run keeps its terminal with.
 pub struct Recording {
     history: Arc<wirken_agent::workspace_history::WorkspaceHistory>,
@@ -1175,8 +1224,16 @@ async fn attached(
     use futures_util::StreamExt as _;
     use tokio::io::AsyncWriteExt as _;
 
-    // The row first: no client runs without one saying what it was
-    // given.
+    // What can and cannot be seen of the run, then the row saying what
+    // it was given: no client runs without both.
+    log.append(
+        &log.handle_for(SessionId::new(lane.to_string())),
+        TrustLevel::System,
+        SessionEvent::ObservationSources {
+            sources: run_sources(plan, recording.is_some()),
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("the run could not be recorded, so it was not started: {e}"))?;
     log.append(
         &log.handle_for(SessionId::new(lane.to_string())),
         TrustLevel::System,

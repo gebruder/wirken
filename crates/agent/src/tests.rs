@@ -2830,6 +2830,61 @@ mod wake {
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    /// A lane's first turn opens with the recorders watching it, before
+    /// the system prompt; a turn with the same recorders writes no new
+    /// row. Rollback is live when the factory keeps a history.
+    #[tokio::test]
+    async fn a_lane_opens_with_the_recorders_watching_it() {
+        use wirken_audit::{SessionEvent, SessionId};
+        let (base_url, _served) = counting_ollama().await;
+        let log = make_log();
+        let llm = LlmConfig {
+            base_url,
+            ..LlmConfig::ollama("counting")
+        };
+        let session = "agent-sources/test/conv-1";
+        let (factory, tmp) = make_factory_with_llm("agent-sources", log.clone(), llm);
+        factory.attach_workspace_history(Arc::new(
+            crate::workspace_history::WorkspaceHistory::open(
+                tmp.path(),
+                zeroize::Zeroizing::new(vec![1; 32]),
+            )
+            .unwrap(),
+        ));
+        let agent_arc = factory.wake("agent-sources", session).unwrap();
+        let mut agent = agent_arc.lock().await;
+        agent.process_message("first", String::new()).await.unwrap();
+        agent
+            .process_message("second", String::new())
+            .await
+            .unwrap();
+
+        let rows = log
+            .get_since(&log.handle_for(SessionId::new(session)), 0)
+            .unwrap();
+        let sources: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match &r.event {
+                SessionEvent::ObservationSources { sources } => Some(sources),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources.len(), 1);
+        let first_prompt = rows
+            .iter()
+            .position(|r| matches!(r.event, SessionEvent::SystemPromptSet { .. }))
+            .unwrap();
+        let first_sources = rows
+            .iter()
+            .position(|r| matches!(r.event, SessionEvent::ObservationSources { .. }))
+            .unwrap();
+        assert!(first_sources < first_prompt);
+        let live = |name: &str| sources[0].iter().find(|s| s.name == name).unwrap().live;
+        assert!(live("rollback"));
+        assert!(!live("container_syscalls"));
+        assert!(!live("terminal_capture"));
+    }
+
     /// Summarising trimmed messages is a model call like any other: on
     /// the chain as a sized `compaction_summary` request paired with
     /// its response, beside the sized turn, and not replayed by the

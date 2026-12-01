@@ -73,6 +73,7 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   MCP output out of that escalation.
 /// - `ChainHead`: per-session signed-head feed.
 /// - `LaneHeadRecorded`: each signed head, recorded on `gateway-heads`.
+/// - `ObservationSources`: the recorders live for a lane, and those not.
 /// - `WorkspaceChanged`, `WorkspaceUnobserved`, `WorkspaceRestored`:
 ///   what a tool changed in a workspace, what it changed unrecorded, and
 ///   a rollback.
@@ -171,6 +172,8 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         // A copy of each recorded head off the box is what makes a lane
         // cut together with its heads visible.
         SessionEvent::LaneHeadRecorded { .. } => true,
+        // What a lane could not be seen by belongs beside what it was.
+        SessionEvent::ObservationSources { .. } => true,
         SessionEvent::McpEntryVerified { .. } => true,
         SessionEvent::McpEntryRefused { .. } => true,
         SessionEvent::McpServerSandboxed { .. } => true,
@@ -382,6 +385,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "attestation",
         SessionEvent::ChainHead { .. } => "chain_head",
         SessionEvent::LaneHeadRecorded { .. } => "lane_head_recorded",
+        SessionEvent::ObservationSources { .. } => "observation_sources",
         SessionEvent::SystemPromptSet { .. } => "system_prompt_set",
         SessionEvent::ChildOpened { .. } => "child_opened",
         SessionEvent::Rewind { .. } => "rewind",

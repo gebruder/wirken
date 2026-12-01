@@ -275,6 +275,7 @@ On the run token's lane, `proxy-<token id>`:
 
 | Row | When |
 |---|---|
+| `observation_sources` | First: what the chain can see of the run and what it cannot, each recorder live or not, with why. |
 | `proxy_run_started` | The container is created, before it starts: the image and its id and registry digest, the runtime, the command, the mounts, the egress hosts, whether `--egress-ask` and `--record` are set, the instruction files with their hashes, and the limits. |
 | `sandbox_egress_verdict` | Each request to the sidecar, allowed or refused, with the token as its sender and `proxy-run` as its agent. |
 | `proxy_run_terminal_chunk` | With `--record`, each piece of the recording as it is kept: its index, hash, size and how many secrets it had removed. |

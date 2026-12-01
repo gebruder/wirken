@@ -54,6 +54,7 @@ Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a
         "read_sensitivity_exempted",
         "chain_head",
         "lane_head_recorded",
+        "observation_sources",
         "proxy_run_terminal_chunk",
         "workspace_changed",
         "workspace_unobserved",

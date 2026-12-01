@@ -652,6 +652,53 @@ impl ToolRegistry {
         self.sandbox.initialized()
     }
 
+    /// The recorders that watch what this registry's tools do, live or
+    /// not, for the lane's `ObservationSources` row.
+    pub fn observation_sources(&self) -> Vec<wirken_audit::ObservationSource> {
+        let source = |name: &str, live: bool, detail: &str| wirken_audit::ObservationSource {
+            name: name.to_string(),
+            live,
+            detail: detail.to_string(),
+        };
+        let kept = self.history.read().ok().is_some_and(|h| h.is_some());
+        let host = self.sandbox_config.mode == SandboxMode::Off;
+        vec![
+            if kept {
+                source(
+                    "rollback",
+                    true,
+                    "write_file and exec keep what they replace; each change is a row",
+                )
+            } else {
+                source(
+                    "rollback",
+                    false,
+                    "nothing is kept: the vault was not open when the gateway started",
+                )
+            },
+            if host {
+                source(
+                    "exec_sandbox",
+                    false,
+                    "exec runs on the host: sandbox mode off",
+                )
+            } else {
+                source("exec_sandbox", true, self.sandbox_config.mode.config_name())
+            },
+            source(
+                "container_syscalls",
+                false,
+                "a syscall the exec seccomp profile refuses is not recorded",
+            ),
+            source("landlock", false, "this build has no Landlock confinement"),
+            source(
+                "terminal_capture",
+                false,
+                "an agent's session has no terminal; proxy run --record keeps a client's",
+            ),
+        ]
+    }
+
     /// Decide, on the first `exec`, where `exec` runs for the life of
     /// this registry: on the host under `off`, in a container under the
     /// runtime the mode names, or nowhere when that runtime cannot run

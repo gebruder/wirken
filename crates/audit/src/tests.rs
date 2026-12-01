@@ -4437,6 +4437,9 @@ fn every_session_event() -> Vec<SessionEvent> {
             head_seq: 0,
             head_hash: HashHex(String::new()),
         },
+        SessionEvent::ObservationSources {
+            sources: Vec::new(),
+        },
         SessionEvent::ProxyRunTerminalChunk {
             token_id: String::new(),
             index: 0,
@@ -4513,6 +4516,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "Attestation",
         SessionEvent::ChainHead { .. } => "ChainHead",
         SessionEvent::LaneHeadRecorded { .. } => "LaneHeadRecorded",
+        SessionEvent::ObservationSources { .. } => "ObservationSources",
         SessionEvent::ProxyRunTerminalChunk { .. } => "ProxyRunTerminalChunk",
         SessionEvent::WorkspaceChanged { .. } => "WorkspaceChanged",
         SessionEvent::WorkspaceUnobserved { .. } => "WorkspaceUnobserved",
@@ -4593,7 +4597,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 110;
+const SESSION_EVENT_VARIANTS: usize = 111;
 
 /// The list covers the enum.
 #[test]

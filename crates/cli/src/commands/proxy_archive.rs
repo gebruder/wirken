@@ -1313,6 +1313,7 @@ pub async fn verify_session(session_id: &str, skip_archive: bool) -> anyhow::Res
     if exchanges > 0 {
         println!("  tokens exchanged: {exchanges}");
     }
+    super::session::print_sources(&rows);
     match log.verify(&handle).context("chain verification failed")? {
         SessionVerifyResult::Ok { rows_verified } => println!("  chain: OK ({rows_verified} rows)"),
         SessionVerifyResult::Empty => println!("  chain: EMPTY"),
