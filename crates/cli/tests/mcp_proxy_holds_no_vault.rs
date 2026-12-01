@@ -25,17 +25,14 @@ const GATEWAY_DEADLINE: Duration = Duration::from_secs(300);
 /// A data directory whose vault holds `github-token`, and whose
 /// `mcp.json` runs one host server that writes the value it was given
 /// to `out` and then answers as an MCP server.
-fn data_dir(out: &Path) -> tempfile::TempDir {
+fn data_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("provider.json"),
         r#"{"provider": "ollama", "model": "m", "base_url": "http://127.0.0.1:9"}"#,
     )
     .unwrap();
-    let script = format!(
-        r#"printf %s "$TOKEN" > {out}; read a; printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"t","version":"1"}}}}}}\n'; read b; read c; printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}\n'; cat >/dev/null"#,
-        out = out.display()
-    );
+    let script = r#"printf %s "$TOKEN" > ./token; read a; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}\n'; read b; read c; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'; cat >/dev/null"#;
     let mcp = serde_json::json!({ "servers": { "probe": {
         "command": "sh",
         "args": ["-c", script],
@@ -121,9 +118,10 @@ fn free_port() -> u16 {
 
 #[test]
 fn the_proxy_run_starts_has_no_passphrase_no_vault_open_and_its_credential() {
-    let scratch = tempfile::tempdir().unwrap();
-    let out = scratch.path().join("token-the-server-got");
-    let data = data_dir(&out);
+    let data = data_dir();
+    // A server with the sandbox off writes only its scratch directory,
+    // where it starts.
+    let out = data.path().join("mcp-scratch/default/probe/token");
     let mut gateway = common::KillOnDrop(
         Command::new(env!("CARGO_BIN_EXE_wirken"))
             .args(["run", "--port", &free_port().to_string()])
@@ -258,7 +256,7 @@ impl Drop for Watch {
 #[test]
 fn the_proxy_binary_opens_no_vault_file() {
     let scratch = tempfile::tempdir().unwrap();
-    let data = data_dir(&scratch.path().join("token-the-server-got"));
+    let data = data_dir();
     let vault = data.path().join("vault.db");
     let watch = Watch::new(&vault);
     // The watch sees an open.
