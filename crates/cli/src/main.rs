@@ -740,6 +740,25 @@ enum AgentCommands {
         /// Agent ID
         id: String,
     },
+    /// Put back what the agent's write_file and exec changed in its
+    /// workspace. Run by the operator at a terminal; refuses inside a
+    /// Wirken `exec`.
+    Rollback {
+        /// Agent ID
+        id: String,
+        /// Only the changes recorded on this session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Only the changes recorded after this row of --session.
+        #[arg(long, requires = "session")]
+        to: Option<u64>,
+        /// Say what would be put back, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Put back a file changed since the agent wrote it.
+        #[arg(long)]
+        force: bool,
+    },
     /// Bind a channel to an agent
     Bind {
         /// Agent ID
@@ -1926,6 +1945,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
                 AgentCommands::SetEgress { .. } => "set-egress",
                 AgentCommands::Stop { .. } => "stop",
                 AgentCommands::Resume { .. } => "resume",
+                AgentCommands::Rollback { .. } => "rollback",
                 AgentCommands::List => return None,
             },
         ),
@@ -2750,6 +2770,13 @@ async fn main() -> Result<()> {
             AgentCommands::List => commands::agents::list().await,
             AgentCommands::Remove { id } => commands::agents::remove(&id).await,
             AgentCommands::Stop { id, revoke_all } => commands::agents::stop(&id, revoke_all).await,
+            AgentCommands::Rollback {
+                id,
+                session,
+                to,
+                dry_run,
+                force,
+            } => commands::rollback::rollback(&id, session.as_deref(), to, dry_run, force),
             AgentCommands::Resume { id } => commands::agents::resume(&id).await,
             AgentCommands::Bind { agent, channel } => {
                 commands::agents::bind(&agent, &channel).await

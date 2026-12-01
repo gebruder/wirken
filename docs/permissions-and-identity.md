@@ -421,6 +421,39 @@ an `exec` makes between two of its own writes to one file, and files under
 the left-out directories. Kept content stays until it is redacted; nothing
 removes it when rows are pruned.
 
+```bash
+wirken agents rollback <id> [--session <lane>] [--to <seq>] [--dry-run] [--force]
+```
+
+`rollback` reads the agent's `workspace_changed` rows, every session's or
+one's, newest first, and puts each file they name back to what the oldest of
+those changes replaced. `--to` keeps only the rows of `--session` numbered
+after it. For each file:
+
+- If it is what one of the changes left, its earlier content is written back,
+  through a file beside it renamed over it. A file the changes made is
+  removed.
+- If it was changed since, by the operator or anything else, it is a conflict:
+  left as it is and named in the output. `--force` writes the earlier content
+  over it anyway, but never removes a file whose content no change left.
+- If its earlier content is not kept, because a redaction destroyed it or it
+  was never kept, it is left and named.
+- If it is already as it was, it is counted and left.
+
+A file no row names is never touched, and a row naming a path outside the
+workspace or under a left-out directory is skipped. `--dry-run` prints the
+same and changes nothing. Running it again after it finished changes
+nothing.
+
+`rollback` is an operator command. It runs at a terminal, refuses inside a
+Wirken `exec`, and has no route from a channel, WebChat or a tool. It opens
+the vault for the history key. Each run that is not a dry run is one
+`workspace_restored` row on the `gateway-operator` lane, sealed by a chain
+head, naming each file put back with its hash before and after, the
+conflicts and the files unavailable. Stop the agent first: a turn that runs
+during a rollback can change a file again.
+
+
 ### Channel process isolation
 
 Each adapter runs in its own OS process with a distinct ed25519 IPC identity. A compromised adapter can only deliver inbound frames for its own channel and request outbound sends for its own channel. It cannot invoke tools directly, cannot read other channels' sessions through the IPC surface, and cannot request other channels' credentials through the IPC surface.

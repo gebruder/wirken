@@ -505,7 +505,7 @@ pub async fn remove(id: &str) -> Result<()> {
 
 /// An agent id `stop` and `resume` act on: a configured agent, or the
 /// implicit `default`.
-fn known_agent(cfg: &wirken_gateway::config::GatewayConfig, id: &str) -> Result<()> {
+pub(crate) fn known_agent(cfg: &wirken_gateway::config::GatewayConfig, id: &str) -> Result<()> {
     if id == "default" {
         return Ok(());
     }

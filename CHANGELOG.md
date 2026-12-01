@@ -33,6 +33,15 @@ tagged.
   Redacting a `workspace_changed` row with `wirken proxy archive redact
   --session` destroys the content it names
   (`redacting_a_change_row_destroys_the_content_it_names`).
+- `wirken agents rollback <id> [--session <lane>] [--to <seq>] [--dry-run]
+  [--force]` puts back what the agent's `write_file` and `exec` changed in its
+  workspace. A file changed since the agent wrote it is left and named unless
+  `--force`; a file is removed only when it is what a change made; a file no
+  row names is never touched
+  (`a_rollback_puts_back_what_was_replaced_and_leaves_conflicts`,
+  `force_overwrites_and_destroyed_content_is_unavailable`). It runs at a
+  terminal, refuses inside an `exec`, and records a `workspace_restored` row on
+  the `gateway-operator` lane.
 
 ## [3.6.4] - 2026-12-01
 

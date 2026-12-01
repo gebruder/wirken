@@ -353,6 +353,7 @@ wirken agents list
 wirken agents remove <ID>
 wirken agents stop <ID> [--revoke-all]
 wirken agents resume <ID>
+wirken agents rollback <ID> [--session S] [--to SEQ] [--dry-run] [--force]
 wirken agents bind <AGENT> <CHANNEL>
 wirken agents set <ID> [--model M] [--base-url U] [--tools-enabled true|false|auto] [--api-key]
                        [--exempt-exec-mcp-output true|false] [--max-spawns-per-round N]
@@ -386,6 +387,9 @@ with `agents` takes effect at its next start, and `agents set` says so.
 `stop` and `resume` are the exception: they write the permission store, which
 is read on every check, so they hold at once, with the gateway down and across
 restarts. See [permissions-and-identity.md](permissions-and-identity.md#stopping-an-agent).
+`rollback` acts on the agent's workspace at once, at a terminal, whether the
+gateway runs or not. See
+[permissions-and-identity.md](permissions-and-identity.md#rolling-back-what-an-agent-wrote).
 
 `--api-key` prompts for the value rather than taking it on the command line,
 so it does not reach shell history or the process table. Defaults for

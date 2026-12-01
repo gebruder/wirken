@@ -567,6 +567,162 @@ pub fn row_path(path: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// What a rollback did, or with `dry_run` would do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restore {
+    /// Each file put back: `before` what was there, `after` what was
+    /// written, `None` for a file removed.
+    pub restored: Vec<WorkspaceChange>,
+    /// Files changed since the call that wrote them, left as they are.
+    pub conflicts: BTreeSet<String>,
+    /// Files whose earlier content is not kept: redacted, never kept,
+    /// or named by a row that does not name a workspace file.
+    pub unavailable: BTreeSet<String>,
+    /// Changes already undone: the file is as it was before the call.
+    pub already: usize,
+}
+
+/// A file as it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Now {
+    Absent,
+    File(String),
+    /// A directory, a link or anything else that is not a file.
+    Other,
+}
+
+impl Now {
+    fn hash(&self) -> Option<&str> {
+        match self {
+            Self::File(sha) => Some(sha),
+            _ => None,
+        }
+    }
+
+    fn is(&self, recorded: &Option<HashHex>) -> bool {
+        match (self, recorded) {
+            (Self::Absent, None) => true,
+            (Self::File(now), Some(was)) => *now == was.0,
+            _ => false,
+        }
+    }
+}
+
+/// Undo `changes`, newest first, in `workspace`. Each file named is
+/// put back to what the oldest of its changes replaced, but only when
+/// it is now what one of its changes left: anything else is a conflict
+/// and is left, unless `force`. A file is removed only when its oldest
+/// change recorded that there was none before it and it is now what a
+/// change left, `force` or not. Paths no change names are never
+/// touched. With `dry_run` nothing is written.
+pub fn restore(
+    workspace: &Path,
+    history: &WorkspaceHistory,
+    changes: &[WorkspaceChange],
+    force: bool,
+    dry_run: bool,
+) -> Result<Restore, String> {
+    use cap_std::ambient_authority;
+    let dir = cap_std::fs::Dir::open_ambient_dir(workspace, ambient_authority())
+        .map_err(|e| format!("{}: {e}", workspace.display()))?;
+    let mut out = Restore::default();
+    // Each path's changes, newest first, paths in the order first met.
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_path: HashMap<&str, Vec<&WorkspaceChange>> = HashMap::new();
+    for change in changes {
+        let path = change.path.as_str();
+        // A redacted row, or one naming something outside the files a
+        // walk records.
+        if row_path(path).as_deref() != Some(path)
+            || path.split('/').any(|part| EXCLUDED.contains(&part))
+        {
+            out.unavailable.insert(path.to_string());
+            continue;
+        }
+        by_path
+            .entry(path)
+            .or_insert_with(|| {
+                order.push(path);
+                Vec::new()
+            })
+            .push(change);
+    }
+    for path in order {
+        let path_changes = &by_path[path];
+        let target = &path_changes
+            .last()
+            .expect("a path is listed with its changes")
+            .before;
+        let current = match dir.symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Now::Absent,
+            Err(e) => return Err(format!("{path}: {e}")),
+            Ok(meta) if meta.is_file() => Now::File(sha256_hex(
+                &dir.read(path).map_err(|e| format!("{path}: {e}"))?,
+            )),
+            Ok(_) => Now::Other,
+        };
+        if current.is(target) {
+            out.already += 1;
+            continue;
+        }
+        let left_by_a_change = path_changes.iter().any(|c| current.is(&c.after));
+        let removes = target.is_none();
+        if current == Now::Other || (!left_by_a_change && (!force || removes)) {
+            out.conflicts.insert(path.to_string());
+            continue;
+        }
+        match target {
+            None => {
+                if !dry_run {
+                    dir.remove_file(path).map_err(|e| format!("{path}: {e}"))?;
+                }
+            }
+            Some(before) => {
+                let Some(content) = history.read(&before.0)? else {
+                    out.unavailable.insert(path.to_string());
+                    continue;
+                };
+                if !dry_run {
+                    write_replacing(&dir, path, &content)?;
+                }
+            }
+        }
+        out.restored.push(WorkspaceChange {
+            path: path.to_string(),
+            before: current.hash().map(|h| HashHex(h.to_string())),
+            after: target.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Write `content` at `path` through a file beside it, renamed over it,
+/// so a reader never sees half of it and a link at `path` is replaced
+/// rather than followed.
+fn write_replacing(dir: &cap_std::fs::Dir, path: &str, content: &[u8]) -> Result<(), String> {
+    let at = Path::new(path);
+    let parent = at.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        dir.create_dir_all(parent)
+            .map_err(|e| format!("{path}: {e}"))?;
+    }
+    let name = at
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{path} names no file"))?;
+    let tmp_name = format!(".{name}.rollback-{}", hex(&random::<6>()));
+    let tmp = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    dir.write(&tmp, content)
+        .map_err(|e| format!("{path}: {e}"))?;
+    dir.rename(&tmp, dir, path).map_err(|e| {
+        let _ = dir.remove_file(&tmp);
+        format!("{path}: {e}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,6 +847,115 @@ mod tests {
             h.snapshot(&ws, &limits),
             Err(WalkError::OverLimit(_))
         ));
+    }
+
+    fn change(path: &str, before: Option<&str>, after: Option<&str>) -> WorkspaceChange {
+        let h = |s: &str| HashHex(sha256_hex(s.as_bytes()));
+        WorkspaceChange {
+            path: path.into(),
+            before: before.map(h),
+            after: after.map(h),
+        }
+    }
+
+    /// A file put back to what each change replaced, newest change
+    /// first; a file a change made is removed; a file changed since is
+    /// left and named; a file no change names is not touched.
+    #[test]
+    fn a_rollback_puts_back_what_was_replaced_and_leaves_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("d")).unwrap();
+        let h = history(&tmp.path().join("data"));
+        for kept in ["v1", "v2", "orig"] {
+            h.keep(kept.as_bytes()).unwrap();
+        }
+        std::fs::write(ws.join("a.txt"), "v3").unwrap();
+        std::fs::write(ws.join("made.txt"), "new").unwrap();
+        std::fs::write(ws.join("d/edited.txt"), "the operator's").unwrap();
+        std::fs::write(ws.join("untouched.txt"), "mine").unwrap();
+        // Newest first.
+        let changes = [
+            change("made.txt", None, Some("new")),
+            change("a.txt", Some("v2"), Some("v3")),
+            change("d/edited.txt", Some("orig"), Some("agent")),
+            change("a.txt", Some("v1"), Some("v2")),
+        ];
+
+        let dry = restore(&ws, &h, &changes, false, true).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "v3");
+        assert!(ws.join("made.txt").exists());
+
+        let done = restore(&ws, &h, &changes, false, false).unwrap();
+        assert_eq!(done, dry);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "v1");
+        assert!(!ws.join("made.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("d/edited.txt")).unwrap(),
+            "the operator's"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("untouched.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(done.conflicts, BTreeSet::from(["d/edited.txt".to_string()]));
+        assert_eq!(done.restored.len(), 2);
+        // No temporary file is left behind.
+        let left: Vec<_> = std::fs::read_dir(&ws)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert!(left.iter().all(|n| !n.contains("rollback")), "{left:?}");
+
+        // Run again: nothing left to undo, and the conflict stands.
+        let again = restore(&ws, &h, &changes, false, false).unwrap();
+        assert!(again.restored.is_empty());
+        assert_eq!(again.already, 2);
+        assert_eq!(again.conflicts, done.conflicts);
+    }
+
+    /// `force` overwrites a conflict. Content a redaction destroyed is
+    /// unavailable, and a row naming a path outside the files a walk
+    /// records touches nothing.
+    #[test]
+    fn force_overwrites_and_destroyed_content_is_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let h = history(&tmp.path().join("data"));
+        let (orig, _) = h.keep(b"orig").unwrap();
+        let (gone, _) = h.keep(b"gone").unwrap();
+        h.destroy(&gone).unwrap();
+        std::fs::write(ws.join("x.txt"), "changed since").unwrap();
+        std::fs::write(ws.join("y.txt"), "after").unwrap();
+        std::fs::write(ws.join("made.txt"), "edited since").unwrap();
+        let changes = [
+            change("made.txt", None, Some("made")),
+            change("x.txt", Some("orig"), Some("agent")),
+            change("y.txt", Some("gone"), Some("after")),
+            change("../outside.txt", Some("orig"), None),
+            change(".git/config", Some("orig"), None),
+        ];
+        let done = restore(&ws, &h, &changes, true, false).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("x.txt")).unwrap(), "orig");
+        assert_eq!(std::fs::read_to_string(ws.join("y.txt")).unwrap(), "after");
+        assert!(!tmp.path().join("outside.txt").exists());
+        // A file a change made and that changed since is not removed.
+        assert_eq!(
+            std::fs::read_to_string(ws.join("made.txt")).unwrap(),
+            "edited since"
+        );
+        assert_eq!(done.conflicts, BTreeSet::from(["made.txt".to_string()]));
+        assert_eq!(
+            done.unavailable,
+            BTreeSet::from([
+                ".git/config".to_string(),
+                "../outside.txt".to_string(),
+                "y.txt".to_string()
+            ])
+        );
+        let _ = orig;
     }
 
     #[test]

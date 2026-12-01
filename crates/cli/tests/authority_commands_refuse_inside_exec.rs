@@ -127,6 +127,7 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
     ("agents", "bind", &["agents", "bind", "default", "telegram"]),
     ("agents", "stop", &["agents", "stop", "default"]),
     ("agents", "resume", &["agents", "resume", "default"]),
+    ("agents", "rollback", &["agents", "rollback", "default"]),
     ("channel", "remove", &["channel", "remove", "telegram"]),
     ("vault", "reset", &["vault", "reset"]),
     ("vault", "migrate", &["vault", "migrate"]),
