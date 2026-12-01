@@ -4106,6 +4106,7 @@ dependencies = [
  "bollard",
  "cap-std",
  "capnp",
+ "chacha20poly1305",
  "ed25519-dalek 3.0.0",
  "futures-util",
  "hmac 0.13.0",
@@ -4134,6 +4135,7 @@ dependencies = [
  "wirken-sandbox",
  "wirken-time",
  "wirken-vault",
+ "zeroize",
 ]
 
 [[package]]
@@ -4226,6 +4228,7 @@ name = "wirken-mcp-proxy"
 version = "3.6.4"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bollard",
  "bytes",
  "ed25519-dalek 3.0.0",
