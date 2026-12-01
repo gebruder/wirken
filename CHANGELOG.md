@@ -23,6 +23,18 @@ tagged.
 
 ### Fixed
 
+- An HTTP MCP server on the Streamable HTTP transport starts. Every POST
+  accepts `application/json, text/event-stream`
+  (`every_post_accepts_json_and_an_event_stream`), and a reply sent as an
+  event stream is read for its response
+  (`a_reply_sent_as_an_event_stream_is_read_for_its_response`). The session id
+  a server returns from `initialize` goes on every later call
+  (`the_session_id_from_initialize_is_sent_on_every_later_call`), and a server
+  that returns none gets none (`a_server_that_returns_no_session_id_gets_none`).
+  Each call after `initialize` carries `MCP-Protocol-Version` with the version
+  the server answered
+  (`each_call_after_initialize_carries_the_version_the_server_answered`).
+  Reported by @wf-jaxley in #323.
 - `wirken chat` shows image syntax as written: `![alt](src)` reaches the
   reader as typed, not as a link (`an_image_shows_as_written`).
 - A turn cancelled while the exec sandbox is creating a container leaves no

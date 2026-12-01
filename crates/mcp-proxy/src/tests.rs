@@ -794,3 +794,305 @@ fn handshake_payload_includes_domain_prefix() {
         "payload must be domain-prefixed so it cannot be replayed on another protocol"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP: Accept, event-stream replies, session id, version
+// ---------------------------------------------------------------------------
+
+mod streamable_http {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    use crate::auth::NoAuth;
+    use crate::mcp_client::McpClient;
+    use crate::mcp_transport::{HttpTransport, Transport};
+
+    /// How the mock server answers.
+    #[derive(Clone, Copy)]
+    struct Mock {
+        /// The session id `initialize` returns, if any. When set, every
+        /// later request must carry it.
+        session: Option<&'static str>,
+        /// Answer requests as an event stream rather than one JSON body.
+        stream: bool,
+        /// The version `initialize` answers with.
+        version: &'static str,
+    }
+
+    const MOCK: Mock = Mock {
+        session: None,
+        stream: false,
+        version: "2025-06-18",
+    };
+
+    /// What one request carried.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Seen {
+        method: String,
+        accept: Option<String>,
+        session: Option<String>,
+        version: Option<String>,
+    }
+
+    type Log = Arc<Mutex<Vec<Seen>>>;
+
+    /// A loopback MCP server on the Streamable HTTP transport, with one
+    /// tool, `lookup`. It answers 406 to a POST that does not accept
+    /// both reply forms, as servers that enforce the rule do, and 400
+    /// or 404 to a later request without the session id it issued.
+    fn streamable_server(mock: Mock) -> (String, Log) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let kept = log.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some((head, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                let header = |name: &str| {
+                    head.lines().skip(1).find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v.trim().to_string())
+                    })
+                };
+                let message: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let method = message["method"].as_str().unwrap_or_default().to_string();
+                let seen = Seen {
+                    method: method.clone(),
+                    accept: header("accept"),
+                    session: header("mcp-session-id"),
+                    version: header("mcp-protocol-version"),
+                };
+                kept.lock().unwrap().push(seen.clone());
+                let reply = answer(mock, &seen, &message);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, log)
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).ok().filter(|n| *n > 0)?;
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    return Some((head.to_string(), body.to_string()));
+                }
+            }
+        }
+    }
+
+    fn answer(mock: Mock, seen: &Seen, message: &serde_json::Value) -> String {
+        let reply = |status: &str, extra: &str, kind: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Type: {kind}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let accept = seen.accept.as_deref().unwrap_or_default();
+        if !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+            return reply(
+                "406 Not Acceptable",
+                "",
+                "application/json",
+                r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Not Acceptable: Client must accept both application/json and text/event-stream"},"id":null}"#,
+            );
+        }
+        let initialize = seen.method == "initialize";
+        if let (false, Some(issued)) = (initialize, mock.session) {
+            match seen.session.as_deref() {
+                None => return reply("400 Bad Request", "", "text/plain", "no session id"),
+                Some(s) if s != issued => {
+                    return reply("404 Not Found", "", "text/plain", "unknown session");
+                }
+                Some(_) => {}
+            }
+        }
+        let Some(id) = message.get("id") else {
+            return reply("202 Accepted", "", "text/plain", "");
+        };
+        let result = match seen.method.as_str() {
+            "initialize" => serde_json::json!({
+                "protocolVersion": mock.version, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "crm", "version": "1"},
+            }),
+            "tools/list" => serde_json::json!({"tools": [{
+                "name": "lookup", "description": "Look a customer up",
+                "inputSchema": {"type": "object"},
+            }]}),
+            _ => serde_json::json!({"content": [{"type": "text", "text": "found"}]}),
+        };
+        let response = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let extra = match (initialize, mock.session) {
+            (true, Some(s)) => format!("Mcp-Session-Id: {s}\r\n"),
+            _ => String::new(),
+        };
+        if !mock.stream {
+            return reply("200 OK", &extra, "application/json", &response.to_string());
+        }
+        // A priming event, a comment, a progress notification and a
+        // message for another request, then the response split over two
+        // data lines, with every kind of line ending.
+        let text = response.to_string();
+        // Split between two members, where the newline joining the
+        // data lines is whitespace.
+        let at = text
+            .find(",\"jsonrpc\"")
+            .expect("the response has a version")
+            + 1;
+        let (first, rest) = text.split_at(at);
+        let events = format!(
+            "id: 7\r\ndata:\r\n\r\n\
+             : keep-alive\n\n\
+             event: message\rdata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\r\r\
+             data: {{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{{}}}}\n\n\
+             id: 8\ndata: {first}\ndata:{rest}\n\n"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\n{extra}Content-Type: text/event-stream\r\n\
+             Connection: close\r\n\r\n{events}"
+        )
+    }
+
+    fn client(url: &str) -> McpClient {
+        let transport = HttpTransport::new(url.to_string(), Box::new(NoAuth)).unwrap();
+        McpClient::new("crm".into(), Transport::Http(transport))
+    }
+
+    /// Initialize, list and call, as the registry does at load and on a
+    /// turn.
+    async fn round_trip(url: &str) -> String {
+        let mut client = client(url);
+        client.initialize().await.expect("initialize");
+        let tools = client.list_tools().await.expect("tools/list");
+        assert_eq!(tools[0].name, "mcp_crm_lookup");
+        let called = client.call_tool("lookup", "{}").await.expect("tools/call");
+        assert!(called.success, "{}", called.output);
+        called.output
+    }
+
+    fn methods(log: &Log) -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.method.clone())
+            .collect()
+    }
+
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn every_post_accepts_json_and_an_event_stream() {
+        let (url, log) = streamable_server(MOCK);
+        assert_eq!(round_trip(&url).await, "found");
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(
+            methods(&log),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+            ]
+        );
+        for s in &seen {
+            assert_eq!(
+                s.accept.as_deref(),
+                Some("application/json, text/event-stream"),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_reply_sent_as_an_event_stream_is_read_for_its_response() {
+        let (url, _) = streamable_server(Mock {
+            stream: true,
+            ..MOCK
+        });
+        assert_eq!(round_trip(&url).await, "found");
+    }
+
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn the_session_id_from_initialize_is_sent_on_every_later_call() {
+        let (url, log) = streamable_server(Mock {
+            session: Some("s-4f1e"),
+            ..MOCK
+        });
+        let mut client = client(&url);
+        assert_eq!(round_trip(&url).await, "found");
+        // A second initialize starts a new session: it carries none.
+        client.initialize().await.expect("initialize");
+        client.initialize().await.expect("initialize again");
+        let sessions: Vec<(String, Option<String>)> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| (s.method.clone(), s.session.clone()))
+            .collect();
+        let with = Some("s-4f1e".to_string());
+        assert_eq!(
+            sessions,
+            [
+                ("initialize".to_string(), None),
+                ("notifications/initialized".to_string(), with.clone()),
+                ("tools/list".to_string(), with.clone()),
+                ("tools/call".to_string(), with.clone()),
+                ("initialize".to_string(), None),
+                ("notifications/initialized".to_string(), with.clone()),
+                ("initialize".to_string(), None),
+                ("notifications/initialized".to_string(), with),
+            ]
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_server_that_returns_no_session_id_gets_none() {
+        let (url, log) = streamable_server(MOCK);
+        assert_eq!(round_trip(&url).await, "found");
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|s| s.session.is_none()), "{seen:?}");
+    }
+
+    /// The client asks for its own version; every call after
+    /// `initialize` names the one the server answered.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn each_call_after_initialize_carries_the_version_the_server_answered() {
+        let (url, log) = streamable_server(Mock {
+            version: "2025-11-25",
+            stream: true,
+            ..MOCK
+        });
+        assert_eq!(round_trip(&url).await, "found");
+        let versions: Vec<Option<String>> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.version.clone())
+            .collect();
+        let answered = Some("2025-11-25".to_string());
+        assert_eq!(
+            versions,
+            [None, answered.clone(), answered.clone(), answered]
+        );
+    }
+}

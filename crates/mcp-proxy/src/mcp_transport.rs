@@ -470,17 +470,36 @@ pub(crate) fn random_suffix() -> String {
 // HTTP transport
 // ---------------------------------------------------------------------------
 
-/// HTTP JSON-RPC transport. Sends MCP requests as POST bodies to a
-/// remote URL and reads JSON-RPC responses from the response body.
+/// HTTP JSON-RPC transport, the Streamable HTTP transport of MCP. Sends
+/// each message as a POST to a remote URL and reads the JSON-RPC
+/// response from the body, as one JSON object or from an event stream.
 /// Auth headers come from a pluggable [`crate::auth::AuthProvider`]
 /// so OAuth refresh and bearer-token resolution stay outside the
 /// transport itself.
+///
+/// Every POST accepts both reply forms. The session id and protocol
+/// version a server answers `initialize` with are sent on each later
+/// POST; a server that gives no session id gets none.
 pub struct HttpTransport {
     client: reqwest::Client,
     url: String,
     auth: Box<dyn crate::auth::AuthProvider>,
     next_id: u64,
+    /// `Mcp-Session-Id` from the `initialize` response, when the
+    /// server set one.
+    session: Option<reqwest::header::HeaderValue>,
+    /// `protocolVersion` from the `initialize` result.
+    protocol_version: Option<reqwest::header::HeaderValue>,
 }
+
+/// What a client accepts on a POST: both reply forms, as every revision
+/// of the transport requires.
+const ACCEPT_BOTH: &str = "application/json, text/event-stream";
+const SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+/// The largest event a reply stream may carry. A stream is read one
+/// event at a time; a larger event fails the call.
+const MAX_STREAM_EVENT: usize = 16 * 1024 * 1024;
 
 impl HttpTransport {
     /// Construct an HTTP transport for `url` with the given auth
@@ -507,7 +526,25 @@ impl HttpTransport {
             url,
             auth,
             next_id: 1,
+            session: None,
+            protocol_version: None,
         })
+    }
+
+    /// A POST of `payload` with the headers every message carries.
+    fn post(&self, payload: &JsonRpcRequest) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .post(&self.url)
+            .json(payload)
+            .header(reqwest::header::ACCEPT, ACCEPT_BOTH);
+        if let Some(session) = &self.session {
+            req = req.header(SESSION_HEADER, session.clone());
+        }
+        if let Some(version) = &self.protocol_version {
+            req = req.header(PROTOCOL_VERSION_HEADER, version.clone());
+        }
+        req
     }
 
     /// Send a JSON-RPC request and parse the response.
@@ -531,6 +568,14 @@ impl HttpTransport {
         let id = self.next_id;
         self.next_id += 1;
 
+        // A new `initialize` starts a new session: it carries neither
+        // the old session id nor the old version.
+        let initialize = method == "initialize";
+        if initialize {
+            self.session = None;
+            self.protocol_version = None;
+        }
+
         let payload = JsonRpcRequest {
             jsonrpc: "2.0",
             id: Some(id),
@@ -538,7 +583,7 @@ impl HttpTransport {
             params,
         };
 
-        let mut req = self.client.post(&self.url).json(&payload);
+        let mut req = self.post(&payload);
         let header = match bearer {
             Some(token) => {
                 let mut value =
@@ -596,10 +641,32 @@ impl HttpTransport {
             )));
         }
 
-        let parsed: JsonRpcResponse = resp
-            .json()
-            .await
-            .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} body parse: {e}")))?;
+        let session = resp.headers().get(SESSION_HEADER).cloned();
+        let stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            });
+        let parsed: JsonRpcResponse = if stream {
+            response_from_stream(method, id, resp).await?
+        } else {
+            resp.json()
+                .await
+                .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} body parse: {e}")))?
+        };
+        if initialize && parsed.error.is_none() {
+            self.session = session;
+            self.protocol_version = parsed
+                .result
+                .as_ref()
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .and_then(|v| reqwest::header::HeaderValue::from_str(v).ok());
+        }
         Ok(parsed)
     }
 
@@ -616,7 +683,7 @@ impl HttpTransport {
             method: method.to_string(),
             params,
         };
-        let mut req = self.client.post(&self.url).json(&payload);
+        let mut req = self.post(&payload);
         if let Some(header) = self.auth.authorization_header().await? {
             req = req.header(reqwest::header::AUTHORIZATION, header);
         }
@@ -633,6 +700,128 @@ impl HttpTransport {
     /// HTTP transports have no persistent connection; shutdown is a no-op.
     pub async fn shutdown(&mut self) -> Option<ContainerExit> {
         None
+    }
+}
+
+/// The response to request `id` from a reply sent as an event stream.
+/// Events before it, a priming event with no data, or a notification or
+/// request the server sends first, are passed over.
+async fn response_from_stream(
+    method: &str,
+    id: u64,
+    mut resp: reqwest::Response,
+) -> Result<JsonRpcResponse, ProxyError> {
+    let mut events = EventStream::default();
+    loop {
+        let chunk = resp
+            .chunk()
+            .await
+            .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} event stream: {e}")))?;
+        let ended = chunk.is_none();
+        let data = match chunk {
+            Some(bytes) => events.feed(&bytes),
+            None => events.finish(),
+        }
+        .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} event stream: {e}")))?;
+        for event in data {
+            if let Some(found) = response_in(&event, id) {
+                return serde_json::from_value(found)
+                    .map_err(|e| ProxyError::Mcp(format!("MCP HTTP {method} event stream: {e}")));
+            }
+        }
+        if ended {
+            return Err(ProxyError::Mcp(format!(
+                "MCP HTTP {method}: the event stream ended without the response"
+            )));
+        }
+    }
+}
+
+/// The JSON-RPC response to `id` in one event's data: the message
+/// itself, or the member of a batch that answers it.
+fn response_in(data: &str, id: u64) -> Option<serde_json::Value> {
+    let message: serde_json::Value = serde_json::from_str(data).ok()?;
+    let answers = |m: &serde_json::Value| {
+        let same = match m.get("id") {
+            Some(serde_json::Value::Number(n)) => n.as_u64() == Some(id),
+            Some(serde_json::Value::String(s)) => s == &id.to_string(),
+            _ => false,
+        };
+        same && m.get("method").is_none() && (m.get("result").is_some() || m.get("error").is_some())
+    };
+    match message {
+        serde_json::Value::Array(batch) => batch.into_iter().find(answers),
+        m if answers(&m) => Some(m),
+        _ => None,
+    }
+}
+
+/// A server-sent event stream read as it arrives: the data of each
+/// event, its other fields and comments dropped. Lines end at CRLF, LF
+/// or CR.
+#[derive(Default)]
+struct EventStream {
+    line: Vec<u8>,
+    data: String,
+    /// The last byte fed was a CR, so an LF next ends nothing.
+    after_cr: bool,
+}
+
+impl EventStream {
+    /// Feed bytes; the data of each event they complete.
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        let mut done = Vec::new();
+        for &b in bytes {
+            let after_cr = std::mem::replace(&mut self.after_cr, b == b'\r');
+            if b == b'\n' && after_cr {
+                continue;
+            }
+            if b == b'\n' || b == b'\r' {
+                let line = std::mem::take(&mut self.line);
+                self.take_line(&line, &mut done)?;
+            } else {
+                self.line.push(b);
+                if self.line.len() > MAX_STREAM_EVENT {
+                    return Err("an event is larger than the proxy reads".into());
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// The end of the stream: an event it cut off is taken as ended.
+    fn finish(&mut self) -> Result<Vec<String>, String> {
+        let mut done = Vec::new();
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.take_line(&line, &mut done)?;
+        }
+        self.take_line(b"", &mut done)?;
+        Ok(done)
+    }
+
+    fn take_line(&mut self, line: &[u8], done: &mut Vec<String>) -> Result<(), String> {
+        if line.is_empty() {
+            let data = std::mem::take(&mut self.data);
+            if let Some(data) = data.strip_suffix('\n') {
+                done.push(data.to_string());
+            }
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(line);
+        let (field, value) = match line.split_once(':') {
+            Some(("", _)) => return Ok(()),
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line.as_ref(), ""),
+        };
+        if field == "data" {
+            if self.data.len() + value.len() > MAX_STREAM_EVENT {
+                return Err("an event is larger than the proxy reads".into());
+            }
+            self.data.push_str(value);
+            self.data.push('\n');
+        }
+        Ok(())
     }
 }
 
@@ -1057,5 +1246,35 @@ mod plain_http_tests {
         ] {
             assert!(!accepted(url), "{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventStream, response_in};
+
+    /// An event stream read one byte at a time, so a CRLF falls across
+    /// two reads: the priming event and the comment carry nothing, and
+    /// the response is found after the messages before it.
+    #[test]
+    fn a_reply_stream_read_a_byte_at_a_time_yields_the_response() {
+        let stream = "id: 1\r\ndata:\r\n\r\n: ping\r\n\r\n\
+                      data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n\
+                      data: [{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}},\r\n\
+                      data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"ok\":true}}]\r\n\r\n";
+        let mut events = EventStream::default();
+        let mut data = Vec::new();
+        for b in stream.as_bytes() {
+            data.extend(events.feed(std::slice::from_ref(b)).unwrap());
+        }
+        data.extend(events.finish().unwrap());
+        // The priming event dispatches empty data; the comment nothing.
+        assert_eq!(data.len(), 3, "{data:?}");
+        assert_eq!(data[0], "");
+        assert!(response_in(&data[0], 4).is_none());
+        assert!(response_in(&data[1], 4).is_none());
+        let found = response_in(&data[2], 4).expect("the batch answers 4");
+        assert_eq!(found["result"]["ok"], true);
+        assert!(response_in(&data[2], 5).is_none());
     }
 }
