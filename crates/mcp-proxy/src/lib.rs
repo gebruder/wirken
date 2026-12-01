@@ -26,6 +26,7 @@ pub mod mcp_transport;
 pub mod oauth;
 pub mod refresh_service;
 pub mod server;
+pub mod sigv4;
 pub mod supervise;
 pub mod tool_error;
 pub mod wire;

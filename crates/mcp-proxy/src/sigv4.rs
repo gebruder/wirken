@@ -1,5 +1,5 @@
-//! Minimal AWS SigV4 request signing, for Bedrock and for an
-//! S3-compatible bucket.
+//! Minimal AWS SigV4 request signing, for Bedrock, for an S3-compatible
+//! bucket, and for an injected route that signs for its server.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};

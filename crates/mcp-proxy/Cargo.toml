@@ -39,6 +39,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 url = "2"
 base64 = { workspace = true }
+hmac = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -36,7 +36,7 @@ pub mod sandbox;
 pub mod sandbox_egress;
 pub(crate) mod sandbox_identity;
 pub mod signal_approval_gate;
-pub mod sigv4;
+pub use wirken_mcp_proxy::sigv4;
 pub mod skill;
 pub mod skill_perms;
 pub mod slash;

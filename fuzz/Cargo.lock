@@ -4233,6 +4233,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek 3.0.0",
  "futures-util",
+ "hmac 0.13.0",
  "http-body-util",
  "hyper",
  "hyper-util",
