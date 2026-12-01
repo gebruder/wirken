@@ -281,6 +281,11 @@ pub struct SandboxInject {
     /// come at once. Absent, the route is not limited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<InjectRate>,
+    /// Sign each request with AWS SigV4 for this region and service,
+    /// the vault value being `access_key_id:secret_access_key`, or with
+    /// `:session_token` after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigv4: Option<InjectSigv4>,
     /// The variable the server reads its API base URL from. The proxy
     /// sets it.
     pub base_url_env: String,
@@ -298,6 +303,13 @@ pub struct InjectPath {
     pub to: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
+}
+
+/// The region and service an injected route signs for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InjectSigv4 {
+    pub region: String,
+    pub service: String,
 }
 
 /// An injected route's rate: `per_minute` requests a minute on

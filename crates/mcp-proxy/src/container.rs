@@ -1628,6 +1628,7 @@ mod tests {
                 basic: false,
                 query: None,
                 rate: None,
+                sigv4: None,
             })),
             ..block(dirs)
         }
@@ -2505,6 +2506,7 @@ read rest"#;
                     basic: false,
                     query: None,
                     rate: None,
+                    sigv4: None,
                 })),
                 ..Default::default()
             },

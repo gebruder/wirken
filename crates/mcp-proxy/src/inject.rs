@@ -92,7 +92,21 @@ enum Delivery {
     Basic,
     /// As this query parameter.
     Query(String),
+    /// As an AWS SigV4 signature for this region and service.
+    Sigv4 { region: String, service: String },
 }
+
+/// The most of a body the proxy reads to sign it.
+const MAX_SIGNED_BODY: usize = 32 * 1024 * 1024;
+
+/// Headers a server's request may carry that a SigV4 signature sets,
+/// removed before signing.
+const SIGV4_HEADERS: &[&str] = &[
+    "authorization",
+    "x-amz-date",
+    "x-amz-content-sha256",
+    "x-amz-security-token",
+];
 
 /// An `inject` block, checked. A plan exists only for a block the
 /// proxy can serve.
@@ -182,9 +196,35 @@ impl InjectPlan {
                 block.host
             ));
         }
-        let delivery = match (&block.query, block.basic) {
-            (Some(_), true) => return Err("inject.query and inject.basic are both set".into()),
-            (Some(param), false) => {
+        let word = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 64
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let delivery = match (&block.query, block.basic, &block.sigv4) {
+            (None, false, Some(sigv4)) => {
+                if !block.header.is_empty() || block.scheme.is_some() {
+                    return Err(
+                        "inject.sigv4 signs the request, so inject.header and inject.scheme \
+                         are not set"
+                            .into(),
+                    );
+                }
+                if !word(&sigv4.region) || !word(&sigv4.service) {
+                    return Err("inject.sigv4 region and service are each one word".into());
+                }
+                Delivery::Sigv4 {
+                    region: sigv4.region.clone(),
+                    service: sigv4.service.clone(),
+                }
+            }
+            (_, _, Some(_)) => {
+                return Err("inject.sigv4 is set with inject.query or inject.basic".into());
+            }
+            (Some(_), true, None) => {
+                return Err("inject.query and inject.basic are both set".into());
+            }
+            (Some(param), false, None) => {
                 if !block.header.is_empty() || block.scheme.is_some() {
                     return Err(
                         "inject.query carries the value, so inject.header and inject.scheme \
@@ -201,7 +241,7 @@ impl InjectPlan {
                 }
                 Delivery::Query(param.clone())
             }
-            (None, true) => {
+            (None, true, None) => {
                 if !block.header.eq_ignore_ascii_case("authorization") || block.scheme.is_some() {
                     return Err(
                         "inject.basic sends Authorization: Basic, so inject.header is \
@@ -211,7 +251,7 @@ impl InjectPlan {
                 }
                 Delivery::Basic
             }
-            (None, false) => {
+            (None, false, None) => {
                 let header = HeaderName::from_bytes(block.header.as_bytes()).map_err(|_| {
                     format!("inject.header {:?} is not a header name", block.header)
                 })?;
@@ -355,11 +395,46 @@ impl InjectPlan {
                     base64::engine::general_purpose::STANDARD.encode(secret)
                 ),
             ),
-            Delivery::Query(_) => return Ok(None),
+            Delivery::Query(_) | Delivery::Sigv4 { .. } => return Ok(None),
         };
         let mut value = HeaderValue::from_str(&text).map_err(|_| ())?;
         value.set_sensitive(true);
         Ok(Some((name, value)))
+    }
+
+    /// The SigV4 headers for `method` on `url` with `body`, signed with
+    /// `secret` (`access_key_id:secret_access_key[:session_token]`) and
+    /// the `x-amz-` headers in `headers` under the signature. `None` for
+    /// a route that does not sign; `Err` for a value of the wrong shape.
+    fn sigv4_headers(
+        &self,
+        secret: &str,
+        method: &str,
+        url: &url::Url,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Option<Vec<(String, String)>>, ()> {
+        let Delivery::Sigv4 { region, service } = &self.delivery else {
+            return Ok(None);
+        };
+        let mut parts = secret.splitn(3, ':');
+        let (Some(access), Some(key)) = (parts.next(), parts.next()) else {
+            return Err(());
+        };
+        if access.is_empty() || key.is_empty() {
+            return Err(());
+        }
+        let token = parts.next().filter(|t| !t.is_empty());
+        let extra: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+            })
+            .collect();
+        Ok(Some(crate::sigv4::sign_with_headers(
+            access, key, token, region, service, method, url, body, &extra,
+        )))
     }
 
     /// `target` with the credential as its query parameter, any value
@@ -681,6 +756,7 @@ impl Injector {
             McpInjectRefusal::UnmappedPath => StatusCode::NOT_FOUND,
             McpInjectRefusal::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             McpInjectRefusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            McpInjectRefusal::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             McpInjectRefusal::PathShape | McpInjectRefusal::Malformed => StatusCode::BAD_REQUEST,
             McpInjectRefusal::ResolutionFailed
             | McpInjectRefusal::CredentialUnavailable
@@ -736,9 +812,36 @@ impl Injector {
             None => mapped,
         };
         let has_body = !req.body().is_end_stream();
-        let mut body = has_body.then(|| {
-            reqwest::Body::wrap_stream(http_body_util::BodyDataStream::new(req.into_body()))
-        });
+        let signs = matches!(self.plan.delivery, Delivery::Sigv4 { .. });
+        if signs {
+            for name in SIGV4_HEADERS {
+                headers.remove(*name);
+            }
+        }
+        // A signed request's body is read whole, up to a cap, for its
+        // hash; any other is streamed as it arrives.
+        let mut incoming = Some(req.into_body());
+        let signed_body: Option<Bytes> = if signs && has_body {
+            let Some(incoming) = incoming.take() else {
+                return self.refuse(&seen, McpInjectRefusal::Malformed);
+            };
+            match http_body_util::Limited::new(incoming, MAX_SIGNED_BODY)
+                .collect()
+                .await
+            {
+                Ok(collected) => Some(collected.to_bytes()),
+                Err(_) => return self.refuse(&seen, McpInjectRefusal::BodyTooLarge),
+            }
+        } else {
+            None
+        };
+        let mut body = if signs {
+            None
+        } else {
+            incoming.take().filter(|_| has_body).map(|incoming| {
+                reqwest::Body::wrap_stream(http_body_util::BodyDataStream::new(incoming))
+            })
+        };
         // A redirect is followed only for a request that can be sent
         // again as it was.
         let follows = !has_body && matches!(method, Method::GET | Method::HEAD);
@@ -765,13 +868,38 @@ impl Injector {
                 tracing::error!("MCP injected route: request not recorded, so not made: {e}");
                 return self.refuse(&seen, McpInjectRefusal::RecordFailed);
             }
+            let mut sent = headers.clone();
+            match self.plan.sigv4_headers(
+                secret.expose(),
+                method.as_str(),
+                &url,
+                &headers,
+                signed_body.as_deref().unwrap_or_default(),
+            ) {
+                Ok(Some(signed)) => {
+                    for (name, value) in signed {
+                        let (Ok(name), Ok(mut value)) = (
+                            HeaderName::from_bytes(name.as_bytes()),
+                            HeaderValue::from_str(&value),
+                        ) else {
+                            return self.refuse(&seen, McpInjectRefusal::CredentialUnavailable);
+                        };
+                        value.set_sensitive(true);
+                        sent.insert(name, value);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return self.refuse(&seen, McpInjectRefusal::CredentialUnavailable),
+            }
             let mut request = self
                 .upstream
                 .client
                 .request(method.clone(), url.clone())
-                .headers(headers.clone());
+                .headers(sent);
             if let Some(body) = body.take() {
                 request = request.body(body);
+            } else if let Some(bytes) = &signed_body {
+                request = request.body(bytes.clone());
             }
             let response = match request.send().await {
                 Ok(response) => response,
@@ -1028,6 +1156,7 @@ mod tests {
             basic: false,
             query: None,
             rate: None,
+            sigv4: None,
         }
     }
 
@@ -1642,6 +1771,85 @@ mod tests {
             [("POST".to_string(), "/graphql".to_string())]
         );
         assert!(rig.refused().is_empty());
+        rig.assert_no_value_in_rows();
+    }
+
+    /// A route that signs sends an AWS SigV4 signature over the body it
+    /// forwards, made with the vault's key pair and session token, in
+    /// place of whatever the server sent; the server's own `x-amz-`
+    /// headers are kept under the signature.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_signing_route_signs_with_the_vault_key_and_strips_the_servers() {
+        use sha2::Digest as _;
+        let mut b = block();
+        b.header = String::new();
+        b.scheme = None;
+        b.sigv4 = Some(crate::mcp_config::InjectSigv4 {
+            region: "eu-central-1".into(),
+            service: "s3".into(),
+        });
+        let plan = InjectPlan::new(&b, &env(), &[]).unwrap();
+        let (origin, got) = upstream(|_, _| ok("{}")).await;
+        let credentials = Arc::new(ProxyCredentials::new(
+            HashMap::from([(
+                "github-token".to_string(),
+                VaultSecret::new("AKIDEXAMPLE:secretkey:sessiontoken".into()),
+            )]),
+            None,
+        ));
+        let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+        let rig = Rig {
+            injector: Arc::new(Injector {
+                plan,
+                agent_id: "agent-1".into(),
+                server: "github".into(),
+                pin: ServerPin {
+                    server: "github".into(),
+                    entry: "sha256:aa".into(),
+                },
+                credentials,
+                audit: Some(log.clone()),
+                upstream: Upstream::at(origin),
+                rate: RateGate::new(None),
+            }),
+            log,
+            got,
+        };
+        let body = "{\"a\":1}";
+        let answer = rig
+            .send(&format!(
+                "PUT /api/v3/bucket/key HTTP/1.1\r\nHost: 127.0.0.1:3180\r\n\
+                 Authorization: AWS4-HMAC-SHA256 Credential={PLACEHOLDER}\r\n\
+                 X-Amz-Date: 19700101T000000Z\r\nX-Amz-Meta-Kind: note\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        let got = rig.got();
+        let auth = got[0].header("authorization").unwrap();
+        assert!(
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+            "{auth}"
+        );
+        assert!(auth.contains("/eu-central-1/s3/aws4_request"), "{auth}");
+        assert!(auth.contains("x-amz-meta-kind"), "{auth}");
+        assert!(!auth.contains(PLACEHOLDER));
+        assert_ne!(got[0].header("x-amz-date"), Some("19700101T000000Z"));
+        assert_eq!(got[0].header("x-amz-security-token"), Some("sessiontoken"));
+        assert_eq!(
+            got[0].header("x-amz-content-sha256"),
+            Some(
+                sha2::Sha256::digest(body.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    .as_str()
+            )
+        );
+        assert_eq!(got[0].header("x-amz-meta-kind"), Some("note"));
+        assert_eq!(got[0].body, body.as_bytes());
         rig.assert_no_value_in_rows();
     }
 

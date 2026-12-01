@@ -309,6 +309,11 @@ fn hash_sandbox(hasher: &mut Sha256, sandbox: &StdioSandbox) {
                     hasher.update(rate.per_minute.to_le_bytes());
                     hasher.update(rate.burst.to_le_bytes());
                 }
+                if let Some(sigv4) = &inject.sigv4 {
+                    hasher.update(b"sigv4\0");
+                    write_len_prefixed(hasher, sigv4.region.as_bytes());
+                    write_len_prefixed(hasher, sigv4.service.as_bytes());
+                }
             }
         }
         StdioSandbox::Invalid(value) => {
@@ -1140,6 +1145,10 @@ mod tests {
             INJECT.replace(
                 r#""base_url_env""#,
                 r#""rate":{"per_minute":60,"burst":5},"base_url_env""#,
+            ),
+            INJECT.replace(
+                r#""header":"Authorization","scheme":"Bearer","#,
+                r#""sigv4":{"region":"eu-central-1","service":"s3"},"#,
             ),
         ] {
             assert_ne!(

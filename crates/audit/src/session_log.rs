@@ -3304,6 +3304,9 @@ pub enum McpInjectRefusal {
     MethodNotAllowed,
     /// The route's rate was spent.
     RateLimited,
+    /// A request to be signed with SigV4 had a body over the size the
+    /// proxy reads to sign.
+    BodyTooLarge,
 }
 
 impl McpInjectRefusal {
@@ -3319,6 +3322,7 @@ impl McpInjectRefusal {
             Self::RecordFailed => "record_failed",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::RateLimited => "rate_limited",
+            Self::BodyTooLarge => "body_too_large",
         }
     }
 }

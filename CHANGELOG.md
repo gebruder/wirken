@@ -98,6 +98,9 @@ tagged.
 - `wirken agents set <id> --http-rate <per minute>[/<burst>]` holds an
   agent's `http_request` to a rate per host
   (`http_request_is_held_to_its_rate_per_host`).
+- An MCP `inject` block with `sigv4` signs each request with AWS SigV4 from the
+  vault's key pair in place of anything the server sent
+  (`a_signing_route_signs_with_the_vault_key_and_strips_the_servers`).
 
 ### Changed
 
