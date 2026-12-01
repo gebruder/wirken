@@ -1297,6 +1297,33 @@ async fn generate_image_keeps_what_it_replaces() {
     assert_eq!(history.read(&before.0).unwrap().unwrap(), b"old image");
 }
 
+/// `http_request` is held to its rate per host: a second request to a
+/// host over a burst of one is refused, another host is not, and a
+/// refused call is a failed result that names the rate.
+#[tokio::test]
+async fn http_request_is_held_to_its_rate_per_host() {
+    let tmp = TempDir::new().unwrap();
+    let tools = ToolRegistry::new(tmp.path().to_path_buf(), ToolConfig::default()).unwrap();
+    assert!(tools.take_http_rate("https://api.example.com/a").is_ok());
+    tools.set_http_rate(1, 1);
+    assert!(tools.take_http_rate("https://api.example.com/a").is_ok());
+    assert!(tools.take_http_rate("https://API.example.com/b").is_err());
+    assert!(tools.take_http_rate("https://other.example.com/").is_ok());
+    let refused = tools
+        .execute(
+            "http_request",
+            r#"{"method":"GET","url":"https://api.example.com/c"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(!refused.success);
+    assert!(
+        refused.output.contains("rate of 1 a minute"),
+        "{}",
+        refused.output
+    );
+}
+
 /// With no history set, `write_file` and `exec` keep nothing and write
 /// no change rows.
 #[cfg(unix)]

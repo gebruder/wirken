@@ -834,6 +834,11 @@ enum AgentCommands {
         /// `wirken run`.
         #[arg(long, value_name = "N")]
         max_spawns_per_round: Option<u32>,
+        /// Hold this agent's http_request to PER_MINUTE requests a
+        /// minute per host, BURST at once (1 if left out); `off` clears
+        /// it. Takes effect at the next start of `wirken run`.
+        #[arg(long, value_name = "PER_MINUTE[/BURST]|off")]
+        http_rate: Option<String>,
         /// One-sentence role for the agent, shown by `agents list` and
         /// read by the gateway without starting the agent. Without one,
         /// the agent's preset description stands in. At most 200
@@ -2881,6 +2886,7 @@ async fn main() -> Result<()> {
                 api_key,
                 exempt_exec_mcp_output,
                 max_spawns_per_round,
+                http_rate,
                 role,
                 clear_role,
             } => {
@@ -2892,6 +2898,7 @@ async fn main() -> Result<()> {
                     api_key,
                     exempt_exec_mcp_output,
                     max_spawns_per_round,
+                    http_rate.as_deref(),
                     role.as_deref(),
                     clear_role,
                 )

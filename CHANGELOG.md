@@ -95,6 +95,9 @@ tagged.
   bucket under a key of its own when it ends, named by a
   `proxy_run_recording_archived` row; verify and redaction cover them
   (`a_recordings_pieces_go_to_the_archive`).
+- `wirken agents set <id> --http-rate <per minute>[/<burst>]` holds an
+  agent's `http_request` to a rate per host
+  (`http_request_is_held_to_its_rate_per_host`).
 
 ### Changed
 

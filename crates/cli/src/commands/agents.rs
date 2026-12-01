@@ -869,6 +869,7 @@ pub async fn set(
     replace_api_key: bool,
     exempt_exec_mcp_output: Option<bool>,
     max_spawns_per_round: Option<u32>,
+    http_rate: Option<&str>,
     role: Option<&str>,
     clear_role: bool,
 ) -> Result<()> {
@@ -1040,6 +1041,28 @@ pub async fn set(
             .context("Failed to update max_spawns_per_round")?;
         println!("  Agent '{id}': at most {limit} spawn_subagent calls per model round.");
         details.push(format!("max_spawns_per_round {limit}"));
+        changed = true;
+    }
+
+    if let Some(rate) = http_rate {
+        let parsed = if rate == "off" {
+            None
+        } else {
+            Some(
+                wirken_gateway::agent_config::parse_http_rate(rate)
+                    .map_err(|e| anyhow::anyhow!("--http-rate {e}"))?,
+            )
+        };
+        store
+            .set_http_rate(id, parsed)
+            .context("Failed to update http_rate")?;
+        match parsed {
+            Some((n, b)) => {
+                println!("  Agent '{id}': http_request at most {n} a minute per host, {b} at once.")
+            }
+            None => println!("  Agent '{id}': http_request is not rate-limited."),
+        }
+        details.push(format!("http_rate {rate}"));
         changed = true;
     }
 

@@ -1162,6 +1162,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     // Agents whose exec and MCP output does not escalate http_request.
     let mut exempt_agents: Vec<String> = Vec::new();
     let mut spawn_limits: Vec<(String, u32)> = Vec::new();
+    let mut http_rates: Vec<(String, (u32, u32))> = Vec::new();
     // One token source per plan sign-in entry, shared by every agent on
     // it, so this process has one refresher per entry.
     let mut plan_sources: HashMap<String, Arc<wirken_agent::plan_auth::PlanTokenSource>> =
@@ -1186,6 +1187,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         for agent_cfg in agent_store.list()? {
             if let Ok(limit) = agent_store.max_spawns_per_round(&agent_cfg.id) {
                 spawn_limits.push((agent_cfg.id.clone(), limit));
+            }
+            if let Ok(Some(rate)) = agent_store.http_rate(&agent_cfg.id) {
+                http_rates.push((agent_cfg.id.clone(), rate));
             }
             if agent_store
                 .exempt_exec_mcp_output(&agent_cfg.id)
@@ -1984,6 +1988,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     }
     for (agent_id, limit) in &spawn_limits {
         factory.set_max_spawns_per_round(agent_id, *limit);
+    }
+    for (agent_id, (per_minute, burst)) in &http_rates {
+        factory.set_http_rate(agent_id, *per_minute, *burst);
     }
 
     // Every model key named by a vault entry is read from the vault on

@@ -351,6 +351,8 @@ pub struct AgentFactory {
     /// Per-agent limit on `spawn_subagent` calls in one model round.
     /// An agent with no entry uses the default.
     max_spawns_per_round: std::sync::RwLock<HashMap<String, u32>>,
+    /// Each agent's `http_request` rate per host, (per minute, burst).
+    http_rates: std::sync::RwLock<HashMap<String, (u32, u32)>>,
     /// The stored secrets every waked Agent refuses to let model-authored
     /// content carry. Empty (the default) refuses nothing; the CLI
     /// attaches one seeded from the vault.
@@ -529,6 +531,7 @@ impl AgentFactory {
             provider_keys: Default::default(),
             exempt_exec_mcp_output: Default::default(),
             max_spawns_per_round: Default::default(),
+            http_rates: Default::default(),
             leak_matcher: std::sync::RwLock::new(
                 Arc::new(wirken_gateway::leak::LeakMatcher::new()),
             ),
@@ -723,6 +726,15 @@ impl AgentFactory {
 
     /// Limit the `spawn_subagent` calls one model round of `agent_id`
     /// may fan out.
+    /// Hold `agent_id`'s `http_request` to `per_minute` a minute per
+    /// host, `burst` at once.
+    pub fn set_http_rate(&self, agent_id: &str, per_minute: u32, burst: u32) {
+        self.http_rates
+            .write()
+            .unwrap()
+            .insert(agent_id.to_string(), (per_minute, burst));
+    }
+
     pub fn set_max_spawns_per_round(&self, agent_id: &str, limit: u32) {
         self.max_spawns_per_round
             .write()
@@ -1076,6 +1088,9 @@ impl AgentFactory {
         }
         if let Some(limit) = self.max_spawns_per_round.read().unwrap().get(agent_id) {
             agent.set_max_spawns_per_round(*limit);
+        }
+        if let Some((per_minute, burst)) = self.http_rates.read().unwrap().get(agent_id) {
+            agent.set_http_rate(*per_minute, *burst);
         }
         if self
             .exempt_exec_mcp_output

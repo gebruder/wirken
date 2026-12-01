@@ -142,6 +142,10 @@ pub struct ToolRegistry {
     /// recorded on the session's lane through the `http_audit`
     /// context. `None` keeps nothing and records nothing.
     history: RwLock<Option<Arc<crate::workspace_history::WorkspaceHistory>>>,
+    /// `http_request`'s rate per host, (per minute, burst), and a bucket
+    /// for each host it has reached. `None` is not limited.
+    http_rate: RwLock<Option<(u32, u32)>>,
+    http_buckets: std::sync::Mutex<HashMap<String, Arc<wirken_mcp_proxy::inject::RateGate>>>,
 }
 
 impl ToolRegistry {
@@ -505,7 +509,47 @@ impl ToolRegistry {
             imported: RwLock::new(None),
             memory: RwLock::new(None),
             history: RwLock::new(None),
+            http_rate: RwLock::new(None),
+            http_buckets: Default::default(),
         })
+    }
+
+    /// Hold `http_request` to `per_minute` a minute per host, `burst` at
+    /// once.
+    pub fn set_http_rate(&self, per_minute: u32, burst: u32) {
+        if let Ok(mut g) = self.http_rate.write() {
+            *g = Some((per_minute, burst));
+        }
+    }
+
+    /// Whether a request to `url`'s host is within the rate; `Err`
+    /// names the rate when it is spent.
+    pub(crate) fn take_http_rate(&self, url: &str) -> Result<(), String> {
+        let Some((per_minute, burst)) = self.http_rate.read().ok().and_then(|g| *g) else {
+            return Ok(());
+        };
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let gate = self
+            .http_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(host.clone())
+            .or_insert_with(|| {
+                Arc::new(wirken_mcp_proxy::inject::RateGate::new(Some(
+                    wirken_mcp_proxy::mcp_config::InjectRate { per_minute, burst },
+                )))
+            })
+            .clone();
+        if gate.take() {
+            Ok(())
+        } else {
+            Err(format!(
+                "http_request to {host} is over its rate of {per_minute} a minute; try again later"
+            ))
+        }
     }
 
     /// Keep what `write_file` and `exec` replace in this workspace.
@@ -1254,6 +1298,13 @@ impl ToolRegistry {
     /// Credential/method/POST-path scoping is gated upstream in
     /// `runtime.rs` before this runs.
     async fn http_request(&self, args: &serde_json::Value) -> Result<ToolResult, AgentError> {
+        if let Err(over) = self.take_http_rate(args["url"].as_str().unwrap_or_default()) {
+            return Ok(ToolResult {
+                output: over,
+                success: false,
+                sandbox: None,
+            });
+        }
         let resolver = self.credential_resolver.read().ok().and_then(|g| g.clone());
         // A poisoned lock would read as no audit context, and the
         // request would run with no row.

@@ -1999,6 +1999,12 @@ impl Agent {
     }
 
     /// Set the most `spawn_subagent` calls one model round may fan out.
+    /// Hold this agent's `http_request` to `per_minute` a minute per
+    /// host, `burst` at once.
+    pub fn set_http_rate(&self, per_minute: u32, burst: u32) {
+        self.tools.set_http_rate(per_minute, burst);
+    }
+
     pub fn set_max_spawns_per_round(&mut self, limit: u32) {
         self.max_spawns_per_round = limit;
     }

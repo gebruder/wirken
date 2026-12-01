@@ -53,7 +53,10 @@ from `Agent::execute_tool` in `crates/agent/src/runtime.rs`):
   model names a slot by string and never supplies a secret value.
 
 A request that clears all four still goes out through `EgressClient`, so the
-host allowset above applies on top.
+host allowset above applies on top. An agent set with `wirken agents set <id>
+--http-rate <per minute>[/<burst>]` is also held to that rate per host: a
+request over it fails with a result that names the rate, before any check
+above and before anything is sent.
 
 The port is part of each of these matches, and it is 443 where an entry
 names none. A host in `egress.domains`, an `http.post_paths` entry and a

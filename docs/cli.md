@@ -359,6 +359,7 @@ wirken agents rollback <ID> [--session S] [--to SEQ] [--dry-run] [--force]
 wirken agents bind <AGENT> <CHANNEL>
 wirken agents set <ID> [--model M] [--base-url U] [--tools-enabled true|false|auto] [--api-key]
                        [--exempt-exec-mcp-output true|false] [--max-spawns-per-round N]
+                       [--http-rate PER_MINUTE[/BURST]|off]
                        [--role "SENTENCE" | --clear-role]
 wirken agents set-egress <ID> --channel C --mode none|allowlist|open [--domains "a,b"]
 wirken agents allow-subagent <PARENT> <CHILD> [--tools T] [--max-tier tier1|tier2|tier3]
@@ -369,6 +370,11 @@ wirken agents deny-subagent <PARENT> <CHILD>
 `--exempt-exec-mcp-output true` stops `exec` and MCP output from sending the
 agent's `http_request` to the operator. It does not change sandbox egress
 ([egress.md](egress.md#after-a-restricting-read)).
+
+`--http-rate 60/5` holds the agent's `http_request` to 60 requests a minute
+to each host, 5 at once; a request over it fails with a result naming the
+rate and is not sent. `off` clears it. It takes effect at the next start of
+`wirken run` ([egress.md](egress.md#the-http_request-gate)).
 
 `--max-spawns-per-round N` sets the most `spawn_subagent` calls one model
 round of the agent may fan out (default 8). A call past it is not run: the

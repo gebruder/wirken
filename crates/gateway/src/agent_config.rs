@@ -264,6 +264,14 @@ impl AgentConfigStore {
             return Err(e.into());
         }
 
+        // `http_request` rate per host, `<per minute>/<burst>`. NULL:
+        // not limited.
+        if let Err(e) = conn.execute("ALTER TABLE agents ADD COLUMN http_rate TEXT", [])
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+
         // One-sentence role the operator set for the agent. NULL: none
         // set; readers fall back to the preset description.
         if let Err(e) = conn.execute("ALTER TABLE agents ADD COLUMN role TEXT", [])
@@ -520,6 +528,35 @@ impl AgentConfigStore {
         Ok(())
     }
 
+    /// The rate this agent's `http_request` is held to per host, as
+    /// (per minute, burst); `None` when it is not limited.
+    pub fn http_rate(&self, agent_id: &str) -> Result<Option<(u32, u32)>, GatewayError> {
+        let value: Option<String> = self.conn.query_row(
+            "SELECT http_rate FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        Ok(value.and_then(|v| parse_http_rate(&v).ok()))
+    }
+
+    /// Set or clear [`Self::http_rate`] for an existing agent.
+    pub fn set_http_rate(
+        &self,
+        agent_id: &str,
+        rate: Option<(u32, u32)>,
+    ) -> Result<(), GatewayError> {
+        let changes = self.conn.execute(
+            "UPDATE agents SET http_rate = ?1 WHERE id = ?2",
+            params![rate.map(|(n, b)| format!("{n}/{b}")), agent_id],
+        )?;
+        if changes == 0 {
+            return Err(GatewayError::Config(format!(
+                "agent '{agent_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// The operator-set role of this agent, `None` when unset.
     pub fn role(&self, agent_id: &str) -> Result<Option<String>, GatewayError> {
         Ok(self.conn.query_row(
@@ -762,8 +799,31 @@ fn validate_role(role: &str) -> Result<&str, GatewayError> {
     Ok(role)
 }
 
+/// `<per minute>` or `<per minute>/<burst>`, each at least 1; a burst
+/// left out is 1.
+pub fn parse_http_rate(text: &str) -> Result<(u32, u32), String> {
+    let (n, b) = text.split_once('/').unwrap_or((text, "1"));
+    let parse = |v: &str| v.trim().parse::<u32>().ok().filter(|v| *v > 0);
+    match (parse(n), parse(b)) {
+        (Some(n), Some(b)) => Ok((n, b)),
+        _ => Err(format!(
+            "{text:?} is not <per minute> or <per minute>/<burst>, each at least 1"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_http_rate_is_per_minute_and_an_optional_burst() {
+        assert_eq!(super::parse_http_rate("60"), Ok((60, 1)));
+        assert_eq!(super::parse_http_rate("60/5"), Ok((60, 5)));
+        assert!(super::parse_http_rate("0").is_err());
+        assert!(super::parse_http_rate("60/").is_err());
+        assert!(super::parse_http_rate("fast").is_err());
+    }
+
     use super::*;
     use tempfile::TempDir;
 
