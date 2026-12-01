@@ -82,9 +82,16 @@ tagged.
 - The requests an egress sidecar turns away before asking its broker are
   counted by reason into one `sandbox_egress_unasked` row when the broker goes
   away (`unasked_refusals_are_counted_and_recorded_once_at_teardown`).
+- `wirken sessions redact <session> --reason <why>` redacts an agent's
+  session: what was said, what tools took and gave, and the paths of its
+  workspace changes, destroying the kept content and recorded pieces those
+  rows name (`redacting_an_agent_session_rewrites_what_was_said`). It runs at a
+  terminal and refuses inside an `exec`.
 
 ### Changed
 
+- `wirken proxy archive redact --session` rewrites `user_message` and
+  `assistant_message` content as well.
 - A rewind stops after the newest redaction head rather than take it, so the
   redaction stays on the record and the log still verifies
   (`a_rewind_keeps_a_redactions_head`).

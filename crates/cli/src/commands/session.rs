@@ -934,3 +934,46 @@ pub(crate) fn print_sources(rows: &[wirken_audit::StoredSessionEvent]) {
         );
     }
 }
+
+/// `wirken sessions redact`.
+pub fn redact(session_id: &str, reason: &str) -> Result<()> {
+    if std::env::var_os(wirken_agent::tool::EXEC_MARKER_ENV).is_some() {
+        anyhow::bail!(
+            "wirken sessions redact refuses to run inside a Wirken exec ({} is set); run it \
+             yourself, from a terminal",
+            wirken_agent::tool::EXEC_MARKER_ENV
+        );
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        anyhow::bail!("wirken sessions redact is run by the operator at a terminal");
+    }
+    if reason.trim().is_empty() {
+        anyhow::bail!("--reason is recorded on the chain and cannot be empty");
+    }
+    let cfg = config();
+    let session_id = composite_session_id(&cfg, session_id);
+    if super::proxy_archive::is_proxy_session(&session_id) {
+        anyhow::bail!(
+            "{session_id} is a proxy session; `wirken proxy archive redact --session` redacts it \
+             with its archived bodies"
+        );
+    }
+    if session_id.starts_with("gateway-") {
+        anyhow::bail!("{session_id} is a gateway lane, not an agent's session");
+    }
+    let log = super::open_signed_session_log(&cfg)?;
+    let rows = super::proxy::redact_rows_in(
+        &log,
+        &cfg.data_dir,
+        &session_id,
+        reason,
+        &super::local_operator(),
+    )?;
+    super::note_operator_command("sessions redact", &session_id, reason);
+    println!(
+        "  Session {session_id}: {rows} row{} rewritten, and the kept content they named \
+         destroyed. Each rewrite is recorded on the session's chain with the hash it had.",
+        if rows == 1 { "" } else { "s" }
+    );
+    Ok(())
+}

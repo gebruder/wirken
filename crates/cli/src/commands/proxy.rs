@@ -391,6 +391,10 @@ fn redacted_row(event: &wirken_audit::SessionEvent) -> Option<wirken_audit::Sess
         SessionEvent::ToolResult { .. } => {
             value["output"] = serde_json::json!(REDACTED);
         }
+        // What was said, on an agent's session.
+        SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. } => {
+            value["content"] = serde_json::json!(REDACTED);
+        }
         // The paths go; the hashes stay, as on a body's row, with the
         // content they name destroyed.
         SessionEvent::WorkspaceChanged { .. } => {
@@ -430,7 +434,7 @@ pub(crate) fn redact_rows(lane: &str, reason: &str) -> Result<usize> {
 
 /// [`redact_rows`] over `log`, destroying kept workspace content in
 /// `data_dir`'s history.
-fn redact_rows_in(
+pub(crate) fn redact_rows_in(
     log: &wirken_audit::SqliteSessionLog,
     data_dir: &std::path::Path,
     lane: &str,
@@ -632,6 +636,43 @@ pub fn token_list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On an agent's session, what the operator and the agent said goes
+    /// too, and the session still verifies.
+    #[test]
+    fn redacting_an_agent_session_rewrites_what_was_said() {
+        use wirken_audit::{SessionEvent, SessionLog as _, SessionVerifyResult};
+        let tmp = tempfile::tempdir().unwrap();
+        let log = wirken_audit::SqliteSessionLog::open_in_memory_with_signer(std::sync::Arc::new(
+            wirken_audit::AuditSigningKey::generate(),
+        ))
+        .unwrap();
+        let handle = log.handle_for(wirken_audit::SessionId::new("a/web/1".to_string()));
+        log.append(
+            &handle,
+            wirken_audit::TrustLevel::User,
+            SessionEvent::UserMessage {
+                content: "my account number is 1234".into(),
+                inbound_id: None,
+                adapter_id: None,
+                sender_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            redact_rows_in(&log, tmp.path(), "a/web/1", "asked", "op").unwrap(),
+            1
+        );
+        let rows = log.get_since(&handle, 0).unwrap();
+        assert!(rows.iter().any(|r| matches!(
+            &r.event,
+            SessionEvent::UserMessage { content, .. } if content == "[redacted]"
+        )));
+        assert!(matches!(
+            log.verify(&handle).unwrap(),
+            SessionVerifyResult::Ok { .. }
+        ));
+    }
 
     /// Redacting a recorded run's lane destroys each recorded piece. The
     /// row stays as it is: it holds a hash, not content.

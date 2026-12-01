@@ -411,9 +411,9 @@ of its own. Each key is in `workspace_history_keys.db`, wrapped under the
 vault entry `workspace-history-key`, which `wirken run` makes on first use.
 Reading kept content takes the vault and both: back them up together. With
 the vault locked at start nothing is kept, and the gateway logs that it is
-not. Redacting a `workspace_changed` row destroys the keys of the content it
-names and removes their files
-([proxy-archive.md](proxy-archive.md#redacting-a-session)).
+not. `wirken sessions redact <session> --reason <why>` rewrites the
+session's rows and destroys the keys of the content its `workspace_changed`
+rows name, removing their files ([audit-cli.md](audit-cli.md#redaction)).
 
 What is not kept: a change made by anything other than `write_file` and
 `exec` (an image `generate_image` saves, the operator's own edits), a change

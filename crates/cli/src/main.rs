@@ -495,6 +495,17 @@ enum SessionCommands {
         /// Session ID
         id: String,
     },
+    /// Redact an agent's session: rewrite every row that holds what was
+    /// said or what a tool took or gave, and destroy the kept workspace
+    /// content those rows name. Run by the operator at a terminal;
+    /// refuses inside a Wirken `exec`.
+    Redact {
+        /// Session ID, as `wirken sessions list` prints it.
+        id: String,
+        /// Why, recorded on the chain.
+        #[arg(long)]
+        reason: String,
+    },
     /// Reproducibly verify a session log: chain integrity, LLM
     /// input hashes, and deterministic tool re-execution.
     Verify {
@@ -2072,6 +2083,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
         Commands::Sessions(SessionCommands::Search { .. }) => ("sessions", "search"),
         Commands::Sessions(SessionCommands::Export { .. }) => ("sessions", "export"),
         Commands::Sessions(SessionCommands::Verify { .. }) => ("sessions", "verify"),
+        Commands::Sessions(SessionCommands::Redact { .. }) => ("sessions", "redact"),
         _ => return None,
     };
     Some(change)
@@ -2303,6 +2315,7 @@ async fn main() -> Result<()> {
                 commands::session::list(channel, parent).await
             }
             SessionCommands::Close { id } => commands::session::close(&id).await,
+            SessionCommands::Redact { id, reason } => commands::session::redact(&id, &reason),
             SessionCommands::Verify {
                 id,
                 strict,

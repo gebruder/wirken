@@ -113,6 +113,11 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
         &["sessions", "export", "default", "--format", "atif"],
     ),
     ("sessions", "verify", &["sessions", "verify", "default"]),
+    (
+        "sessions",
+        "redact",
+        &["sessions", "redact", "default", "--reason", "r"],
+    ),
     ("proxy", "recording", &["proxy", "recording", "proxy-t"]),
     ("skills", "install", &["skills", "install", "/nonexistent"]),
     (

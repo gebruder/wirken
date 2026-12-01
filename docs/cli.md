@@ -18,8 +18,8 @@ every `credentials` subcommand but `list` and `show`; `vault reset` and
 redact`, and `proxy identity grant-set set` and `remove`, `map` and `unmap`;
 `setup`; `import`. Other reads run, and so does `sessions close`,
 which only takes authority away. `sessions search`, `sessions export` and
-`sessions verify` are reads and are refused all the same, as is `proxy
-recording`: inside an `exec`
+`sessions verify` are reads and are refused all the same, as are `proxy
+recording` and `sessions redact`: inside an `exec`
 they would read sessions, and an archive's bodies, to the agent that ran
 them.
 
@@ -586,6 +586,7 @@ Flags, exit codes, JSON schema and what each verification proves:
 ```bash
 wirken sessions list [--channel C] [--parent SESSION_ID]
 wirken sessions close <SESSION-ID>
+wirken sessions redact <SESSION-ID> --reason <WHY>
 wirken sessions verify <SESSION-ID> [--strict] [--with-parent] [--with-children] [--skip-archive]
 wirken sessions export <SESSION-ID> --format atif [--output FILE] [--skip-archive]
 wirken sessions search <TEXT> [--agent A] [--token T] [--channel C] [--tool T] [--session ID]

@@ -291,7 +291,14 @@ it is unusable with it.
 `SqliteSessionLog::redact` is the sanctioned form, and `wirken proxy archive
 redact --session` uses it for the rows of a proxy session that hold a tool
 call's arguments and output
-([proxy-archive.md](proxy-archive.md#redacting-a-session)). It replaces the row,
+([proxy-archive.md](proxy-archive.md#redacting-a-session)). `wirken sessions
+redact <session> --reason <why>` uses it for an agent's session: the content
+of each `user_message` and `assistant_message`, a tool call's arguments and
+output, and the paths of each `workspace_changed` row become `[redacted]`,
+and before a row is rewritten the kept content it names, workspace files and
+recorded pieces, is destroyed. It runs at a terminal, refuses inside a Wirken
+`exec`, refuses a proxy session or a `gateway-` lane, and is one
+`operator_command` row. It replaces the row,
 re-hashes to the end of the session, and mints a head with
 `reason: redaction` over the rewritten range. That head carries the
 superseded head's `current_chain_hash` and `signature`:
