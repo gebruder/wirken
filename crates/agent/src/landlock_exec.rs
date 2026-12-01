@@ -15,14 +15,6 @@ use std::sync::{Arc, OnceLock};
 
 use wirken_sandbox::confine::{Prepared, Rules};
 
-/// The system's directories, read and execute.
-const SYSTEM: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt",
-];
-
-/// Devices a shell reads.
-const READ_DEVICES: &[&str] = &["/dev/zero", "/dev/random", "/dev/urandom"];
-
 /// Whether this kernel lets an unprivileged process make a user and a
 /// network namespace, asked once.
 pub fn namespaces() -> bool {
@@ -81,11 +73,7 @@ impl Confined {
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
         let rules = Rules {
-            read_exec: SYSTEM
-                .iter()
-                .chain(READ_DEVICES)
-                .map(PathBuf::from)
-                .collect(),
+            read_exec: wirken_sandbox::confine::system(),
             read_write: vec![
                 workspace.clone(),
                 tmp.path().to_path_buf(),

@@ -279,6 +279,76 @@ pub fn remove_cgroup(path: &Path) {
     let _ = std::fs::remove_dir(path);
 }
 
+/// The system's directories, read and execute.
+pub const SYSTEM: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt",
+];
+
+/// Devices a process reads.
+pub const READ_DEVICES: &[&str] = &["/dev/zero", "/dev/random", "/dev/urandom"];
+
+/// [`SYSTEM`] and [`READ_DEVICES`].
+pub fn system() -> Vec<PathBuf> {
+    SYSTEM
+        .iter()
+        .chain(READ_DEVICES)
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The files a name lookup reads, where `/etc` links them outside the
+/// system's directories, as `/etc/resolv.conf` is under
+/// systemd-resolved. Landlock checks the file a link resolves to.
+pub fn resolver_files() -> Vec<PathBuf> {
+    [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/localtime",
+    ]
+    .iter()
+    .filter_map(|p| Path::new(p).canonicalize().ok())
+    .filter(|p| !SYSTEM.iter().any(|s| p.starts_with(s)))
+    .collect()
+}
+
+/// The paths that grant everything beneath `root` but `excluded`: `root`
+/// itself when nothing excluded is beneath it, else each entry of it,
+/// taken the same way. A symbolic link that resolves to an excluded
+/// path, or to a directory holding one, is left out, since a rule
+/// follows the link. Paths are compared as given; pass them
+/// canonical. What is created beneath an entry left out later is not
+/// covered.
+pub fn beneath_except(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let touches = |p: &Path| {
+        excluded
+            .iter()
+            .any(|e| e.starts_with(p) || p.starts_with(e))
+    };
+    if excluded.iter().any(|e| root.starts_with(e)) {
+        return Vec::new();
+    }
+    if !touches(root) {
+        return vec![root.to_path_buf()];
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            match path.canonicalize() {
+                Ok(target) if !touches(&target) => out.push(path),
+                _ => {}
+            }
+            continue;
+        }
+        out.extend(beneath_except(&path, excluded));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +398,29 @@ mod tests {
         assert!(text.contains("write=1"), "{text}");
         assert!(text.contains("net=1"), "{text}");
         assert!(!outside.join("new").exists());
+    }
+
+    /// Everything beneath a root is granted but the excluded paths, and
+    /// a link to one of them is not followed into it.
+    #[test]
+    fn beneath_except_leaves_out_the_excluded_and_links_to_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/keys")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/keys/k"), "k").unwrap();
+        std::fs::write(root.join("a/open"), "o").unwrap();
+        std::fs::write(root.join("vault.db"), "v").unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("link-a")).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), root.join("link-b")).unwrap();
+        let excluded = [root.join("a/keys"), root.join("vault.db")];
+        let mut got = beneath_except(&root, &excluded);
+        got.sort();
+        assert_eq!(
+            got,
+            [root.join("a/open"), root.join("b"), root.join("link-b")]
+        );
+        assert_eq!(beneath_except(&root.join("b"), &excluded), [root.join("b")]);
+        assert!(beneath_except(&root.join("a/keys"), &excluded).is_empty());
     }
 }

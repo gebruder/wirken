@@ -141,22 +141,7 @@ impl Floor {
         #[cfg(target_os = "linux")]
         {
             std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-            let mut read_exec: Vec<std::path::PathBuf> = [
-                "/usr",
-                "/bin",
-                "/sbin",
-                "/lib",
-                "/lib32",
-                "/lib64",
-                "/etc",
-                "/opt",
-                "/dev/zero",
-                "/dev/random",
-                "/dev/urandom",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect();
+            let mut read_exec = wirken_sandbox::confine::system();
             if let Some(installed) = installed_tree(command, path_var) {
                 read_exec.push(installed);
             }
