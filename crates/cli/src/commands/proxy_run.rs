@@ -140,6 +140,9 @@ pub struct RunPlan {
     /// The instruction files found at start, as recorded.
     pub instructions: Vec<wirken_audit::InstructionFile>,
     pub instructions_signed: bool,
+    /// Whether the workspace is walked at start and end with what it
+    /// replaced kept, and what that covers or why not.
+    pub workspace_kept: (bool, String),
     pub command: Vec<String>,
     /// Where the host's listener answers.
     pub listener: SocketAddr,
@@ -313,6 +316,7 @@ pub fn plan(
         egress_ask: request.egress_ask,
         instructions,
         instructions_signed: request.require_signed_instructions,
+        workspace_kept: (false, "the run has no --workspace".to_string()),
         command: request.command.clone(),
         listener: listener_address(config)?,
     })
@@ -717,6 +721,46 @@ impl EgressDecider for RunEgress {
     }
 }
 
+/// The row for what a run changed in its workspace: the walk at its end
+/// against the one at its start.
+async fn workspace_row(
+    workspace: &Path,
+    history: &Arc<wirken_agent::workspace_history::WorkspaceHistory>,
+    baseline: std::result::Result<wirken_agent::workspace_history::Snapshot, String>,
+) -> SessionEvent {
+    let unobserved = |reason: String| SessionEvent::WorkspaceUnobserved {
+        agent_id: RUN_AGENT.to_string(),
+        tool: "proxy_run".to_string(),
+        reason,
+    };
+    let before = match baseline {
+        Ok(before) => before,
+        Err(e) => return unobserved(format!("the walk at start did not finish: {e}")),
+    };
+    let (ws, h) = (workspace.to_path_buf(), history.clone());
+    let after = tokio::task::spawn_blocking(move || {
+        h.snapshot(&ws, &wirken_agent::workspace_history::Limits::default())
+    })
+    .await;
+    match after {
+        Ok(Ok(after)) => {
+            let diff = wirken_agent::workspace_history::diff(&before, &after);
+            SessionEvent::WorkspaceChanged {
+                agent_id: RUN_AGENT.to_string(),
+                tool: "proxy_run".to_string(),
+                changes: diff.changes,
+                excluded: wirken_agent::workspace_history::EXCLUDED
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
+                unobserved: diff.unobserved,
+            }
+        }
+        Ok(Err(e)) => unobserved(format!("the walk at the end did not finish: {e}")),
+        Err(e) => unobserved(format!("the walk at the end did not finish: {e}")),
+    }
+}
+
 /// Whether process `pid` is alive on this host.
 fn alive(pid: u32) -> bool {
     #[cfg(unix)]
@@ -928,7 +972,7 @@ fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationS
             false,
             "commands the client runs inside its container are not recorded",
         ),
-        source("rollback", false, "a run's workspace is not kept"),
+        source("rollback", plan.workspace_kept.0, &plan.workspace_kept.1),
         source("landlock", false, "this build has no Landlock confinement"),
     ]
 }
@@ -1004,7 +1048,7 @@ pub async fn run(request: RunRequest) -> Result<i32> {
             .create(&home)
             .with_context(|| format!("the client's home {}", home.display()))?;
     }
-    let plan = plan(&request, &data_dir, &config, &home)?;
+    let mut plan = plan(&request, &data_dir, &config, &home)?;
     let image = docker.inspect_image(&plan.image).await.map_err(|_| {
         anyhow::anyhow!(
             "image {} is not on this host, and a run does not pull; run docker pull {}",
@@ -1036,6 +1080,57 @@ pub async fn run(request: RunRequest) -> Result<i32> {
     } else {
         None
     };
+
+    // The workspace is walked before the client starts and after it
+    // ends, keeping what it had, so what the run changed is a row and
+    // can be put back. The history key is in the vault.
+    let workspace = plan
+        .binds
+        .iter()
+        .find(|b| b.target == WORKSPACE_TARGET)
+        .map(|b| b.source.clone());
+    let kept_history = match (&workspace, &recording) {
+        (None, _) => None,
+        (Some(_), Some(r)) => Some(r.history.clone()),
+        (Some(_), None) => {
+            let opened = super::cached_vault_passphrase()
+                .map_err(|e| e.to_string())
+                .and_then(|passphrase| {
+                    let keychain = wirken_vault::probe_keychain(&data_dir, move || passphrase);
+                    wirken_vault::CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|vault| super::rollback::open_history(&vault, &data_dir));
+            match opened {
+                Ok(history) => Some(Arc::new(history)),
+                Err(e) => {
+                    plan.workspace_kept = (false, format!("the history did not open: {e}"));
+                    None
+                }
+            }
+        }
+    };
+    let baseline = match (&workspace, &kept_history) {
+        (Some(ws), Some(history)) => {
+            let (ws, history) = (ws.clone(), history.clone());
+            let walked = tokio::task::spawn_blocking(move || {
+                history.snapshot(&ws, &wirken_agent::workspace_history::Limits::default())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            plan.workspace_kept = match &walked {
+                Ok(_) => (
+                    true,
+                    "walked at start and end; what the run replaced is kept".to_string(),
+                ),
+                Err(e) => (false, format!("the walk at start did not finish: {e}")),
+            };
+            Some(walked)
+        }
+        _ => None,
+    };
+    let plan = plan;
 
     let mut grant = request.grant.clone();
     grant.name = format!("run-{}", random_id());
@@ -1070,6 +1165,18 @@ pub async fn run(request: RunRequest) -> Result<i32> {
         Ok((id, ended)) => (id.clone(), Some(ended)),
         Err((id, _)) => (id.clone(), None),
     };
+    if container_id.is_some()
+        && let (Some(ws), Some(history), Some(baseline)) = (&workspace, &kept_history, baseline)
+    {
+        let row = workspace_row(ws, history, baseline).await;
+        if let Err(e) = log.append(
+            &log.handle_for(SessionId::new(lane.clone())),
+            TrustLevel::System,
+            row,
+        ) {
+            tracing::error!("proxy run: what the run changed was not recorded: {e}");
+        }
+    }
     if let Some(container_id) = container_id {
         let ended_row = SessionEvent::ProxyRunEnded {
             token_id: token.id.clone(),
@@ -1500,6 +1607,43 @@ mod tests {
         }
         let data = tmp.path().join("data");
         (tmp, data)
+    }
+
+    /// What a run changed in its workspace is one row against the walk
+    /// at its start, with what it replaced kept; a start that was not
+    /// walked is said so.
+    #[tokio::test]
+    async fn a_runs_workspace_changes_are_one_row_against_its_start() {
+        use wirken_agent::workspace_history::{Limits, WorkspaceHistory, sha256_hex};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.rs"), "fn main() {}").unwrap();
+        let history = Arc::new(
+            WorkspaceHistory::open(
+                &tmp.path().join("data"),
+                zeroize::Zeroizing::new(vec![8; 32]),
+            )
+            .unwrap(),
+        );
+        let baseline = history
+            .snapshot(&ws, &Limits::default())
+            .map_err(|e| e.to_string());
+        std::fs::write(ws.join("main.rs"), "fn main() { todo!() }").unwrap();
+        match workspace_row(&ws, &history, baseline).await {
+            SessionEvent::WorkspaceChanged { tool, changes, .. } => {
+                assert_eq!(tool, "proxy_run");
+                assert_eq!(changes.len(), 1);
+                let before = changes[0].before.as_ref().unwrap();
+                assert_eq!(before.0, sha256_hex(b"fn main() {}"));
+                assert!(history.read(&before.0).unwrap().is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            workspace_row(&ws, &history, Err("no".into())).await,
+            SessionEvent::WorkspaceUnobserved { .. }
+        ));
     }
 
     /// An instruction file's hash is recorded at start. Under

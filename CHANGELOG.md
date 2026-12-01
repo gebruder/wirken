@@ -87,6 +87,10 @@ tagged.
   workspace changes, destroying the kept content and recorded pieces those
   rows name (`redacting_an_agent_session_rewrites_what_was_said`). It runs at a
   terminal and refuses inside an `exec`.
+- `generate_image` keeps the image it replaces and names it on the chain
+  (`generate_image_keeps_what_it_replaces`). `wirken proxy run --workspace`
+  walks the workspace at start and end and records what the run changed, with
+  what it replaced kept (`a_runs_workspace_changes_are_one_row_against_its_start`).
 
 ### Changed
 

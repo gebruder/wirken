@@ -69,6 +69,17 @@ egress: rootless Docker, Podman and Windows are refused. The image must be
 on the host; a run does not pull. The relay and the sidecar run the static
 `wirken` binary, `sandbox.json`'s `sidecar_binary` where it is set.
 
+## What the run changed
+
+With `--workspace`, the run walks the workspace before the client starts and
+again after it ends, as an agent's `exec` is walked
+([permissions-and-identity.md](permissions-and-identity.md#rolling-back-what-an-agent-wrote)):
+the content each changed file had at the start is kept, encrypted under a key
+of its own, and one `workspace_changed` row names every change. The history
+key is in the vault, which is opened at the start of the run; a run whose
+vault does not open runs anyway, and its `observation_sources` row says the
+workspace is not kept. The same limits and left-out directories apply.
+
 ## Asking for a host
 
 With `--egress-ask`, a request to a host `--egress` does not name is not
@@ -278,6 +289,7 @@ On the run token's lane, `proxy-<token id>`:
 | `observation_sources` | First: what the chain can see of the run and what it cannot, each recorder live or not, with why. |
 | `proxy_run_started` | The container is created, before it starts: the image and its id and registry digest, the runtime, the command, the mounts, the egress hosts, whether `--egress-ask` and `--record` are set, the instruction files with their hashes, and the limits. |
 | `sandbox_egress_verdict` | Each request to the sidecar, allowed or refused, with the token as its sender and `proxy-run` as its agent. |
+| `workspace_changed` | With `--workspace`, after the container ends: each file the run created, changed or removed, with its hash before and after; or `workspace_unobserved` with why it could not be walked. |
 | `proxy_run_terminal_chunk` | With `--record`, each piece of the recording as it is kept: its index, hash, size and how many secrets it had removed. |
 | `proxy_run_ended` | The container exited, with its exit code, or was stopped because the run was. |
 
@@ -321,4 +333,6 @@ removed.
   client sends inside the tunnel is not seen
   ([egress.md](egress.md#sandbox-egress)).
 - Files the client writes to the workspace or its home are owned by the
-  operator's uid on the host.
+  operator's uid on the host. Its home is not walked, and no command puts a
+  run's workspace back: the rows name what changed and the history holds what
+  it replaced.

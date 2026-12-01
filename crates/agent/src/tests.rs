@@ -1221,6 +1221,82 @@ async fn write_file_and_exec_keep_what_they_replace_and_name_it_on_the_chain() {
     }
 }
 
+/// An image `generate_image` saves over an earlier one keeps what it
+/// replaces and is named on the chain like a `write_file`.
+#[tokio::test]
+async fn generate_image_keeps_what_it_replaces() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wirken_audit::{SessionEvent, SessionId};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 16384];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({"data": [{"b64_json":
+                base64::engine::general_purpose::STANDARD.encode(b"new image")}]})
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("generated_images")).unwrap();
+    std::fs::write(ws.join("generated_images/cat.png"), b"old image").unwrap();
+    let tools = ToolRegistry::new(
+        ws.clone(),
+        ToolConfig {
+            api_key: Some("k".into()),
+            provider: Some("custom".into()),
+            base_url: Some(base_url),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let history = Arc::new(
+        crate::workspace_history::WorkspaceHistory::open(
+            &tmp.path().join("data"),
+            zeroize::Zeroizing::new(vec![2; 32]),
+        )
+        .unwrap(),
+    );
+    tools.set_workspace_history(history.clone());
+    let log = test_session_log();
+    let handle = log.handle_for(SessionId::new("a/web/1"));
+    tools.set_http_audit(crate::http_tool::HttpAuditCtx {
+        log: log.clone(),
+        handle: handle.clone(),
+        agent_id: "a".into(),
+    });
+    let result = tools
+        .execute("generate_image", r#"{"prompt":"a cat","filename":"cat"}"#)
+        .await
+        .unwrap();
+    assert!(result.success, "{}", result.output);
+    let changes = log
+        .get_since(&handle, 0)
+        .unwrap()
+        .into_iter()
+        .find_map(|r| match r.event {
+            SessionEvent::WorkspaceChanged { tool, changes, .. } if tool == "generate_image" => {
+                Some(changes)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(changes[0].path, "generated_images/cat.png");
+    let before = changes[0].before.as_ref().unwrap();
+    assert_eq!(history.read(&before.0).unwrap().unwrap(), b"old image");
+}
+
 /// With no history set, `write_file` and `exec` keep nothing and write
 /// no change rows.
 #[cfg(unix)]

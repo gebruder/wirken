@@ -527,6 +527,42 @@ impl ToolRegistry {
         Some((history, audit))
     }
 
+    /// Record one file a tool wrote: what it replaced and what is there
+    /// now.
+    fn record_write(
+        audit: &crate::http_tool::HttpAuditCtx,
+        tool: &str,
+        path: &str,
+        replaced: Replaced,
+        content: &[u8],
+    ) {
+        let path = crate::workspace_history::row_path(path).unwrap_or_else(|| path.to_string());
+        let after = Some(wirken_audit::HashHex(crate::workspace_history::sha256_hex(
+            content,
+        )));
+        let (changes, unobserved) = match replaced {
+            Replaced::Content(before) => (
+                vec![wirken_audit::WorkspaceChange {
+                    path,
+                    before: before.map(wirken_audit::HashHex),
+                    after,
+                }],
+                Vec::new(),
+            ),
+            Replaced::Unkept => (Vec::new(), vec![path]),
+        };
+        Self::record_workspace(
+            audit,
+            wirken_audit::SessionEvent::WorkspaceChanged {
+                agent_id: audit.agent_id.clone(),
+                tool: tool.to_string(),
+                changes,
+                excluded: Vec::new(),
+                unobserved,
+            },
+        );
+    }
+
     /// Record what a call changed in the workspace. A row that cannot
     /// be written is logged: the change has already happened.
     fn record_workspace(audit: &crate::http_tool::HttpAuditCtx, event: wirken_audit::SessionEvent) {
@@ -1085,31 +1121,12 @@ impl ToolRegistry {
 
         let result = result.map(|written| {
             if let (Some((replaced, content)), Some((_, audit))) = (written, &history) {
-                let path = crate::workspace_history::row_path(&path_for_err)
-                    .unwrap_or_else(|| path_for_err.clone());
-                let after = Some(wirken_audit::HashHex(crate::workspace_history::sha256_hex(
-                    content.as_bytes(),
-                )));
-                let (changes, unobserved) = match replaced {
-                    Replaced::Content(before) => (
-                        vec![wirken_audit::WorkspaceChange {
-                            path,
-                            before: before.map(wirken_audit::HashHex),
-                            after,
-                        }],
-                        Vec::new(),
-                    ),
-                    Replaced::Unkept => (Vec::new(), vec![path]),
-                };
-                Self::record_workspace(
+                Self::record_write(
                     audit,
-                    wirken_audit::SessionEvent::WorkspaceChanged {
-                        agent_id: audit.agent_id.clone(),
-                        tool: "write_file".into(),
-                        changes,
-                        excluded: Vec::new(),
-                        unobserved,
-                    },
+                    "write_file",
+                    &path_for_err,
+                    replaced,
+                    content.as_bytes(),
                 );
             }
         });
@@ -1424,16 +1441,39 @@ impl ToolRegistry {
         let dir = self.workspace_dir.clone();
         let filename_for_err = filename.clone();
         let bytes_len = image_bytes.len();
-        let write_result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            dir.create_dir_all("generated_images")?;
-            let images_dir = dir.open_dir("generated_images")?;
-            let leaf = format!("{filename}.png");
-            images_dir.write(&leaf, &image_bytes)
-        })
-        .await
-        .map_err(|e| AgentError::Tool(format!("generate_image join: {e}")))?;
-        write_result
+        let history = self.history_ctx();
+        let keeps = history.as_ref().map(|(h, _)| h.clone());
+        let write_result =
+            tokio::task::spawn_blocking(move || -> std::io::Result<(Option<Replaced>, Vec<u8>)> {
+                dir.create_dir_all("generated_images")?;
+                let leaf = format!("{filename}.png");
+                // What the image replaces is kept first, as for
+                // `write_file`.
+                let replaced = match &keeps {
+                    Some(history) => Some(keep_replaced(
+                        history,
+                        &dir,
+                        &format!("generated_images/{leaf}"),
+                    )?),
+                    None => None,
+                };
+                let images_dir = dir.open_dir("generated_images")?;
+                images_dir.write(&leaf, &image_bytes)?;
+                Ok((replaced, image_bytes))
+            })
+            .await
+            .map_err(|e| AgentError::Tool(format!("generate_image join: {e}")))?;
+        let (replaced, image_bytes) = write_result
             .map_err(|e| AgentError::Tool(format!("write image {filename_for_err}: {e}")))?;
+        if let (Some(replaced), Some((_, audit))) = (replaced, &history) {
+            Self::record_write(
+                audit,
+                "generate_image",
+                &format!("generated_images/{filename_for_err}.png"),
+                replaced,
+                &image_bytes,
+            );
+        }
 
         let file_path = self
             .workspace
