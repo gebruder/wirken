@@ -165,6 +165,7 @@ async fn search_session(
                 let found_in = match body.kind {
                     BodyKind::Request => "request_body",
                     BodyKind::Response => "response_body",
+                    BodyKind::Recording => "recording",
                 };
                 report
                     .hits

@@ -886,6 +886,9 @@ fn extract_identity_for_sentinel(
         // A sequence range and a signature; none of the three.
         SessionEvent::ChainHead { .. } => (None, None, None),
         SessionEvent::LaneHeadRecorded { .. } => (None, None, None),
+        SessionEvent::ProxyRunRecordingArchived { token_id, .. } => {
+            (None, Some(proxy_token_actor(token_id)), None)
+        }
         SessionEvent::SandboxEgressUnasked {
             adapter_id,
             sender_id,
@@ -1189,6 +1192,14 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "sandbox_egress_unasked agent={agent_id} refused={}",
             refused.values().sum::<u64>()
+        ),
+        SessionEvent::ProxyRunRecordingArchived {
+            token_id,
+            archived,
+            failed,
+        } => format!(
+            "proxy_run_recording_archived token={token_id} archived={} failed={failed}",
+            archived.len()
         ),
         SessionEvent::LaneHeadRecorded { lane, head_seq, .. } => {
             format!("lane_head_recorded lane={lane} seq={head_seq}")

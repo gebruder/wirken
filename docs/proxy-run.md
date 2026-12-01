@@ -147,8 +147,13 @@ wirken sessions verify proxy-<token id>
 `wirken proxy recording` writes the recording to stdout. `sessions verify`
 checks each piece against its row: present, decrypting and hashing to it.
 `wirken proxy archive redact --session proxy-<token id>` destroys every piece.
-Both read commands refuse inside a Wirken `exec`. The recording is not
-uploaded to the archive bucket.
+Both read commands refuse inside a Wirken `exec`. With an `archive` in
+`proxy.json`, each piece is also written to the bucket when the run ends,
+under Object Lock and encrypted under a key of its own as a body is
+([proxy-archive.md](proxy-archive.md#write-once-archive)), under
+`<prefix>recording/<sha256>`, and one `proxy_run_recording_archived` row names
+those written and counts those that failed. `sessions verify` checks them in
+the bucket, and a redaction destroys their keys as it does a body's.
 
 ## The client's home
 

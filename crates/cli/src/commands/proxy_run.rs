@@ -981,6 +981,8 @@ fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationS
 pub struct Recording {
     history: Arc<wirken_agent::workspace_history::WorkspaceHistory>,
     leak: Arc<wirken_gateway::leak::LeakMatcher>,
+    /// The archive bucket, when `proxy.json` configures one.
+    archive: Option<Arc<super::proxy_archive::Archive>>,
 }
 
 /// How the client's container ended.
@@ -1073,9 +1075,17 @@ pub async fn run(request: RunRequest) -> Result<i32> {
                 .secrets_for_matching()
                 .context("--record: read the vault's secrets")?,
         );
+        let archive = match &config.archive {
+            Some(archive) => Some(Arc::new(
+                super::proxy_archive::Archive::open(archive, &vault, &data_dir)
+                    .map_err(|e| anyhow::anyhow!("--record: the archive: {e}"))?,
+            )),
+            None => None,
+        };
         Some(Recording {
             history: Arc::new(history),
             leak: Arc::new(leak),
+            archive,
         })
     } else {
         None
@@ -1445,6 +1455,8 @@ async fn attached(
         container,
         None::<bollard::query_parameters::WaitContainerOptions>,
     );
+    let archive = recording.as_ref().and_then(|r| r.archive.clone());
+    let kept_in = recording.as_ref().map(|r| r.history.clone());
     let mut recorder = recording.map(|r| {
         super::proxy_record::Recorder::new(
             r.history,
@@ -1495,8 +1507,23 @@ async fn attached(
         }
     };
     drop(raw);
-    if let Some(why) = recorder.and_then(super::proxy_record::Recorder::finish) {
-        eprintln!("  The recording stopped before the run ended: {why}");
+    if let Some(recorder) = recorder {
+        let (failed, pieces) = recorder.finish();
+        if let Some(why) = failed {
+            eprintln!("  The recording stopped before the run ended: {why}");
+        }
+        if let (Some(archive), Some(history)) = (&archive, &kept_in) {
+            let row =
+                super::proxy_record::archive_pieces(archive.as_ref(), history, &pieces, token_id)
+                    .await;
+            if let Err(e) = log.append(
+                &log.handle_for(SessionId::new(lane.to_string())),
+                TrustLevel::System,
+                row,
+            ) {
+                eprintln!("  The recording's archive row was not written: {e}");
+            }
+        }
     }
     if stopped {
         let _ = docker

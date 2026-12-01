@@ -91,6 +91,10 @@ tagged.
   (`generate_image_keeps_what_it_replaces`). `wirken proxy run --workspace`
   walks the workspace at start and end and records what the run changed, with
   what it replaced kept (`a_runs_workspace_changes_are_one_row_against_its_start`).
+- With an archive configured, a recorded `proxy run` writes each piece to the
+  bucket under a key of its own when it ends, named by a
+  `proxy_run_recording_archived` row; verify and redaction cover them
+  (`a_recordings_pieces_go_to_the_archive`).
 
 ### Changed
 

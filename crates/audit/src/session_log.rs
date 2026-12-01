@@ -2734,6 +2734,14 @@ pub enum SessionEvent {
         /// Stored secrets replaced in this piece.
         redactions: u64,
     },
+    /// The pieces of a recorded `wirken proxy run` written to the
+    /// archive bucket when the run ended, each encrypted under a key of
+    /// its own, by hash, and how many could not be.
+    ProxyRunRecordingArchived {
+        token_id: String,
+        archived: Vec<HashHex>,
+        failed: u64,
+    },
     /// The container of a `wirken proxy run` exited, or was stopped
     /// because the run was. Its token is revoked after this row. On
     /// the run token's lane.

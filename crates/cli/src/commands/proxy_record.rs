@@ -50,6 +50,8 @@ pub struct Recorder {
     piece: Vec<u8>,
     index: u64,
     redactions: u64,
+    /// The hash of each piece kept, in order.
+    kept: Vec<String>,
     /// Why recording stopped, when it did.
     failed: Option<String>,
 }
@@ -135,6 +137,7 @@ impl Recorder {
             piece,
             index: 0,
             redactions: 0,
+            kept: Vec::new(),
             failed: None,
         }
     }
@@ -184,6 +187,7 @@ impl Recorder {
         }
         let kept = self.history.keep(&self.piece).map_err(|e| e.to_string());
         let recorded = kept.and_then(|(sha256, _)| {
+            self.kept.push(sha256.clone());
             self.log
                 .append(
                     &self.log.handle_for(SessionId::new(self.lane.clone())),
@@ -209,12 +213,12 @@ impl Recorder {
     }
 
     /// Write what is held back and keep the last piece. Returns why
-    /// recording stopped early, when it did.
-    pub fn finish(mut self) -> Option<String> {
+    /// recording stopped early, when it did, and each piece's hash.
+    pub fn finish(mut self) -> (Option<String>, Vec<String>) {
         self.push(true, &[], true);
         self.push(false, &[], true);
         self.close_piece();
-        self.failed
+        (self.failed, self.kept)
     }
 }
 
@@ -242,6 +246,40 @@ pub fn read_back(
         }
     }
     Ok(out)
+}
+
+#[cfg(unix)]
+/// Write each kept piece to the archive bucket under a key of its own,
+/// and the row naming those written.
+pub async fn archive_pieces(
+    archive: &dyn super::proxy_server::BodySink,
+    history: &WorkspaceHistory,
+    pieces: &[String],
+    token_id: &str,
+) -> SessionEvent {
+    use super::proxy_server::BodyKind;
+    let mut archived = Vec::new();
+    let mut failed = 0;
+    for sha256 in pieces {
+        let put = match history.read(sha256) {
+            Ok(Some(piece)) => archive.put(BodyKind::Recording, sha256, &piece).await,
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match put {
+            Ok(true) => archived.push(wirken_audit::HashHex(sha256.clone())),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("proxy run: piece {sha256} not archived: {e}");
+                failed += 1;
+            }
+        }
+    }
+    SessionEvent::ProxyRunRecordingArchived {
+        token_id: token_id.to_string(),
+        archived,
+        failed,
+    }
 }
 
 /// `wirken proxy recording <lane>`.
@@ -344,7 +382,9 @@ mod tests {
         r.output(b"cret-value done\r\n");
         r.input(b"ls\r");
         r.output("caf\u{e9} sk-very-secret-value".as_bytes());
-        assert_eq!(r.finish(), None);
+        let (failed, pieces) = r.finish();
+        assert_eq!(failed, None);
+        assert_eq!(pieces.len(), 1);
 
         let rows = log
             .get_since(&log.handle_for(SessionId::new("proxy-t".to_string())), 0)
@@ -362,6 +402,65 @@ mod tests {
         let checked = check(&history, &rows);
         assert_eq!((checked.pieces, checked.redacted), (1, 0));
         assert!(checked.broken.is_empty());
+    }
+
+    /// Takes every piece but the one it is told is redacted, and fails
+    /// one it is told to.
+    struct Bucket {
+        redacted: String,
+        fails: String,
+        kept: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::proxy_server::BodySink for Bucket {
+        async fn put(
+            &self,
+            kind: super::super::proxy_server::BodyKind,
+            sha256: &str,
+            body: &[u8],
+        ) -> Result<bool, String> {
+            assert_eq!(kind.as_str(), "recording");
+            if sha256 == self.fails {
+                return Err("the bucket is unreachable".into());
+            }
+            if sha256 == self.redacted {
+                return Ok(false);
+            }
+            self.kept
+                .lock()
+                .unwrap()
+                .push((sha256.into(), body.to_vec()));
+            Ok(true)
+        }
+    }
+
+    /// Each piece goes to the bucket as kept; the row names those that
+    /// went and counts those that failed.
+    #[tokio::test]
+    async fn a_recordings_pieces_go_to_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history =
+            WorkspaceHistory::open(tmp.path(), zeroize::Zeroizing::new(vec![4; 32])).unwrap();
+        let shas: Vec<String> = [&b"one"[..], b"two", b"three"]
+            .iter()
+            .map(|p| history.keep(p).unwrap().0)
+            .collect();
+        let bucket = Bucket {
+            redacted: shas[1].clone(),
+            fails: shas[2].clone(),
+            kept: Default::default(),
+        };
+        let row = archive_pieces(&bucket, &history, &shas, "t").await;
+        let SessionEvent::ProxyRunRecordingArchived {
+            archived, failed, ..
+        } = row
+        else {
+            panic!("{row:?}");
+        };
+        assert_eq!(archived, [wirken_audit::HashHex(shas[0].clone())]);
+        assert_eq!(failed, 1);
+        assert_eq!(bucket.kept.lock().unwrap()[0].1, b"one");
     }
 
     #[test]

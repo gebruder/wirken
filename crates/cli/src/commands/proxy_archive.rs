@@ -224,7 +224,7 @@ impl KeyStore {
         // The search text was readable only under the key. It goes too.
         conn.execute("DELETE FROM body_text WHERE sha256 = ?1", params![sha256])
             .map_err(|e| e.to_string())?;
-        for kind in [BodyKind::Request, BodyKind::Response] {
+        for kind in [BodyKind::Request, BodyKind::Response, BodyKind::Recording] {
             conn.execute(
                 "INSERT OR IGNORE INTO body_keys (kind, sha256, wrapped, destroyed_at)
                  VALUES (?1, ?2, NULL, ?3)",
@@ -687,7 +687,7 @@ mod tests {
         );
 
         assert_eq!(store.destroy(HASH).unwrap(), 2);
-        for kind in [BodyKind::Request, BodyKind::Response] {
+        for kind in [BodyKind::Request, BodyKind::Response, BodyKind::Recording] {
             assert_eq!(store.get(kind, HASH).unwrap(), BodyKey::Destroyed);
         }
         store.put(BodyKind::Request, HASH, &wrapped).unwrap();
@@ -1060,7 +1060,7 @@ mod tests {
         let archive =
             Archive::open(&config("https://s3.example.com", "b"), &vault, tmp.path()).unwrap();
         archive.keys().destroy(HASH).unwrap();
-        for kind in [BodyKind::Request, BodyKind::Response] {
+        for kind in [BodyKind::Request, BodyKind::Response, BodyKind::Recording] {
             assert_eq!(archive.put(kind, HASH, b"the same body").await, Ok(false));
             assert_eq!(archive.keys().get(kind, HASH).unwrap(), BodyKey::Destroyed);
         }
@@ -1137,6 +1137,11 @@ pub(crate) fn named(rows: &[wirken_audit::StoredSessionEvent]) -> Vec<Named> {
                 archived: true,
                 ..
             } => vec![named(row.seq, BodyKind::Response, tools_sha256)],
+            // A recorded run's pieces written to the bucket.
+            SessionEvent::ProxyRunRecordingArchived { archived, .. } => archived
+                .iter()
+                .map(|sha| named(row.seq, BodyKind::Recording, sha))
+                .collect(),
             SessionEvent::ProxyToolCall {
                 request_sha256,
                 response_sha256,

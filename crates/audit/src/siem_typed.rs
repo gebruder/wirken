@@ -73,6 +73,7 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   MCP output out of that escalation.
 /// - `ChainHead`: per-session signed-head feed.
 /// - `LaneHeadRecorded`: each signed head, recorded on `gateway-heads`.
+/// - `ProxyRunRecordingArchived`: the recorded pieces of a run written to the archive bucket.
 /// - `SandboxEgressUnasked`: the sidecar refusals that wrote no verdict, counted by reason.
 /// - `ObservationSources`: the recorders live for a lane, and those not.
 /// - `WorkspaceChanged`, `WorkspaceUnobserved`, `WorkspaceRestored`:
@@ -173,6 +174,8 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         // A copy of each recorded head off the box is what makes a lane
         // cut together with its heads visible.
         SessionEvent::LaneHeadRecorded { .. } => true,
+        // Where a recording's pieces went, beside the pieces.
+        SessionEvent::ProxyRunRecordingArchived { .. } => true,
         // Refusals that wrote no verdict, counted, beside the verdicts.
         SessionEvent::SandboxEgressUnasked { .. } => true,
         // What a lane could not be seen by belongs beside what it was.
@@ -388,6 +391,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "attestation",
         SessionEvent::ChainHead { .. } => "chain_head",
         SessionEvent::LaneHeadRecorded { .. } => "lane_head_recorded",
+        SessionEvent::ProxyRunRecordingArchived { .. } => "proxy_run_recording_archived",
         SessionEvent::SandboxEgressUnasked { .. } => "sandbox_egress_unasked",
         SessionEvent::ObservationSources { .. } => "observation_sources",
         SessionEvent::SystemPromptSet { .. } => "system_prompt_set",

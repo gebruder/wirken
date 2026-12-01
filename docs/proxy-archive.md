@@ -46,9 +46,10 @@ credentials anywhere, that host included. A host on a port other than 443 is
 named with it (`--archive 127.0.0.1:9000`).
 An archive that is configured and cannot be opened stops `wirken run`.
 
-**Keys.** A request body is stored at `<prefix>request/<sha256>` and a
-response at `<prefix>response/<sha256>`, the hashes on the rows, so a row
-finds its object.
+**Keys.** A request body is stored at `<prefix>request/<sha256>`, a
+response at `<prefix>response/<sha256>` and a piece of a recorded `proxy
+run` at `<prefix>recording/<sha256>`, the hashes on the rows, so a row finds
+its object.
 
 **Encryption.** The bucket never holds plaintext. Each body is encrypted
 before upload with XChaCha20-Poly1305 under a key of its own, with its kind

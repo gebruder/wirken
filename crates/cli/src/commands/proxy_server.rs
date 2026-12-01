@@ -64,6 +64,8 @@ const HOP_BY_HOP: &[&str] = &[
 pub enum BodyKind {
     Request,
     Response,
+    /// A piece of a recorded `wirken proxy run`.
+    Recording,
 }
 
 impl BodyKind {
@@ -71,6 +73,7 @@ impl BodyKind {
         match self {
             Self::Request => "request",
             Self::Response => "response",
+            Self::Recording => "recording",
         }
     }
 }

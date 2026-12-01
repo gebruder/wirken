@@ -6870,6 +6870,8 @@ pub fn session_events(
             SessionEvent::PermissionApprovalRefused { .. } => None,
             // Written to the heads lane, which no conversation shows.
             SessionEvent::LaneHeadRecorded { .. } => None,
+            // A run's lane, which no conversation shows.
+            SessionEvent::ProxyRunRecordingArchived { .. } => None,
             // A count of refusals, which no conversation shows.
             SessionEvent::SandboxEgressUnasked { .. } => None,
             // A run's lane, which no conversation shows.
