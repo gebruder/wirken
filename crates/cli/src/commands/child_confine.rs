@@ -18,6 +18,9 @@
 //! and its siblings, `keychain/`, `operator/`, the audit signing key,
 //! the skill signing key, and each agent's `identity.key`.
 //!
+//! The MCP proxy also reaches each path an `mcp.json` grants a server
+//! run with the sandbox off, read-only or read and write as granted.
+//!
 //! The rules are fixed when the child starts. A file the child is
 //! granted by its own entry, as the data directory's are, is not
 //! replaced by one created later under the same name.
@@ -27,32 +30,7 @@ use std::sync::Arc;
 
 use wirken_sandbox::confine::{Prepared, Rules, beneath_except, resolver_files, system};
 
-/// The vault and key files under `data_dir`, canonical.
-pub(crate) fn key_files(data_dir: &Path) -> Vec<PathBuf> {
-    let mut keys = vec![
-        data_dir.join("keychain"),
-        wirken_ipc::operator::operator_key_path(data_dir)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| data_dir.join("operator")),
-        wirken_audit::audit_secret_key_path(data_dir),
-        data_dir.join("signing-key.hex"),
-        data_dir.join("vault.db"),
-    ];
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("vault.db") {
-                keys.push(entry.path());
-            }
-        }
-    }
-    if let Ok(agents) = std::fs::read_dir(data_dir.join("agents")) {
-        for agent in agents.flatten() {
-            keys.push(agent.path().join("identity.key"));
-        }
-    }
-    keys
-}
+use wirken_mcp_proxy::host_paths::key_files;
 
 /// `path`, canonical where it exists.
 fn canonical(path: &Path) -> PathBuf {
@@ -122,13 +100,25 @@ pub(crate) fn mcp_proxy_rules(data_dir: &Path, exe: &Path) -> Rules {
         read_exec.push(PathBuf::from(home));
     }
     let mut read_write = vec![
-        data_dir,
+        data_dir.clone(),
         PathBuf::from("/dev/null"),
         std::env::temp_dir(),
         PathBuf::from("/dev/shm"),
     ];
     if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         read_write.push(PathBuf::from(run));
+    }
+    // What `mcp.json` grants servers run with the sandbox off, which
+    // reach no further than the proxy that starts them. A grant the
+    // proxy refuses at load is left out here too.
+    for off in wirken_mcp_proxy::host_paths::off_paths(&data_dir) {
+        if let Ok(path) = wirken_mcp_proxy::host_paths::check_grant(&off.path, &data_dir) {
+            if off.writable {
+                read_write.push(path);
+            } else {
+                read_exec.push(path);
+            }
+        }
     }
     Rules {
         read_exec: granted(read_exec, &keys),
@@ -225,6 +215,37 @@ mod tests {
             out.split_whitespace().collect::<Vec<_>>(),
             ["yes", "no", "no", "no", "no", "no"]
         );
+    }
+
+    /// The proxy reaches each path `mcp.json` grants a server run with
+    /// the sandbox off, as granted, and none that reaches a key file.
+    #[test]
+    fn the_mcp_proxy_reaches_what_an_off_server_is_granted() {
+        let tmp = data_dir();
+        let d = tmp.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (docs, projects) = (outside.path().join("docs"), outside.path().join("projects"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let entry = |paths: serde_json::Value| serde_json::json!({"command": "x", "sandbox": {"off": true, "paths": paths}});
+        std::fs::write(
+            d.join("mcp.json"),
+            serde_json::json!({"servers": {
+                "fs": entry(serde_json::json!([
+                    {"path": docs.display().to_string()},
+                    {"path": projects.display().to_string(), "writable": true}
+                ])),
+                "bad": entry(serde_json::json!([
+                    {"path": d.join("keychain").display().to_string(), "writable": true}
+                ])),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let rules = mcp_proxy_rules(&d, Path::new("/bin/sh"));
+        assert!(rules.read_exec.contains(&docs.canonicalize().unwrap()));
+        assert!(rules.read_write.contains(&projects.canonicalize().unwrap()));
+        assert!(!rules.read_write.contains(&d.join("keychain")));
     }
 
     /// The MCP proxy reads and writes the data directory but the vault

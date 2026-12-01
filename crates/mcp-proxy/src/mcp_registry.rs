@@ -53,6 +53,9 @@ pub const REFUSED_EGRESS_UNSUPPORTED_RUNTIME: &str = "egress_unsupported_runtime
 /// `McpEntryRefused` reason: the entry asks for a token exchange it
 /// cannot be given, as [`McpServerConfig::exchange_problem`] says.
 pub const REFUSED_EXCHANGE_INVALID: &str = "exchange_invalid";
+/// `McpEntryRefused` reason: a path granted to a server with the
+/// sandbox off contains, or sits inside, the vault or a key file.
+pub const REFUSED_SANDBOX_PATH_HOLDS_KEYS: &str = "sandbox_path_holds_keys";
 
 /// The refusals that come from the stdio sandbox rather than the
 /// signature check. An entry refused for one of these verified.
@@ -860,10 +863,30 @@ pub(crate) async fn start_stdio(
                 "sandbox is neither \"off\" nor a sandbox block",
             ));
         }
-        Some(StdioSandbox::Off(_)) => {
+        Some(StdioSandbox::Off(off)) => {
             // No container, and still a floor: Landlock and the socket
-            // filter. A host that cannot give it does not start the
-            // server.
+            // filter, widened by the paths the entry grants. A grant
+            // that reaches the vault or a key file is refused whole,
+            // since Landlock cannot leave a file out of a directory it
+            // grants. A host that cannot give the floor does not start
+            // the server.
+            let mut grants = Vec::new();
+            for granted in &off.paths {
+                let path = crate::host_paths::check_grant(&granted.path, &host.data_dir).map_err(
+                    |refused| {
+                        let reason = match refused {
+                            crate::host_paths::GrantRefused::HoldsKeys(_) => {
+                                REFUSED_SANDBOX_PATH_HOLDS_KEYS
+                            }
+                            crate::host_paths::GrantRefused::Invalid(_) => {
+                                REFUSED_SANDBOX_CONFIG_INVALID
+                            }
+                        };
+                        StartError::refused(reason, refused.to_string())
+                    },
+                )?;
+                grants.push((path, granted.writable));
+            }
             let scratch = host
                 .data_dir
                 .join("mcp-scratch")
@@ -873,15 +896,19 @@ pub(crate) async fn start_stdio(
                 .get("PATH")
                 .cloned()
                 .or_else(|| std::env::var("PATH").ok());
-            let (floor, words) =
-                crate::mcp_transport::Floor::new(entry.command, path_var.as_deref(), scratch)
-                    .map_err(|e| {
-                        StartError::Failed(ProxyError::Mcp(format!(
-                            "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
+            let (floor, words) = crate::mcp_transport::Floor::new(
+                entry.command,
+                path_var.as_deref(),
+                scratch,
+                &grants,
+            )
+            .map_err(|e| {
+                StartError::Failed(ProxyError::Mcp(format!(
+                    "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
                              a network-socket filter, and this host cannot give them: {e}",
-                            entry.server
-                        )))
-                    })?;
+                    entry.server
+                )))
+            })?;
             tracing::warn!(
                 agent_id = entry.agent_id,
                 server = entry.server,
@@ -1591,6 +1618,87 @@ mod start_tests {
         } else {
             assert!(started.is_none(), "{events:?}");
         }
+    }
+
+    /// An entry granting a path that holds, or sits inside, the vault or
+    /// a key file does not load: the grant is refused whole, with its
+    /// own reason, and nothing says the server ran.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
+    #[tokio::test]
+    async fn an_off_path_reaching_the_vault_or_a_key_file_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path(), None);
+        std::fs::write(host.data_dir.join("vault.db"), "v").unwrap();
+        std::fs::create_dir_all(host.data_dir.join("keychain")).unwrap();
+        for granted in [
+            dir.path().to_path_buf(),
+            host.data_dir.clone(),
+            host.data_dir.join("keychain"),
+            host.data_dir.join("vault.db"),
+        ] {
+            let (loaded, events) = load(
+                host.clone(),
+                serde_json::json!({ "command": "/bin/true", "sandbox": {
+                    "off": true,
+                    "paths": [{ "path": granted.display().to_string(), "writable": true }]
+                }}),
+            )
+            .await;
+            assert_eq!(loaded, 0, "{}", granted.display());
+            assert_eq!(refused(&events), [REFUSED_SANDBOX_PATH_HOLDS_KEYS]);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::McpServerUnsandboxed { .. })),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// A path the entry grants writable is written by the server under
+    /// its floor, and the row names it.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "spawns a process; miri has no I/O")]
+    #[tokio::test]
+    async fn an_off_server_writes_the_path_it_is_granted() {
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI {
+            eprintln!(
+                "skipping: no Landlock ABI {}",
+                wirken_sandbox::confine::REQUIRED_ABI
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("projects")).unwrap();
+        let projects = dir.path().join("projects").canonicalize().unwrap();
+        let script = format!(
+            r#"echo made > {p}/made; read a; printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"t","version":"1"}}}}}}\n'; read b; read c; printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}\n'; cat >/dev/null"#,
+            p = projects.display()
+        );
+        let (loaded, events) = load(
+            host(dir.path(), None),
+            serde_json::json!({ "command": "sh", "args": ["-c", script], "sandbox": {
+                "off": true,
+                "paths": [{ "path": projects.display().to_string(), "writable": true }]
+            }}),
+        )
+        .await;
+        assert_eq!(loaded, 1, "{events:?}");
+        assert_eq!(
+            std::fs::read_to_string(projects.join("made")).unwrap(),
+            "made\n"
+        );
+        let floor = events
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::McpServerUnsandboxed { floor, .. } => floor.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            floor.contains(&format!("read-write {}", projects.display())),
+            "{floor}"
+        );
     }
 
     /// A stop unloads the agent's servers and keeps its place; a

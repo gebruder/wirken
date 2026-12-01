@@ -350,7 +350,9 @@ What each control leaves outside it, stated once. Other pages link here.
   directories and the home directory, and reads and writes the data
   directory, the temporary directory, `/dev/shm` and `XDG_RUNTIME_DIR`, all
   less `vault.db` and its siblings, `keychain/`, `operator/`, the audit and
-  skill signing keys and each agent's `identity.key`. Neither has a network
+  skill signing keys and each agent's `identity.key`, and it reaches each
+  path an `mcp.json` grants a server run with the sandbox off, a grant that
+  reaches those files being refused at load. Neither has a network
   rule or a seccomp filter, and Landlock does not hold a connect to a Unix
   socket, so both reach every socket at the Wirken UID. The rules are fixed
   at spawn: an entry the proxy's rules name one by one, as the data
@@ -479,7 +481,8 @@ What each control leaves outside it, stated once. Other pages link here.
 - A stdio server with `"sandbox": "off"` runs as a child of the proxy as the
   operator, with no container or limit, under a Landlock and network-socket
   floor on Linux: what the system and its install tree hold is readable to
-  it. Secrets in its
+  it, and each path its entry grants is readable or writable as granted.
+  Secrets in its
   `env` are plaintext in its environment. Secrets delivered to a contained
   server through `secrets_in_env` are readable by anyone with the Docker
   socket.

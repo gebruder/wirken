@@ -203,11 +203,71 @@ pub enum StdioSandbox {
     Invalid(serde_json::Value),
 }
 
-/// The literal `"off"`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// `"off"`, or `{"off": true, "paths": [...]}`: on the host under the
+/// floor, with the paths the operator grants beyond it. Written back as
+/// the bare `"off"` when it grants none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "OffRepr", into = "OffRepr")]
+pub struct SandboxOff {
+    /// Host paths the server may read, or read and write.
+    pub paths: Vec<OffPath>,
+}
+
+/// A host path a server with the sandbox off is granted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OffPath {
+    /// Absolute, and existing when the server starts.
+    pub path: String,
+    /// Read and write beneath it; read only when unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writable: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum OffRepr {
+    Word(OffWord),
+    Block(OffBlock),
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SandboxOff {
+enum OffWord {
     Off,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OffBlock {
+    off: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<OffPath>,
+}
+
+impl TryFrom<OffRepr> for SandboxOff {
+    type Error = &'static str;
+
+    fn try_from(repr: OffRepr) -> Result<Self, Self::Error> {
+        match repr {
+            OffRepr::Word(OffWord::Off) => Ok(Self::default()),
+            OffRepr::Block(OffBlock { off: true, paths }) => Ok(Self { paths }),
+            OffRepr::Block(OffBlock { off: false, .. }) => Err("\"off\": false is not a sandbox"),
+        }
+    }
+}
+
+impl From<SandboxOff> for OffRepr {
+    fn from(off: SandboxOff) -> Self {
+        if off.paths.is_empty() {
+            Self::Word(OffWord::Off)
+        } else {
+            Self::Block(OffBlock {
+                off: true,
+                paths: off.paths,
+            })
+        }
+    }
 }
 
 /// A stdio server's container. Everything not declared is closed:
@@ -662,8 +722,44 @@ mod tests {
     fn off_parses_as_off() {
         assert_eq!(
             sandbox_of(r#"{"servers":{"a":{"command":"x","sandbox":"off"}}}"#),
-            Some(StdioSandbox::Off(SandboxOff::Off))
+            Some(StdioSandbox::Off(SandboxOff::default()))
         );
+    }
+
+    /// The block form carries the granted paths, and writes back as the
+    /// bare word when it grants none.
+    #[test]
+    fn off_with_paths_parses_and_writes_back() {
+        let sandbox = sandbox_of(
+            r#"{"servers":{"a":{"command":"x","sandbox":{"off":true,"paths":[
+                {"path":"/srv/docs"},{"path":"/home/me/projects","writable":true}]}}}}"#,
+        );
+        let off = SandboxOff {
+            paths: vec![
+                OffPath {
+                    path: "/srv/docs".into(),
+                    writable: false,
+                },
+                OffPath {
+                    path: "/home/me/projects".into(),
+                    writable: true,
+                },
+            ],
+        };
+        assert_eq!(sandbox, Some(StdioSandbox::Off(off.clone())));
+        assert_eq!(
+            serde_json::to_value(StdioSandbox::Off(off)).unwrap(),
+            serde_json::json!({"off": true, "paths": [
+                {"path": "/srv/docs"}, {"path": "/home/me/projects", "writable": true}]})
+        );
+        assert_eq!(
+            serde_json::to_value(StdioSandbox::Off(SandboxOff::default())).unwrap(),
+            serde_json::json!("off")
+        );
+        assert!(!matches!(
+            sandbox_of(r#"{"servers":{"a":{"command":"x","sandbox":{"off":false}}}}"#),
+            Some(StdioSandbox::Off(_))
+        ));
     }
 
     #[test]

@@ -142,9 +142,15 @@ tagged.
   network-socket filter on Linux: it reads the system and its install tree,
   writes `<data dir>/mcp-scratch/<agent>/<server>`, and opens no network
   socket; a kernel without Landlock ABI 3, or another system, does not start
-  it (`sandbox_off_starts_on_the_host_under_its_floor_and_says_so`). A server
+  it (`sandbox_off_starts_on_the_host_under_its_floor_and_says_so`). An entry
+  grants it more paths, read-only or writable, with `"sandbox": {"off": true,
+  "paths": [...]}`, under the entry's signature
+  (`an_off_server_writes_the_path_it_is_granted`); a path that contains or sits
+  inside the vault or a key file is refused at load as
+  `sandbox_path_holds_keys`
+  (`an_off_path_reaching_the_vault_or_a_key_file_fails_to_load`). A server
   that needs the network moves to a container with `sandbox.egress.hosts`.
-  `mcp_server_unsandboxed` names the floor.
+  `mcp_server_unsandboxed` names the floor and the granted paths.
 - A rewind stops after the newest redaction head rather than take it, so the
   redaction stays on the record and the log still verifies
   (`a_rewind_keeps_a_redactions_head`).

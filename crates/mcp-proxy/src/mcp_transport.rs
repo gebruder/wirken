@@ -131,12 +131,14 @@ pub struct Floor {
 impl Floor {
     /// The floor for `command`: read and execute the system's
     /// directories and the tree the command is installed in, read and
-    /// write `scratch`, no network socket. Refused on a kernel without
+    /// write `scratch`, each of `grants` read-only or read and write as
+    /// its flag says, no network socket. Refused on a kernel without
     /// the Landlock ABI it needs, and anywhere Landlock is not.
     pub fn new(
         command: &str,
         path_var: Option<&str>,
         scratch: std::path::PathBuf,
+        grants: &[(std::path::PathBuf, bool)],
     ) -> Result<(Self, String), String> {
         #[cfg(target_os = "linux")]
         {
@@ -145,21 +147,31 @@ impl Floor {
             if let Some(installed) = installed_tree(command, path_var) {
                 read_exec.push(installed);
             }
-            let rules = wirken_sandbox::confine::Rules {
-                read_exec,
-                read_write: vec![scratch.clone(), std::path::PathBuf::from("/dev/null")],
-                no_network: true,
-            };
-            let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false)?;
-            let words = format!(
+            let mut read_write = vec![scratch.clone(), std::path::PathBuf::from("/dev/null")];
+            let mut words = format!(
                 "landlock-abi-{}, no network sockets",
                 wirken_sandbox::confine::abi()
             );
+            for (path, writable) in grants {
+                if *writable {
+                    read_write.push(path.clone());
+                    words.push_str(&format!(", read-write {}", path.display()));
+                } else {
+                    read_exec.push(path.clone());
+                    words.push_str(&format!(", read {}", path.display()));
+                }
+            }
+            let rules = wirken_sandbox::confine::Rules {
+                read_exec,
+                read_write,
+                no_network: true,
+            };
+            let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false)?;
             Ok((Self { prepared, scratch }, words))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, path_var, scratch);
+            let _ = (command, path_var, scratch, grants);
             Err("Landlock is a Linux interface".into())
         }
     }

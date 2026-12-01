@@ -222,7 +222,21 @@ pub fn hash_mcp_entry(name: &str, config: &McpServerConfig) -> Vec<u8> {
 fn hash_sandbox(hasher: &mut Sha256, sandbox: &StdioSandbox) {
     hasher.update(b"sandbox\0");
     match sandbox {
-        StdioSandbox::Off(_) => hasher.update(b"off\0"),
+        StdioSandbox::Off(off) => {
+            hasher.update(b"off\0");
+            // Written only when it grants a path, so an entry signed as
+            // the bare "off" keeps its signature.
+            if !off.paths.is_empty() {
+                hasher.update(b"paths\0");
+                let mut paths: Vec<_> = off.paths.iter().collect();
+                paths.sort_by(|a, b| (&a.path, a.writable).cmp(&(&b.path, b.writable)));
+                hasher.update((paths.len() as u32).to_le_bytes());
+                for p in paths {
+                    write_len_prefixed(hasher, p.path.as_bytes());
+                    hasher.update([u8::from(p.writable)]);
+                }
+            }
+        }
         StdioSandbox::Container(c) => {
             hasher.update(b"container\0");
             write_opt(hasher, c.image.as_deref());
@@ -1072,6 +1086,30 @@ mod tests {
         assert_ne!(none, off);
         assert_ne!(none, invalid);
         assert_ne!(off, invalid);
+    }
+
+    /// A granted path is under the signature: adding one, making one
+    /// writable or naming another changes the hash; their order and an
+    /// empty list do not.
+    #[test]
+    fn off_paths_are_signed() {
+        let hash = |block: &str| hash_mcp_entry("github", &sandboxed(block));
+        let bare = hash(r#""off""#);
+        assert_eq!(bare, hash(r#"{"off":true}"#));
+        let read = hash(r#"{"off":true,"paths":[{"path":"/srv/a"},{"path":"/srv/b"}]}"#);
+        assert_ne!(bare, read);
+        assert_eq!(
+            read,
+            hash(r#"{"off":true,"paths":[{"path":"/srv/b"},{"path":"/srv/a"}]}"#)
+        );
+        assert_ne!(
+            read,
+            hash(r#"{"off":true,"paths":[{"path":"/srv/a","writable":true},{"path":"/srv/b"}]}"#)
+        );
+        assert_ne!(
+            read,
+            hash(r#"{"off":true,"paths":[{"path":"/srv/a"},{"path":"/srv/c"}]}"#)
+        );
     }
 
     const INJECT: &str = r#"{"credential_env":"GITHUB_PERSONAL_ACCESS_TOKEN","host":"api.github.com","header":"Authorization","scheme":"Bearer","base_url_env":"GITHUB_HOST","paths":[{"from":"/api/v3/","to":"/"},{"from":"/api/graphql","to":"/graphql"}]}"#;
