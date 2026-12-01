@@ -347,12 +347,15 @@ What each control leaves outside it, stated once. Other pages link here.
   executes the system's directories and its own program and writes only
   `/dev/null` and, for Matrix, `matrix-state/`: no vault, no key file, no
   data directory, no home. The MCP proxy reads and executes the system's
-  directories and the home directory, and reads and writes the data
+  directories, its own program, the sidecar binary and the install tree of
+  each server run with the sandbox off, and reads and writes the data
   directory, the temporary directory, `/dev/shm` and `XDG_RUNTIME_DIR`, all
   less `vault.db` and its siblings, `keychain/`, `operator/`, the audit and
-  skill signing keys and each agent's `identity.key`, and it reaches each
-  path an `mcp.json` grants a server run with the sandbox off, a grant that
-  reaches those files being refused at load. Neither has a network
+  skill signing keys and each agent's `identity.key`; it reaches each path
+  an `mcp.json` grants a server run with the sandbox off, a grant that
+  reaches those files being refused at load. Nothing else of the home
+  directory is readable to it or to the servers it starts
+  (`an_off_server_reads_no_vault_or_key_file_under_a_home_data_dir`). Neither has a network
   rule or a seccomp filter, and Landlock does not hold a connect to a Unix
   socket, so both reach every socket at the Wirken UID. The rules are fixed
   at spawn: an entry the proxy's rules name one by one, as the data

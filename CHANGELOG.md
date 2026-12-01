@@ -131,16 +131,20 @@ tagged.
   between fork and exec. An adapter reads the system and its own program and
   writes only Matrix's `matrix-state/`: no vault, no key file, no data
   directory, no home (`an_adapter_reads_no_vault_key_or_data_file`). The MCP
-  proxy reads the home directory and reads and writes the data directory, the
-  temporary directory and the memory-backed ones, less the vault and every key
-  file (`the_mcp_proxy_reaches_the_data_dir_but_the_vault_and_keys`). Its data
+  proxy reads the system, its own program, the sidecar and the install tree
+  of each server run with the sandbox off, and reads and writes the data
+  directory, the temporary directory and the memory-backed ones, less the
+  vault and every key file
+  (`the_mcp_proxy_reaches_the_data_dir_but_the_vault_and_keys`); nothing else
+  of home. Its data
   directory entries are fixed at start. A kernel without Landlock ABI 3 runs
   them unconfined with a warning.
 - `wirken proxy archive redact --session` rewrites `user_message` and
   `assistant_message` content as well.
 - An MCP server with `"sandbox": "off"` runs under Landlock and the
   network-socket filter on Linux: it reads the system and its install tree,
-  writes `<data dir>/mcp-scratch/<agent>/<server>`, and opens no network
+  which never takes in `/`, the home directory or the data directory, writes
+  `<data dir>/mcp-scratch/<agent>/<server>`, and opens no network
   socket; a kernel without Landlock ABI 3, or another system, does not start
   it (`sandbox_off_starts_on_the_host_under_its_floor_and_says_so`). An entry
   grants it more paths, read-only or writable, with `"sandbox": {"off": true,
@@ -150,7 +154,10 @@ tagged.
   `sandbox_path_holds_keys`
   (`an_off_path_reaching_the_vault_or_a_key_file_fails_to_load`). A server
   that needs the network moves to a container with `sandbox.egress.hosts`.
-  `mcp_server_unsandboxed` names the floor and the granted paths.
+  `mcp_server_unsandboxed` names the floor and the granted paths. A path
+  under home its arguments name and nothing grants is named at start, and
+  one it is refused at run time is logged with the path from its stderr
+  (`an_off_server_reads_no_vault_or_key_file_under_a_home_data_dir`).
 - A rewind stops after the newest redaction head rather than take it, so the
   redaction stays on the record and the log still verifies
   (`a_rewind_keeps_a_redactions_head`).

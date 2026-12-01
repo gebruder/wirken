@@ -838,6 +838,31 @@ impl StartError {
     }
 }
 
+/// The absolute paths under `home` that `args` name, whole or after an
+/// `=`, and none of `reachable` holds.
+fn ungranted_arguments(
+    args: &[String],
+    home: &std::path::Path,
+    reachable: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for arg in args {
+        let value = arg.split_once('=').map_or(arg.as_str(), |(_, v)| v);
+        if !value.starts_with('/') {
+            continue;
+        }
+        let path = std::path::Path::new(value);
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if path.starts_with(home)
+            && !reachable.iter().any(|r| path.starts_with(r))
+            && !out.contains(&path)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Start one stdio server: in its container, or on the host when its
 /// entry says `"sandbox": "off"`. An entry with no `sandbox` block is
 /// refused; nothing starts a stdio server on the host by default.
@@ -896,19 +921,54 @@ pub(crate) async fn start_stdio(
                 .get("PATH")
                 .cloned()
                 .or_else(|| std::env::var("PATH").ok());
-            let (floor, words) = crate::mcp_transport::Floor::new(
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(std::path::PathBuf::from)
+                .map(|h| h.canonicalize().unwrap_or(h));
+            let tree = crate::host_paths::install_tree(
                 entry.command,
                 path_var.as_deref(),
-                scratch,
-                &grants,
-            )
-            .map_err(|e| {
-                StartError::Failed(ProxyError::Mcp(format!(
-                    "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
-                             a network-socket filter, and this host cannot give them: {e}",
-                    entry.server
-                )))
-            })?;
+                home.as_deref(),
+                &host.data_dir,
+            );
+            let mut reachable: Vec<std::path::PathBuf> =
+                grants.iter().map(|(p, _)| p.clone()).collect();
+            reachable.extend(tree.clone());
+            reachable.push(scratch.clone());
+            let (floor, mut words) = crate::mcp_transport::Floor::new(tree, scratch, &grants)
+                .map_err(|e| {
+                    StartError::Failed(ProxyError::Mcp(format!(
+                        "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
+                         a network-socket filter, and this host cannot give them: {e}",
+                        entry.server
+                    )))
+                })?;
+            // A path under home its arguments name and nothing grants:
+            // what a filesystem server is pointed at, named before the
+            // server is refused it.
+            if let Some(home) = &home {
+                let missing = ungranted_arguments(entry.args, home, &reachable);
+                if !missing.is_empty() {
+                    let named: Vec<String> =
+                        missing.iter().map(|p| p.display().to_string()).collect();
+                    tracing::warn!(
+                        "MCP server '{}' is pointed at {}, which its floor does not grant. To \
+                         grant it, add it to the entry's \"sandbox\": {{\"off\": true, \
+                         \"paths\": [...]}} and sign the entry again",
+                        entry.server,
+                        named.join(", ")
+                    );
+                    words.push_str(&format!(", not granted: {}", named.join(", ")));
+                }
+            }
+            let floor = match home {
+                Some(home) => floor.watch(
+                    format!("'{}' of agent '{}'", entry.server, entry.agent_id),
+                    home,
+                    reachable,
+                ),
+                None => floor,
+            };
             tracing::warn!(
                 agent_id = entry.agent_id,
                 server = entry.server,
@@ -1618,6 +1678,29 @@ mod start_tests {
         } else {
             assert!(started.is_none(), "{events:?}");
         }
+    }
+
+    /// An argument naming a path under home that nothing grants is
+    /// named, whole or after an `=`; one the server can reach is not.
+    #[test]
+    fn an_argument_under_home_that_is_not_granted_is_named() {
+        let home = std::path::Path::new("/home/me");
+        let reachable = [home.join("granted")];
+        let args: Vec<String> = [
+            "--root",
+            "/home/me/projects",
+            "--docs=/home/me/docs",
+            "/home/me/granted/sub",
+            "/srv/elsewhere",
+            "/home/me/projects",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+        assert_eq!(
+            super::ungranted_arguments(&args, home, &reachable),
+            [home.join("projects"), home.join("docs")]
+        );
     }
 
     /// An entry granting a path that holds, or sits inside, the vault or

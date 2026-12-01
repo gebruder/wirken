@@ -10,16 +10,18 @@
 //! which Landlock does not hold at the rights it handles here. No vault,
 //! no key file, no data directory, no home.
 //!
-//! The MCP proxy reads and executes the system's directories and the
-//! operator's home, where an MCP server run with the sandbox off may be
-//! installed, and reads and writes the data directory, the temporary
-//! directory and the memory-backed directory it keeps secret files in.
+//! The MCP proxy reads and executes the system's directories, its own
+//! program and the sidecar's, and, for each MCP server run with the
+//! sandbox off, the tree it is installed in; it reads and writes the
+//! data directory, the temporary directory and the memory-backed
+//! directory it keeps secret files in. Nothing else of the home
+//! directory.
 //! From all of it the vault and the key files are left out: `vault.db`
 //! and its siblings, `keychain/`, `operator/`, the audit signing key,
 //! the skill signing key, and each agent's `identity.key`.
 //!
-//! The MCP proxy also reaches each path an `mcp.json` grants a server
-//! run with the sandbox off, read-only or read and write as granted.
+//! It also reaches each path an `mcp.json` grants a server run with
+//! the sandbox off, read-only or read and write as granted.
 //!
 //! The rules are fixed when the child starts. A file the child is
 //! granted by its own entry, as the data directory's are, is not
@@ -96,9 +98,7 @@ pub(crate) fn mcp_proxy_rules(data_dir: &Path, exe: &Path) -> Rules {
     let data_dir = canonical(data_dir);
     let keys = key_files(&data_dir);
     let mut read_exec = base(exe);
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        read_exec.push(PathBuf::from(home));
-    }
+    read_exec.extend(wirken_mcp_proxy::container::sidecar_binary(&data_dir));
     let mut read_write = vec![
         data_dir.clone(),
         PathBuf::from("/dev/null"),
@@ -108,15 +108,29 @@ pub(crate) fn mcp_proxy_rules(data_dir: &Path, exe: &Path) -> Rules {
     if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         read_write.push(PathBuf::from(run));
     }
-    // What `mcp.json` grants servers run with the sandbox off, which
-    // reach no further than the proxy that starts them. A grant the
-    // proxy refuses at load is left out here too.
-    for off in wirken_mcp_proxy::host_paths::off_paths(&data_dir) {
-        if let Ok(path) = wirken_mcp_proxy::host_paths::check_grant(&off.path, &data_dir) {
-            if off.writable {
-                read_write.push(path);
-            } else {
-                read_exec.push(path);
+    // What servers run with the sandbox off read and write, which
+    // reach no further than the proxy that starts them: each one's
+    // install tree, found as the proxy finds it, and the paths its
+    // entry grants. A grant the proxy refuses at load is left out here
+    // too.
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let path_var = std::env::var("PATH").ok();
+    for server in wirken_mcp_proxy::host_paths::off_servers(&data_dir) {
+        read_exec.extend(wirken_mcp_proxy::host_paths::install_tree(
+            &server.command,
+            server.path_var.as_deref().or(path_var.as_deref()),
+            home.as_deref(),
+            &data_dir,
+        ));
+        for off in server.paths {
+            if let Ok(path) = wirken_mcp_proxy::host_paths::check_grant(&off.path, &data_dir) {
+                if off.writable {
+                    read_write.push(path);
+                } else {
+                    read_exec.push(path);
+                }
             }
         }
     }
@@ -246,6 +260,17 @@ mod tests {
         assert!(rules.read_exec.contains(&docs.canonicalize().unwrap()));
         assert!(rules.read_write.contains(&projects.canonicalize().unwrap()));
         assert!(!rules.read_write.contains(&d.join("keychain")));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = canonical(Path::new(&home));
+            assert!(
+                !rules
+                    .read_exec
+                    .iter()
+                    .chain(&rules.read_write)
+                    .any(|p| home.starts_with(p)),
+                "the proxy reads the whole home directory"
+            );
+        }
     }
 
     /// The MCP proxy reads and writes the data directory but the vault

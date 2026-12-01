@@ -119,24 +119,35 @@ pub struct StdioTransport {
 }
 
 /// The confinement an MCP server run with the sandbox off gets on the
-/// host: Landlock and the network-socket filter, built, and the scratch
-/// directory it may write.
+/// host: Landlock and the network-socket filter, built, the scratch
+/// directory it may write, and what to name when it is refused a path.
 pub struct Floor {
     #[cfg(target_os = "linux")]
     prepared: wirken_sandbox::confine::Prepared,
     #[cfg(target_os = "linux")]
     scratch: std::path::PathBuf,
+    /// Set by [`Self::watch`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    watch: Option<DenialWatch>,
+}
+
+/// What a floored server's stderr is read for: a refusal naming a path
+/// under `home` that nothing granted it, logged with that path once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct DenialWatch {
+    label: String,
+    home: std::path::PathBuf,
+    granted: Vec<std::path::PathBuf>,
 }
 
 impl Floor {
-    /// The floor for `command`: read and execute the system's
-    /// directories and the tree the command is installed in, read and
-    /// write `scratch`, each of `grants` read-only or read and write as
-    /// its flag says, no network socket. Refused on a kernel without
-    /// the Landlock ABI it needs, and anywhere Landlock is not.
+    /// The floor: read and execute the system's directories and `tree`,
+    /// the server's install, read and write `scratch`, each of `grants`
+    /// read-only or read and write as its flag says, no network socket.
+    /// Refused on a kernel without the Landlock ABI it needs, and
+    /// anywhere Landlock is not.
     pub fn new(
-        command: &str,
-        path_var: Option<&str>,
+        tree: Option<std::path::PathBuf>,
         scratch: std::path::PathBuf,
         grants: &[(std::path::PathBuf, bool)],
     ) -> Result<(Self, String), String> {
@@ -144,14 +155,15 @@ impl Floor {
         {
             std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
             let mut read_exec = wirken_sandbox::confine::system();
-            if let Some(installed) = installed_tree(command, path_var) {
-                read_exec.push(installed);
-            }
-            let mut read_write = vec![scratch.clone(), std::path::PathBuf::from("/dev/null")];
             let mut words = format!(
                 "landlock-abi-{}, no network sockets",
                 wirken_sandbox::confine::abi()
             );
+            if let Some(tree) = tree {
+                words.push_str(&format!(", install {}", tree.display()));
+                read_exec.push(tree);
+            }
+            let mut read_write = vec![scratch.clone(), std::path::PathBuf::from("/dev/null")];
             for (path, writable) in grants {
                 if *writable {
                     read_write.push(path.clone());
@@ -167,36 +179,104 @@ impl Floor {
                 no_network: true,
             };
             let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false)?;
-            Ok((Self { prepared, scratch }, words))
+            Ok((
+                Self {
+                    prepared,
+                    scratch,
+                    watch: None,
+                },
+                words,
+            ))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, path_var, scratch, grants);
+            let _ = (tree, scratch, grants);
             Err("Landlock is a Linux interface".into())
         }
     }
+
+    /// Read the server's stderr for refusals of paths under `home` that
+    /// none of `granted` holds, and log each once under `label` with
+    /// how to grant it.
+    pub fn watch(
+        mut self,
+        label: String,
+        home: std::path::PathBuf,
+        granted: Vec<std::path::PathBuf>,
+    ) -> Self {
+        self.watch = Some(DenialWatch {
+            label,
+            home,
+            granted,
+        });
+        self
+    }
 }
 
-/// The directory above the one `command` resolves to on `path_var`: the
-/// tree a `bin/` it is in belongs to.
+/// The absolute paths a line of stderr says were refused: in a line
+/// that says "permission denied", "EACCES" or "operation not
+/// permitted", each word that starts with `/`, less the quotes and the
+/// punctuation around it. What `cat`, Node and Python print on a
+/// refused open all read this way.
+pub fn refused_paths(line: &str) -> Vec<std::path::PathBuf> {
+    let lower = line.to_ascii_lowercase();
+    if !["permission denied", "eacces", "operation not permitted"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return Vec::new();
+    }
+    line.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '\'' | '"' | '`' | ',' | ':' | ';' | '(' | ')' | '[' | ']'
+                )
+            })
+        })
+        .filter(|w| w.starts_with('/'))
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+/// Read `stderr` into `tail`, and log each refused path `watch` names,
+/// once.
 #[cfg(target_os = "linux")]
-fn installed_tree(command: &str, path_var: Option<&str>) -> Option<std::path::PathBuf> {
-    let resolved = if command.contains('/') {
-        Some(std::path::PathBuf::from(command))
-    } else {
-        path_var?
-            .split(':')
-            .map(|d| std::path::Path::new(d).join(command))
-            .find(|p| p.is_file())
-    }?;
-    let resolved = resolved.canonicalize().ok()?;
-    let dir = resolved.parent()?;
-    Some(dir.parent().unwrap_or(dir).to_path_buf())
+fn read_floored_stderr(
+    stderr: tokio::process::ChildStderr,
+    tail: crate::container::StderrTail,
+    watch: Option<DenialWatch>,
+) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut named = std::collections::HashSet::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            tail.push(line.as_bytes());
+            tail.push(b"\n");
+            let Some(watch) = &watch else { continue };
+            for path in refused_paths(&line) {
+                if path.starts_with(&watch.home)
+                    && !watch.granted.iter().any(|g| path.starts_with(g))
+                    && named.insert(path.clone())
+                {
+                    tracing::warn!(
+                        "MCP server {} was refused {}: its floor does not grant it. To grant \
+                         it, add it to the entry's \"sandbox\": {{\"off\": true, \"paths\": \
+                         [...]}} and sign the entry again",
+                        watch.label,
+                        path.display()
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// What the stdio stream is attached to.
 enum StdioProcess {
-    Host(Child),
+    /// A host child, and for a floored one what it wrote to stderr.
+    Host(Child, Option<crate::container::StderrTail>),
     Container(Box<ContainerHandle>),
 }
 
@@ -222,7 +302,11 @@ impl StdioTransport {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(if floor.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            });
 
         // Strip inherited env, then re-add only the allowlisted
         // shell variables and the per-MCP env. See
@@ -232,7 +316,10 @@ impl StdioTransport {
         let spawn_env = build_spawn_env(std::env::vars(), env);
         cmd.envs(spawn_env);
         #[cfg(target_os = "linux")]
+        let mut watch = None;
+        #[cfg(target_os = "linux")]
         if let Some(floor) = floor {
+            watch = Some(floor.watch);
             cmd.env("HOME", &floor.scratch);
             cmd.env("TMPDIR", &floor.scratch);
             cmd.current_dir(&floor.scratch);
@@ -258,9 +345,20 @@ impl StdioTransport {
             .stdout
             .take()
             .ok_or_else(|| ProxyError::Mcp("no stdout on child".into()))?;
+        #[cfg(target_os = "linux")]
+        let tail = match (child.stderr.take(), watch) {
+            (Some(stderr), Some(watch)) => {
+                let kept = crate::container::StderrTail::default();
+                read_floored_stderr(stderr, kept.clone(), watch);
+                Some(kept)
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let tail = None;
 
         Ok(Self {
-            process: StdioProcess::Host(child),
+            process: StdioProcess::Host(child, tail),
             stdin: Box::pin(stdin),
             reader: Box::pin(BufReader::new(stdout)),
             next_id: 1,
@@ -504,11 +602,11 @@ impl StdioTransport {
         }
     }
 
-    /// The last lines a contained server wrote to stderr; `None` for a
-    /// host child, whose stderr goes where the proxy's does.
+    /// The last lines a contained or floored server wrote to stderr;
+    /// `None` for another host child, whose stderr is not kept.
     pub async fn stderr_tail(&mut self) -> Option<String> {
         match &mut self.process {
-            StdioProcess::Host(_) => None,
+            StdioProcess::Host(_, tail) => tail.as_ref().and_then(|t| t.read()),
             StdioProcess::Container(handle) => handle.stderr_tail().await,
         }
     }
@@ -516,7 +614,7 @@ impl StdioTransport {
     /// The container's id, for a contained server.
     pub fn container_id(&self) -> Option<&str> {
         match &self.process {
-            StdioProcess::Host(_) => None,
+            StdioProcess::Host(..) => None,
             StdioProcess::Container(handle) => Some(&handle.id),
         }
     }
@@ -525,7 +623,7 @@ impl StdioTransport {
     /// how it exited.
     pub async fn shutdown(&mut self) -> Option<ContainerExit> {
         match &mut self.process {
-            StdioProcess::Host(child) => {
+            StdioProcess::Host(child, _) => {
                 let _ = child.kill().await;
                 None
             }
@@ -1377,5 +1475,29 @@ mod tests {
         let found = response_in(&data[2], 4).expect("the batch answers 4");
         assert_eq!(found["result"]["ok"], true);
         assert!(response_in(&data[2], 5).is_none());
+    }
+}
+
+#[cfg(test)]
+mod refused_path_tests {
+    use super::refused_paths;
+    use std::path::PathBuf;
+
+    /// The refusals `cat`, Node and Python print each name their path;
+    /// a line that is not a refusal names none.
+    #[test]
+    fn a_refusal_names_its_path() {
+        for line in [
+            "cat: /home/me/plain: Permission denied",
+            "Error: EACCES: permission denied, open '/home/me/plain'",
+            "PermissionError: [Errno 13] Permission denied: '/home/me/plain'",
+        ] {
+            assert_eq!(
+                refused_paths(line),
+                [PathBuf::from("/home/me/plain")],
+                "{line}"
+            );
+        }
+        assert!(refused_paths("reading /home/me/plain").is_empty());
     }
 }

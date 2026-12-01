@@ -966,7 +966,7 @@ impl StderrTail {
 
     /// The last [`STDERR_TAIL_LINES`] lines, as [`printable_tail`]
     /// gives them.
-    fn read(&self) -> Option<String> {
+    pub(crate) fn read(&self) -> Option<String> {
         let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let text = String::from_utf8_lossy(&kept);
         let text = text.trim_end();
