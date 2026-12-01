@@ -590,6 +590,9 @@ pub enum SandboxModeLabel {
     Gvisor,
     /// `exec` runs on the host. Opt-in only.
     Off,
+    /// `exec` runs on the host under Landlock and a seccomp filter that
+    /// refuses network sockets, with no container runtime.
+    Landlock,
 }
 
 /// What actually ran an `exec`, reported by the code that dispatched

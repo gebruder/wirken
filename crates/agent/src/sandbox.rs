@@ -51,7 +51,7 @@ pub use wirken_sandbox::{DaemonRuntimes, RuntimeStatus};
 /// back unavailable with the reason; the caller refuses, and nothing
 /// here chooses another runtime.
 pub async fn runtime_status(mode: SandboxMode) -> RuntimeStatus {
-    if mode == SandboxMode::Off {
+    if matches!(mode, SandboxMode::Off | SandboxMode::Landlock) {
         return RuntimeStatus::resolve(mode, None);
     }
     let daemon = match Docker::connect_with_local_defaults() {
@@ -313,6 +313,11 @@ pub struct SandboxConfig {
     /// sandbox image, so this override exists for those builds and
     /// for the live tests.
     pub sidecar_binary: Option<std::path::PathBuf>,
+    /// A delegated cgroup with `memory` and `pids` for its children,
+    /// under which each `landlock` exec gets a cgroup of its own with
+    /// `memory_bytes` and `pids_limit`. `None`, or one that cannot be
+    /// used, runs it unlimited, and the lane's sources say so.
+    pub cgroup_parent: Option<std::path::PathBuf>,
     /// Names the data directory on container labels, as MCP server
     /// containers carry it. Empty labels nothing with an instance, and
     /// [`sweep_leftovers`] then removes nothing.
@@ -351,6 +356,7 @@ impl Default for SandboxConfig {
             network: false,
             shell: ShellMode::Auto,
             sidecar_binary: None,
+            cgroup_parent: None,
             instance: String::new(),
             workspace_scope: None,
         }

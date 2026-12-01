@@ -54,6 +54,10 @@ pub fn describe(
     let mode = config.mode.label();
     let text = match config.mode {
         SandboxMode::Off => format!("runs on this host as {host_user}"),
+        SandboxMode::Landlock => format!(
+            "runs on this host as {host_user} under Landlock (workspace read-write, system \
+             read-only, nothing else), no network"
+        ),
         SandboxMode::ExecOnly | SandboxMode::GVisor => {
             let label = match config.mode {
                 SandboxMode::GVisor => "gvisor",
@@ -74,6 +78,7 @@ pub fn describe(
 pub fn network_words(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy>) -> String {
     match config.mode {
         SandboxMode::Off => "the host's own network".to_string(),
+        SandboxMode::Landlock => "no network: every network socket is refused".to_string(),
         SandboxMode::ExecOnly | SandboxMode::GVisor => network(config, egress),
     }
 }
@@ -128,6 +133,7 @@ pub fn runtime_name(mode: SandboxModeLabel) -> &'static str {
         SandboxModeLabel::Gvisor => "gvisor",
         SandboxModeLabel::ExecOnly => "docker",
         SandboxModeLabel::Off => "host",
+        SandboxModeLabel::Landlock => "landlock",
     }
 }
 

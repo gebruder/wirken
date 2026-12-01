@@ -11,7 +11,7 @@ adapters (one OS process per channel) and IPC boundary properties live in
 
 ## Modes
 
-`SandboxMode` is the operator-facing knob. Three values, one default
+`SandboxMode` is the operator-facing knob. Four values, one default
 ([`crates/sandbox/src/lib.rs:42-60`](../crates/sandbox/src/lib.rs), re-exported
 at [`crates/agent/src/sandbox.rs:40`](../crates/agent/src/sandbox.rs)):
 
@@ -19,9 +19,10 @@ at [`crates/agent/src/sandbox.rs:40`](../crates/agent/src/sandbox.rs)):
 |---|---|---|---|
 | `ExecOnly` | yes (since 0.7.5) | Docker `runc` | The `exec` tool runs in an ephemeral container with the hardening below. Other tools run on the host. |
 | `GVisor` | no | Docker `runsc` | Same container settings; the OCI runtime is gVisor. Every guest syscall is intercepted by gVisor's userspace kernel (`Sentry`) instead of reaching the host kernel directly. The seccomp profile is not applied to the workload; see [gVisor delta](#gvisor-delta-sandboxmodegvisor). |
+| `Landlock` | no | none: Linux Landlock and seccomp | The `exec` tool runs on this host with no container runtime, as a child confined before it execs. See [Landlock mode](#landlock-mode-sandboxmodelandlock). |
 | `Off` | no | none | No sandboxing. Opt-in via `"mode":"off"` in `~/.wirken/sandbox.json`. The shell process runs as the agent's UID with the agent's privileges. |
 
-A `mode` that is none of the three is refused when `sandbox.json` is
+A `mode` that is none of the four is refused when `sandbox.json` is
 loaded, with an error naming the file and the value, and `wirken run` does
 not start. A missing file, or one with no `mode` key, is `ExecOnly`
 (`SandboxMode::from_sandbox_json`, `crates/sandbox/src/lib.rs`).
@@ -72,6 +73,51 @@ the host under `off` (`RuntimeStatus::resolve`,
   ```
 
 Operators who want host execution opt in by writing `"mode":"off"`.
+
+## Landlock mode (`SandboxMode::Landlock`)
+
+`"mode": "landlock"` runs each `exec` on this host as a child of the gateway,
+confined between fork and exec by the kernel, with no Docker, no runsc and no
+privilege (`crates/sandbox/src/confine.rs`, `crates/agent/src/landlock_exec.rs`):
+
+- **Files.** A Landlock ruleset lets it read and execute `/usr`, `/bin`,
+  `/sbin`, `/lib`, `/lib32`, `/lib64`, `/etc` and `/opt`, read `/dev/zero`
+  and `/dev/random` and `/dev/urandom`, read and write the workspace, a
+  temporary directory of its own (its `TMPDIR`, removed afterwards) and
+  `/dev/null`, and nothing else. The data directory, the operator's home,
+  `/proc` and `/sys` are not reachable. Its `HOME` is the workspace.
+- **Network.** A seccomp filter refuses every `socket` call but a Unix one,
+  and `io_uring_setup`, with `EACCES`. There is no egress proxy: a channel
+  whose egress mode is `allowlist` or `open` has its `exec` refused, and a
+  credential granted to `exec` refuses it too.
+- **Namespaces.** Where the kernel lets an unprivileged process make them,
+  the child gets a user and a network namespace of its own; where it does
+  not, the ruleset and filter still hold.
+- **Limits.** With `"cgroup_parent"` in `sandbox.json` naming a delegated
+  cgroup with `memory` and `pids` in its `cgroup.subtree_control` (for
+  example one made with `systemd-run --user --scope -p Delegate=yes`), each
+  `exec` gets a cgroup under it with `memory_mb` and `pids_limit`. Without
+  one, or with one that cannot be used, the `exec` runs without those
+  limits; the timeout still holds.
+- **One-way.** `no_new_privs`, the ruleset and the filter cannot be lifted by
+  the command or anything it starts.
+
+The ruleset hard-requires Landlock ABI 3 (Linux 6.2). A kernel without it has
+every `exec` refused with the ABI it offers; it never runs unconfined.
+`wirken doctor` prints the ABI the kernel offers and whether unprivileged
+namespaces are allowed, and each session's `observation_sources` row names
+the ABI, the namespaces and the cgroup an `exec` runs under. The row of each
+`exec` carries mode `landlock` and runtime `host`. Shown by
+`a_landlock_exec_reaches_the_workspace_and_nothing_beside_it`
+(`crates/agent/src/tests.rs`) and
+`a_confined_child_reaches_only_what_its_rules_allow`
+(`crates/sandbox/src/confine.rs`), run on the kernel the tests run on.
+
+What it does not do: the command runs as the operator's uid, so a file the
+ruleset admits is reached with the operator's rights; a process outside the
+ruleset at the same uid is not shielded from it by Landlock beyond what Yama
+and the namespaces give; and nothing restricts which of the system's
+programs it runs.
 
 ## Processes end with the call
 

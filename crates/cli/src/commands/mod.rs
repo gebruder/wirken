@@ -114,6 +114,7 @@ pub fn config() -> GatewayConfig {
 /// it, so a key added to one and not the other fails rather than
 /// quietly joining the set the loader ignores.
 pub(crate) const SANDBOX_KEYS: &[&str] = &[
+    "cgroup_parent",
     "image",
     "memory_mb",
     "mode",
@@ -311,11 +312,18 @@ fn sandbox_json_config(data_dir: &Path) -> Result<SandboxConfig, String> {
         None => defaults.pids_limit,
     };
     let timeout_secs = limit("timeout_secs")?.unwrap_or(defaults.timeout_secs);
+    // A delegated cgroup a `landlock` exec is limited under.
+    let cgroup_parent = val
+        .get("cgroup_parent")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     Ok(SandboxConfig {
         mode,
         network,
         shell,
         sidecar_binary,
+        cgroup_parent,
         image,
         memory_bytes,
         pids_limit,

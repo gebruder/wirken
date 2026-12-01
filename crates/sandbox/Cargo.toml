@@ -17,3 +17,14 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 url = "2"
 wirken-audit = { path = "../audit" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unprivileged kernel confinement for the `landlock` exec mode, the floor
+# under an MCP server run with the sandbox off, and the adapters' and MCP
+# proxy's own confinement: Landlock rulesets, and a seccomp filter that
+# refuses network sockets.
+landlock = "0.4.8"
+seccompiler = "0.5.0"
+
+[dev-dependencies]
+tempfile = { workspace = true }

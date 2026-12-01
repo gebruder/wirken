@@ -73,6 +73,8 @@ enum ExecSandbox {
     Container(Box<DockerSandbox>),
     /// Nowhere: the runtime the mode names cannot run a container.
     Unavailable(RuntimeStatus),
+    /// On the host, confined by Landlock and a network-socket filter.
+    Landlock,
 }
 
 /// Built-in tool implementations.
@@ -753,6 +755,52 @@ impl ToolRegistry {
         self.sandbox.initialized()
     }
 
+    /// Whether `exec` runs confined by Landlock, and what that holds.
+    fn landlock_source(&self) -> wirken_audit::ObservationSource {
+        let source = |live: bool, detail: String| wirken_audit::ObservationSource {
+            name: "landlock".to_string(),
+            live,
+            detail,
+        };
+        if self.sandbox_config.mode != SandboxMode::Landlock {
+            return source(
+                false,
+                format!(
+                    "sandbox mode {} does not confine exec with Landlock",
+                    self.sandbox_config.mode.config_name()
+                ),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let abi = wirken_sandbox::confine::abi();
+            if abi < wirken_sandbox::confine::REQUIRED_ABI {
+                return source(
+                    false,
+                    format!("the kernel offers Landlock ABI {abi}; exec is refused"),
+                );
+            }
+            let namespaces = if crate::landlock_exec::namespaces() {
+                "a user and network namespace of its own".to_string()
+            } else {
+                "no namespace: the kernel refuses an unprivileged one".to_string()
+            };
+            let cgroup = match &self.sandbox_config.cgroup_parent {
+                None => "no cgroup limits: sandbox.json names no cgroup_parent".to_string(),
+                Some(parent) => match crate::landlock_exec::cgroup_usable(parent) {
+                    Ok(()) => format!("memory and pids limited under {}", parent.display()),
+                    Err(e) => format!("no cgroup limits: {e}"),
+                },
+            };
+            source(
+                true,
+                format!("Landlock ABI {abi}, no network sockets, {namespaces}, {cgroup}"),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        source(false, "Landlock is a Linux interface".to_string())
+    }
+
     /// The recorders that watch what this registry's tools do, live or
     /// not, for the lane's `ObservationSources` row.
     pub fn observation_sources(&self) -> Vec<wirken_audit::ObservationSource> {
@@ -762,7 +810,7 @@ impl ToolRegistry {
             detail: detail.to_string(),
         };
         let kept = self.history.read().ok().is_some_and(|h| h.is_some());
-        let host = self.sandbox_config.mode == SandboxMode::Off;
+        let host = matches!(self.sandbox_config.mode, SandboxMode::Off);
         vec![
             if kept {
                 source(
@@ -791,7 +839,19 @@ impl ToolRegistry {
                 false,
                 "a syscall the exec seccomp profile refuses is not recorded",
             ),
-            source("landlock", false, "this build has no Landlock confinement"),
+            self.landlock_source(),
+            match crate::exec_credentials::card_words(&self.exec_grants()) {
+                Some(words) => source(
+                    "exec_credentials",
+                    true,
+                    &format!("{words}; each request is an exec_credential_injected row"),
+                ),
+                None => source(
+                    "exec_credentials",
+                    false,
+                    "no credential is granted to exec",
+                ),
+            },
             source(
                 "terminal_capture",
                 false,
@@ -812,6 +872,13 @@ impl ToolRegistry {
                     return ExecSandbox::Host;
                 }
                 let status = crate::sandbox::runtime_status(self.sandbox_config.mode).await;
+                if self.sandbox_config.mode == SandboxMode::Landlock {
+                    if !status.available {
+                        tracing::warn!("{status}. exec is refused for the lifetime of this agent.");
+                        return ExecSandbox::Unavailable(status);
+                    }
+                    return ExecSandbox::Landlock;
+                }
                 if !status.available {
                     tracing::warn!(
                         "{status}. exec is refused for the lifetime of this agent; fix the \
@@ -1020,14 +1087,30 @@ impl ToolRegistry {
                 )));
             }
             ExecSandbox::Host => {}
+            ExecSandbox::Landlock => {
+                // No egress proxy here: a channel that reaches a host
+                // cannot be served.
+                let egress = self.sandbox_egress.read().ok().and_then(|g| g.clone());
+                if egress.is_some_and(|ctx| ctx.policy.mode.needs_proxy()) {
+                    return Err(AgentError::Sandbox(
+                        "exec refused: sandbox mode landlock has no egress proxy, and this \
+                         channel's egress mode reaches hosts; set it to none"
+                            .into(),
+                    ));
+                }
+            }
         }
+        #[cfg(target_os = "linux")]
+        let landlock = matches!(self.sandbox().await, ExecSandbox::Landlock);
+        #[cfg(not(target_os = "linux"))]
+        let landlock = false;
 
         // A granted credential is set by a route the host has no way to
         // put a command behind.
         if !self.exec_grants().is_empty() {
             return Err(AgentError::Sandbox(
                 "exec refused: a credential is granted to this agent's exec, which reaches it \
-                 only from a container, and the sandbox mode is off"
+                 only from a container, and the sandbox mode runs it on the host"
                     .into(),
             ));
         }
@@ -1058,6 +1141,20 @@ impl ToolRegistry {
         host_exec_env(&mut cmd);
         let reach = crate::sandbox::reach_value();
         cmd.env(crate::sandbox::REACH_ENV, &reach);
+        // Under `landlock`: a private temporary directory, the workspace
+        // as home, and the confinement applied in the child before it
+        // execs. Held until the command ends.
+        #[cfg(target_os = "linux")]
+        let _confined = if landlock {
+            let held = crate::landlock_exec::Confined::new(&self.workspace, &self.sandbox_config)
+                .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
+            held.prepare(&mut cmd);
+            Some(held)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = landlock;
         // The shell leads a process group of its own, so everything it
         // starts and does not move out of the group (`&`, `nohup`, a
         // double fork) can be ended with it. See `HostGroup`.

@@ -109,6 +109,15 @@ tagged.
   `a_mux_sends_each_name_to_its_route`). The approval card names the
   credential, and a granted agent's `exec` never runs on the host
   (`a_granted_exec_credential_is_on_the_card_and_never_on_the_host`).
+- Sandbox mode `landlock` runs `exec` on the host with no container runtime,
+  confined before it execs by a Landlock ruleset (the system read-only, the
+  workspace and a private temporary directory read-write, nothing else) and a
+  seccomp filter that refuses network sockets, in a user and network
+  namespace where the kernel allows and under a delegated `cgroup_parent`
+  where one is named. A kernel without Landlock ABI 3 refuses `exec`
+  (`a_landlock_exec_reaches_the_workspace_and_nothing_beside_it`,
+  `a_confined_child_reaches_only_what_its_rules_allow`). `wirken doctor`
+  reports the Landlock ABI.
 
 ### Changed
 

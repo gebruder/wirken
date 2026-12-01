@@ -431,6 +431,11 @@ pub async fn run() -> Result<()> {
         }
     }
 
+    // Landlock, for sandbox mode `landlock`.
+    print_check("Landlock", "sandbox");
+    print_ok();
+    println!("    {}", landlock_words());
+
     println!();
     if issues == 0 {
         println!("  All checks passed.");
@@ -440,6 +445,35 @@ pub async fn run() -> Result<()> {
     println!();
 
     Ok(())
+}
+
+/// The Landlock ABI this kernel offers, against what sandbox mode
+/// `landlock` needs, and whether it may make a user and network
+/// namespace.
+fn landlock_words() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let abi = wirken_sandbox::confine::abi();
+        let need = wirken_sandbox::confine::REQUIRED_ABI;
+        if abi == 0 {
+            return format!("not offered by this kernel; sandbox mode landlock needs ABI {need}");
+        }
+        let fits = if abi >= need {
+            format!("sandbox mode landlock runs with it (needs ABI {need})")
+        } else {
+            format!("sandbox mode landlock needs ABI {need} and refuses exec")
+        };
+        let namespaces = if wirken_agent::landlock_exec::namespaces() {
+            "unprivileged user and network namespaces allowed"
+        } else {
+            "unprivileged user and network namespaces refused by the kernel"
+        };
+        format!("ABI {abi}: {fits}; {namespaces}")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "a Linux interface; not on this system".to_string()
+    }
 }
 
 fn print_check(name: &str, _detail: &str) {

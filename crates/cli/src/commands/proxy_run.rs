@@ -973,7 +973,11 @@ fn run_sources(plan: &RunPlan, recorded: bool) -> Vec<wirken_audit::ObservationS
             "commands the client runs inside its container are not recorded",
         ),
         source("rollback", plan.workspace_kept.0, &plan.workspace_kept.1),
-        source("landlock", false, "this build has no Landlock confinement"),
+        source(
+            "landlock",
+            false,
+            "the client runs in a container, not under Landlock",
+        ),
     ]
 }
 

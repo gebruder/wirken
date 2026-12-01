@@ -22,6 +22,8 @@ pub mod identity;
 pub mod imported_tool;
 pub mod inbound_interceptor;
 pub mod keycloak_identity;
+#[cfg(target_os = "linux")]
+pub mod landlock_exec;
 pub mod llm;
 pub mod llm_responses;
 pub mod llm_stream;

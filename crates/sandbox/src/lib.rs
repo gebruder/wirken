@@ -23,6 +23,8 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod child_env;
+#[cfg(target_os = "linux")]
+pub mod confine;
 pub mod egress;
 #[cfg(unix)]
 pub mod egress_net;
@@ -59,6 +61,13 @@ pub enum SandboxMode {
     /// gVisor's Sentry rather than reaching the host kernel. Requires
     /// `runsc` registered as a Docker runtime.
     GVisor,
+    /// `exec` runs on the host as a child confined, before it execs, by
+    /// Landlock (the workspace read-write, the system read-only, the
+    /// data directory and the home not at all) and a seccomp filter that
+    /// refuses network sockets. No container runtime. A kernel without
+    /// the Landlock ABI the rules need refuses `exec`; it never runs
+    /// unconfined.
+    Landlock,
 }
 
 impl SandboxMode {
@@ -70,9 +79,10 @@ impl SandboxMode {
         match s {
             "exec-only" => Ok(Self::ExecOnly),
             "gvisor" => Ok(Self::GVisor),
+            "landlock" => Ok(Self::Landlock),
             "off" => Ok(Self::Off),
             other => Err(format!(
-                "unknown sandbox mode {other:?}: the modes are \"exec-only\", \"gvisor\" and \"off\""
+                "unknown sandbox mode {other:?}: the modes are \"exec-only\", \"gvisor\", \"landlock\" and \"off\""
             )),
         }
     }
@@ -85,7 +95,7 @@ impl SandboxMode {
             None => Ok(Self::default()),
             Some(serde_json::Value::String(mode)) => Self::parse(mode),
             Some(other) => Err(format!(
-                "unknown sandbox mode {other}: the modes are \"exec-only\", \"gvisor\" and \"off\""
+                "unknown sandbox mode {other}: the modes are \"exec-only\", \"gvisor\", \"landlock\" and \"off\""
             )),
         }
     }
@@ -105,6 +115,7 @@ impl SandboxMode {
             Self::Off => "off",
             Self::ExecOnly => "exec-only",
             Self::GVisor => "gvisor",
+            Self::Landlock => "landlock",
         }
     }
 
@@ -114,6 +125,7 @@ impl SandboxMode {
             Self::Off => wirken_audit::SandboxModeLabel::Off,
             Self::ExecOnly => wirken_audit::SandboxModeLabel::ExecOnly,
             Self::GVisor => wirken_audit::SandboxModeLabel::Gvisor,
+            Self::Landlock => wirken_audit::SandboxModeLabel::Landlock,
         }
     }
 
@@ -191,6 +203,30 @@ impl RuntimeStatus {
             sidecar_runtime: sidecar_runtime.clone(),
         };
         match (mode, daemon) {
+            (SandboxMode::Landlock, _) => {
+                #[cfg(target_os = "linux")]
+                let have = crate::confine::abi();
+                #[cfg(not(target_os = "linux"))]
+                let have = 0;
+                #[cfg(target_os = "linux")]
+                let need = crate::confine::REQUIRED_ABI;
+                #[cfg(not(target_os = "linux"))]
+                let need = 1;
+                if have >= need {
+                    Self {
+                        mode,
+                        runtime: Some(format!("landlock-abi-{have}")),
+                        available: true,
+                        reason: None,
+                        sidecar_runtime,
+                    }
+                } else {
+                    unavailable(
+                        None,
+                        &format!("the kernel offers Landlock ABI {have}, and exec needs {need}"),
+                    )
+                }
+            }
             (SandboxMode::Off, _) => Self {
                 mode,
                 runtime: None,
@@ -237,6 +273,12 @@ impl RuntimeStatus {
         match (self.mode, self.runtime.as_deref()) {
             (SandboxMode::Off, _) => "this host, no container".to_string(),
             (SandboxMode::GVisor, _) => "gVisor (runsc)".to_string(),
+            (SandboxMode::Landlock, Some(abi)) => {
+                format!("this host under Landlock ({abi}) and a network-socket filter")
+            }
+            (SandboxMode::Landlock, None) => {
+                "this host under Landlock and a network-socket filter".to_string()
+            }
             (SandboxMode::ExecOnly, Some(name)) => format!("Docker default runtime ({name})"),
             (SandboxMode::ExecOnly, None) => "Docker default runtime".to_string(),
         }

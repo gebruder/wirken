@@ -1364,6 +1364,54 @@ async fn a_granted_exec_credential_is_on_the_card_and_never_on_the_host() {
     );
 }
 
+/// Under sandbox mode `landlock`, on a kernel with the Landlock ABI it
+/// needs, `exec` runs on this host and reaches only the workspace and the
+/// system: a file beside the workspace is not read or written, and no
+/// network socket opens. Its row says the mode.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_landlock_exec_reaches_the_workspace_and_nothing_beside_it() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    let abi = wirken_sandbox::confine::abi();
+    if abi < wirken_sandbox::confine::REQUIRED_ABI {
+        eprintln!("skipping: the kernel offers Landlock ABI {abi}");
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let beside = tmp.path().join("beside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::write(beside.join("secret"), "s").unwrap();
+    let tools = ToolRegistry::new(
+        ws.clone(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Landlock,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let script = format!(
+        "echo hi > made.txt; cat {b}/secret; echo read=$?; touch {b}/new; echo write=$?; \
+         touch $TMPDIR/t; echo tmp=$?; \
+         python3 -c 'import socket; socket.socket()' 2>/dev/null; echo net=$?",
+        b = beside.display()
+    );
+    let args = serde_json::json!({ "command": script }).to_string();
+    let result = tools.execute("exec", &args).await.unwrap();
+    assert!(ws.join("made.txt").exists(), "{}", result.output);
+    assert!(result.output.contains("read=1"), "{}", result.output);
+    assert!(result.output.contains("write=1"), "{}", result.output);
+    assert!(result.output.contains("tmp=0"), "{}", result.output);
+    assert!(result.output.contains("net=1"), "{}", result.output);
+    assert!(!beside.join("new").exists());
+    let provenance = result.sandbox.unwrap();
+    assert_eq!(provenance.mode, wirken_audit::SandboxModeLabel::Landlock);
+}
+
 /// With no history set, `write_file` and `exec` keep nothing and write
 /// no change rows.
 #[cfg(unix)]

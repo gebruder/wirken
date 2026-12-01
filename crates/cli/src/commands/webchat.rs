@@ -5946,6 +5946,7 @@ pub async fn status_snapshot(
                 SandboxMode::Off => ("off", Value::Null),
                 SandboxMode::ExecOnly => ("exec-only", Value::from("runc")),
                 SandboxMode::GVisor => ("gvisor", Value::from("runsc")),
+                SandboxMode::Landlock => ("landlock", Value::from("landlock")),
             };
             json!({
                 "mode": mode,
