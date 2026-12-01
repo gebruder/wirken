@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.4] - 2026-12-01
+
 ### Changed
 
 - WebChat draws agent replies with the Markdown grammar of `wirken chat`:
@@ -56,6 +58,15 @@ tagged.
   read-only root are unchanged, and an image that names 1000 keeps its name
   (`whoami_names_the_sandbox_user_in_its_container`). Found in a live Discord
   run by @olive-mm.
+
+### Deferred
+
+- Dependabot alerts #26, #27 and #28, all against rustls 0.22.4 under
+  serenity 0.12.5 in the Discord adapter, stay open as in 3.6.3. The fix for
+  all three is serenity on rustls 0.23, held until the migrated adapter passes
+  a live Discord round-trip.
+- #322 (slack-morphism 2.34.0) is held, as in 3.6.3, until the Slack adapter
+  passes a live round-trip.
 
 ## [3.6.3] - 2026-11-29
 
