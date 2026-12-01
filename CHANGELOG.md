@@ -10,6 +10,17 @@ tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- WebChat draws agent replies with the Markdown grammar of `wirken chat`:
+  headings, bullet and numbered lists, bold, italic, inline code, links as
+  their text then their address, rules, pipe tables and fenced code. A marker
+  counts only when its closer is on the same line, and images, HTML,
+  blockquotes and anything else not recognised show as written. Reply text is
+  only ever text: it never becomes a link, an image, an attribute or markup.
+  Your messages, gateway blocks, the approval card and archive views stay
+  plain.
+
 ### Fixed
 
 - A turn cancelled while the exec sandbox is creating a container leaves no

@@ -76,6 +76,13 @@ event. WebChat leads with what the agent wants, the command and Allow and
 Deny, and keeps those lines in the fold under them. See
 [permissions](permissions-and-identity.md#what-an-approval-prompt-shows).
 
+Agent replies are drawn with the Markdown grammar of
+[`wirken chat`](#wirken-chat): headings, bullet and numbered lists, bold,
+italic, `inline code`, links as their text and then their address, rules, pipe
+tables, and fenced code with a copy button. A link opens nothing. Blockquotes,
+images and HTML are shown as written. Your own messages, gateway blocks, the
+approval card and archive views stay plain.
+
 The Gateway page (`#gateway`) draws the capabilities of the chat it was
 opened from: that chat's agent and conversation.
 

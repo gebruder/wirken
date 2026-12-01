@@ -431,8 +431,22 @@ const HTML: &str = r#"<!DOCTYPE html>
   .msg-user { align-self: flex-end; max-width: 70%; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: var(--bubble); font-size: 14.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
   .msg-assistant { align-self: flex-start; max-width: 78%; width: 100%; font-size: 14.5px; line-height: 1.65; color: var(--fg); }
   .msg-assistant p { margin: 0 0 .7em; white-space: pre-wrap; word-break: break-word; }
-  .msg-assistant p:last-child { margin-bottom: 0; }
+  .msg-assistant > :last-child { margin-bottom: 0; }
   .msg-assistant code { font-size: 13px; background: var(--sunk); padding: 1px 5px; border-radius: var(--radius-sm); }
+  /* Reply Markdown. A link's address is muted text; nothing here opens. */
+  .msg-assistant strong, .msg-assistant .md-h, .md-table th { font-weight: 600; }
+  .msg-assistant .md-h { margin: 1em 0 .35em; }
+  .msg-assistant .md-h:first-child { margin-top: 0; }
+  .msg-assistant hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
+  .md-list { margin: 0 0 .7em; }
+  .md-li { display: flex; gap: .45em; }
+  .md-mark { flex: none; white-space: pre; color: var(--muted); }
+  .md-body { min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  .md-addr { color: var(--muted); word-break: break-all; }
+  .md-table { margin: 0 0 .7em; overflow-x: auto; }
+  .md-table table { border-collapse: collapse; font-size: 13.5px; }
+  .md-table th, .md-table td { text-align: left; vertical-align: top; padding: 4px 14px 4px 0; }
+  .md-table th { border-bottom: 1px solid var(--line); }
   .code { margin: 0 0 .7em; border-radius: 7px; background: var(--sunk); overflow: hidden; }
   .code-head { display: flex; align-items: center; padding: 4px 8px 4px 12px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--line); }
   .code-head button { margin-left: auto; font-size: 11px; color: var(--accent); padding: 2px 6px; border-radius: var(--radius-sm); }
@@ -910,50 +924,176 @@ function fmtDate(iso) {
 }
 function scrollToEnd() { conversation.scrollTop = conversation.scrollHeight; }
 
-// --- Markdown, a deliberately small grammar rendered to nodes ---
-// Paragraphs (blank-line separated), inline code (single backticks),
-// fenced code (triple backticks, optional label, copy button). Nothing
-// else is markup; it renders as the text it is.
+// --- Markdown in agent replies: the grammar of `wirken chat` ---
+// Its rules, from chat/markdown.rs: headings, bullet and numbered
+// lists, rules, pipe tables and fenced code; inline code, bold, italic
+// and links. A marker counts only when its closer is on the same line,
+// and anything not recognised shows as written: images, HTML and
+// blockquotes too. Every node comes from el, so reply text stays text.
+// A link is its text, then its address; it opens nothing.
 function renderMarkdown(container, text) {
   clear(container);
-  const lines = String(text || '').split('\n');
-  let para = [];
-  let fence = null;
-  const flushPara = () => {
-    if (para.length === 0) return;
-    const p = el('p');
-    renderInline(p, para.join('\n'));
-    container.appendChild(p);
-    para = [];
+  const lines = String(text || '').split(/\r?\n/);
+  let para = null;
+  let list = null;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const lang = mdFenceOpen(trimmed);
+    if (lang !== null) {
+      // An open fence runs to the end, so a streamed one draws as code.
+      const body = [];
+      for (i++; i < lines.length && !mdFenceClose(lines[i].trim()); i++) body.push(lines[i]);
+      container.appendChild(codeBlock(lang, body.join('\n')));
+      para = list = null;
+      i++;
+      continue;
+    }
+    if (mdTableStart(lines, i)) {
+      const rows = [];
+      for (; i < lines.length && lines[i].trim().startsWith('|'); i++) rows.push(lines[i]);
+      container.appendChild(mdTable(rows));
+      para = list = null;
+      continue;
+    }
+    i++;
+    const heading = mdHeading(trimmed);
+    const item = mdListItem(line);
+    if (trimmed === '') {
+      para = list = null;
+    } else if (mdRule(trimmed)) {
+      container.appendChild(el('hr'));
+      para = list = null;
+    } else if (heading !== null) {
+      const h = container.appendChild(el('p', 'md-h'));
+      mdInline(h, heading);
+      para = list = null;
+    } else if (item) {
+      if (!list) list = container.appendChild(el('div', 'md-list'));
+      const row = list.appendChild(el('div', 'md-li'));
+      // Two spaces a column: a space is narrower than a terminal cell.
+      row.appendChild(el('span', 'md-mark', '  '.repeat(item.indent) + item.glyph));
+      mdInline(row.appendChild(el('span', 'md-body')), item.text);
+      para = null;
+    } else {
+      if (para) para.appendChild(el('br'));
+      else para = container.appendChild(el('p'));
+      mdInline(para, line);
+      list = null;
+    }
+  }
+}
+// The language of a fence opening on this line, or null.
+function mdFenceOpen(trimmed) {
+  if (!trimmed.startsWith('```')) return null;
+  const rest = trimmed.slice(3);
+  return rest.includes('`') ? null : rest.trim();
+}
+function mdFenceClose(trimmed) { return /^`{3,}$/.test(trimmed); }
+// A pipe row followed by a delimiter row.
+function mdTableStart(lines, i) {
+  return lines[i].trim().startsWith('|') && i + 1 < lines.length && mdDelimiter(mdCells(lines[i + 1]));
+}
+function mdDelimiter(cells) { return cells.every(c => /^:*-+:*$/.test(c)); }
+function mdCells(line) {
+  let t = line.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|')) t = t.slice(0, -1);
+  return t.split('|').map(c => c.trim());
+}
+// The header row, then the body; the delimiter row is dropped.
+function mdTable(block) {
+  const rows = block.filter((_, n) => n !== 1).map(mdCells);
+  const width = Math.max(1, ...rows.map(r => r.length));
+  const box = el('div', 'md-table');
+  const table = box.appendChild(el('table'));
+  const head = table.appendChild(el('thead'));
+  const body = table.appendChild(el('tbody'));
+  rows.forEach((row, r) => {
+    const tr = (r === 0 ? head : body).appendChild(el('tr'));
+    for (let c = 0; c < width; c++) mdInline(tr.appendChild(el(r === 0 ? 'th' : 'td')), row[c] || '');
+  });
+  return box;
+}
+// Three or more of one of - * _, spaces allowed.
+function mdRule(trimmed) {
+  const compact = trimmed.replace(/\s/g, '');
+  return compact.length >= 3 && /^(-+|\*+|_+)$/.test(compact);
+}
+function mdHeading(trimmed) {
+  const m = /^#{1,6} ([\s\S]*)$/.exec(trimmed);
+  return m ? m[1].trim() : null;
+}
+// Bullets become a dot; numbers show as written.
+function mdListItem(line) {
+  const rest = line.trimStart();
+  const indent = line.length - rest.length;
+  const bullet = /^[-*+] ([\s\S]*)$/.exec(rest);
+  if (bullet) return { indent, glyph: '•', text: bullet[1] };
+  const number = /^(\d+[.)]) ([\s\S]*)$/.exec(rest);
+  return number ? { indent, glyph: number[1], text: number[2] } : null;
+}
+// One line's inline styles. A marker opens only before a non-space and
+// closes only after one, on this line.
+function mdInline(parent, text) {
+  const g = Array.from(text);
+  let plain = '';
+  const put = node => {
+    if (plain) parent.appendChild(el('span', null, plain));
+    plain = '';
+    if (node) parent.appendChild(node);
   };
-  for (const line of lines) {
-    if (fence) {
-      if (line.trim().startsWith('```')) {
-        container.appendChild(codeBlock(fence.lang, fence.lines.join('\n')));
-        fence = null;
-      } else {
-        fence.lines.push(line);
+  let i = 0;
+  while (i < g.length) {
+    const c = g[i];
+    if (c === '`') {
+      const j = g.indexOf('`', i + 1);
+      if (j > i + 1) {
+        put(el('code', null, g.slice(i + 1, j).join('')));
+        i = j + 1;
+        continue;
       }
-      continue;
     }
-    if (line.trim().startsWith('```')) {
-      flushPara();
-      fence = { lang: line.trim().slice(3).trim(), lines: [] };
-      continue;
+    if (c === '[') {
+      const close = g.indexOf(']', i + 1);
+      const end = close > 0 && g[close + 1] === '(' ? g.indexOf(')', close + 2) : -1;
+      if (end > 0) {
+        put(el('span', 'md-link', g.slice(i + 1, close).join('')));
+        put(el('span', 'md-addr', ' (' + g.slice(close + 2, end).join('') + ')'));
+        i = end + 1;
+        continue;
+      }
     }
-    if (line.trim() === '') { flushPara(); continue; }
-    para.push(line);
+    if (c === '*' || c === '_') {
+      const double = g[i + 1] === c;
+      const from = i + (double ? 2 : 1);
+      const opens = from < g.length && g[from] !== ' ' && (c === '*' || i === 0 || !mdWord(g[i - 1]));
+      const close = opens ? mdCloser(g, from, c, double) : -1;
+      // `_` needs a space inside it, so `__init__` stays as written.
+      if (close > 0 && (c === '*' || g.slice(from, close).includes(' '))) {
+        put(el(double ? 'strong' : 'em', null, g.slice(from, close).join('')));
+        i = close + (double ? 2 : 1);
+        continue;
+      }
+    }
+    plain += c;
+    i++;
   }
-  if (fence) container.appendChild(codeBlock(fence.lang, fence.lines.join('\n')));
-  flushPara();
+  put(null);
 }
-function renderInline(p, text) {
-  const parts = text.split('`');
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i] === '' ) continue;
-    p.appendChild(i % 2 === 1 ? el('code', null, parts[i]) : document.createTextNode(parts[i]));
+// Where a marker run closes: not after a space and, for `_`, not
+// before a word character.
+function mdCloser(g, from, marker, double) {
+  const run = double ? 2 : 1;
+  for (let j = from + 1; j < g.length; j++) {
+    if (g[j] !== marker || (double && g[j + 1] !== marker) || g[j - 1] === ' ') continue;
+    if (marker === '_' && j + run < g.length && mdWord(g[j + run])) continue;
+    return j;
   }
+  return -1;
 }
+function mdWord(c) { return /[\p{Alphabetic}\p{N}]/u.test(c); }
 function codeBlock(lang, body) {
   const box = el('div', 'code');
   const head = el('div', 'code-head');
@@ -7842,6 +7982,215 @@ mod tests {
                 .collect();
             assert!(hits.is_empty(), "{sink} appears in the page: {hits:#?}");
         }
+    }
+
+    /// The reply Markdown section of the page script: `renderMarkdown`
+    /// and its `md` helpers, up to the shared code block.
+    fn markdown_script() -> &'static str {
+        let script = page_script();
+        let start = script
+            .find("function renderMarkdown(container, text) {")
+            .expect("renderMarkdown exists");
+        let end = script
+            .find("function codeBlock(")
+            .expect("codeBlock exists");
+        assert!(start < end, "the helpers sit between the two");
+        &script[start..end]
+    }
+
+    /// The function `name` in the reply Markdown section, up to the next.
+    fn markdown_fn(name: &str) -> &'static str {
+        let section = markdown_script();
+        let start = section
+            .find(&format!("function {name}("))
+            .unwrap_or_else(|| panic!("{name} exists"));
+        let len = section[start + 1..]
+            .find("\nfunction ")
+            .map_or(section.len() - start, |n| n + 1);
+        &section[start..start + len]
+    }
+
+    #[test]
+    fn reply_headings_lists_and_rules_are_drawn() {
+        let draw = markdown_fn("renderMarkdown");
+        // One to six hashes and a space; the hashes are dropped.
+        assert!(markdown_fn("mdHeading").contains(r"/^#{1,6} ([\s\S]*)$/"));
+        assert!(draw.contains("container.appendChild(el('p', 'md-h'))"));
+        // Bullets become a dot; numbers with `.` or `)` show as written.
+        let item = markdown_fn("mdListItem");
+        assert!(item.contains(r"/^[-*+] ([\s\S]*)$/"));
+        assert!(item.contains("glyph: '•'"));
+        assert!(item.contains(r"/^(\d+[.)]) ([\s\S]*)$/"));
+        assert!(item.contains("glyph: number[1]"));
+        // The item hangs: its mark and its text are separate columns.
+        assert!(draw.contains("el('span', 'md-mark', '  '.repeat(item.indent) + item.glyph)"));
+        assert!(draw.contains("el('span', 'md-body')"));
+        assert!(page_style().contains(".md-li { display: flex;"));
+        // Three or more of one of `-`, `*`, `_`, checked before a list
+        // item so `- - -` is a rule.
+        assert!(markdown_fn("mdRule").contains(r"/^(-+|\*+|_+)$/"));
+        let rule = draw.find("mdRule(trimmed)").expect("rules are drawn");
+        assert!(rule < draw.find("} else if (item) {").expect("items are drawn"));
+        assert!(draw.contains("container.appendChild(el('hr'))"));
+        assert!(page_style().contains("border-top: 1px solid var(--line);"));
+    }
+
+    #[test]
+    fn a_reply_table_draws_its_header_over_its_body() {
+        // A pipe row followed by a delimiter row starts one.
+        assert!(
+            markdown_fn("mdTableStart").contains("mdDelimiter(mdCells(lines[i + 1]))"),
+            "a pipe line without a delimiter row stays a paragraph"
+        );
+        assert!(markdown_fn("mdDelimiter").contains("/^:*-+:*$/"));
+        let table = markdown_fn("mdTable");
+        assert!(
+            table.contains("filter((_, n) => n !== 1)"),
+            "the delimiter row is dropped"
+        );
+        assert!(table.contains("(r === 0 ? head : body)"));
+        assert!(table.contains("el(r === 0 ? 'th' : 'td')"));
+        assert!(table.contains("row[c] || ''"), "a short row is padded");
+        assert!(page_style().contains(".md-table th { border-bottom: 1px solid var(--line); }"));
+    }
+
+    #[test]
+    fn a_reply_fence_is_code_and_an_open_one_runs_to_the_end() {
+        let draw = markdown_fn("renderMarkdown");
+        // Opens on backticks with no backtick after them, closes on a
+        // line of backticks only.
+        assert!(markdown_fn("mdFenceOpen").contains("rest.includes('`') ? null : rest.trim()"));
+        assert!(markdown_fn("mdFenceClose").contains("/^`{3,}$/"));
+        // The body runs until a close or the end of the reply, so a
+        // fence still streaming draws as code.
+        assert!(draw.contains(
+            "for (i++; i < lines.length && !mdFenceClose(lines[i].trim()); i++) body.push(lines[i]);\n      container.appendChild(codeBlock(lang, body.join('\\n')));"
+        ));
+    }
+
+    #[test]
+    fn reply_emphasis_and_inline_code_drop_their_markers() {
+        let inline = markdown_fn("mdInline");
+        assert!(inline.contains("put(el('code', null, g.slice(i + 1, j).join('')));"));
+        assert!(
+            inline.contains(
+                "put(el(double ? 'strong' : 'em', null, g.slice(from, close).join('')));"
+            )
+        );
+        // `_` emphasis needs a space inside and no word before it, so
+        // `snake_case` and `__init__` stay as written.
+        assert!(inline.contains("(c === '*' || i === 0 || !mdWord(g[i - 1]))"));
+        assert!(inline.contains("(c === '*' || g.slice(from, close).includes(' '))"));
+    }
+
+    #[test]
+    fn a_reply_link_is_its_text_then_its_address() {
+        let inline = markdown_fn("mdInline");
+        assert!(inline.contains("put(el('span', 'md-link', g.slice(i + 1, close).join('')));"));
+        assert!(inline.contains(
+            "put(el('span', 'md-addr', ' (' + g.slice(close + 2, end).join('') + ')'));"
+        ));
+    }
+
+    /// The inline pass gets one line at a time, so a closer on a later
+    /// line cannot pair with a marker: `2 ** 3` and a lone backtick
+    /// stay as typed, in a finished reply and in a streamed one.
+    #[test]
+    fn a_reply_marker_counts_only_with_its_closer_on_its_line() {
+        let draw = markdown_fn("renderMarkdown");
+        assert!(draw.contains("split(/\\r?\\n/)"));
+        assert!(draw.contains("mdInline(para, line);"));
+        assert!(draw.contains("mdInline(h, heading);"));
+        assert_eq!(
+            draw.matches(".join(").count(),
+            1,
+            "only a fence's body is joined across lines"
+        );
+        // A marker without its closer falls through to plain text.
+        let inline = markdown_fn("mdInline");
+        assert!(inline.contains("plain += c;"));
+        assert!(markdown_fn("mdCloser").contains("return -1;"));
+    }
+
+    /// Reply text becomes the text of elements from a fixed list, built
+    /// by `el`. Nothing in the section names a link or an image, sets an
+    /// attribute or a style, or writes markup.
+    #[test]
+    fn reply_text_cannot_reach_href_src_an_attribute_or_a_markup_sink() {
+        let section = markdown_script();
+        for sink in [
+            "href",
+            "src",
+            "Attribute",
+            ".style",
+            "dataset",
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacent",
+            "createElement",
+            "createTextNode",
+            "textContent",
+            "'a'",
+            "'img'",
+        ] {
+            assert!(
+                !section.contains(sink),
+                "{sink} appears in the reply Markdown"
+            );
+        }
+        let allowed = [
+            "'p'", "'br'", "'div'", "'span'", "'hr'", "'code'", "'table'", "'thead'", "'tbody'",
+            "'tr'",
+        ];
+        let ternaries = ["r === 0 ? 'th' : 'td'", "double ? 'strong' : 'em'"];
+        let calls: Vec<&str> = section
+            .match_indices("el(")
+            .filter(|(at, _)| {
+                !section[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .map(|(at, _)| {
+                let args = &section[at + 3..];
+                let end = args.find([',', ')']).expect("the call has an argument");
+                args[..end].trim()
+            })
+            .collect();
+        assert!(calls.len() > 10, "the section builds through el: {calls:?}");
+        for tag in calls {
+            assert!(
+                allowed.contains(&tag) || ternaries.contains(&tag),
+                "el builds {tag} from reply text"
+            );
+        }
+    }
+
+    /// Assistant replies are the only text drawn as Markdown: a stored
+    /// reply and a streamed one. The user's bubble is its text.
+    #[test]
+    fn only_assistant_replies_are_drawn_as_markdown() {
+        let script = page_script();
+        let calls: Vec<&str> = script
+            .lines()
+            .filter(|l| l.contains("renderMarkdown(") && !l.contains("function renderMarkdown("))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "renderMarkdown(node, text || '');",
+                "renderMarkdown(liveAssistant, liveReceived);"
+            ]
+        );
+        assert!(
+            script.contains(
+                "function addAssistant(text) {\n  const node = el('div', 'msg-assistant');"
+            )
+        );
+        assert!(script.contains("const node = el('div', 'msg-user', text);"));
+        // A stored reply reaches addAssistant from the live transcript
+        // only; the archive views build their own rows.
+        assert_eq!(script.matches("addAssistant(").count(), 3);
+        assert!(script.contains("if (!liveAssistant) liveAssistant = addAssistant('');"));
+        assert!(script.contains(": addAssistant(ev.content);"));
     }
 
     /// The archive views say what they are. Every value out of an
