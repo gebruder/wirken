@@ -391,6 +391,21 @@ fn redacted_row(event: &wirken_audit::SessionEvent) -> Option<wirken_audit::Sess
         SessionEvent::ToolResult { .. } => {
             value["output"] = serde_json::json!(REDACTED);
         }
+        // The paths go; the hashes stay, as on a body's row, with the
+        // content they name destroyed.
+        SessionEvent::WorkspaceChanged { .. } => {
+            for change in value["changes"].as_array_mut()? {
+                change["path"] = serde_json::json!(REDACTED);
+            }
+            if let Some(unobserved) = value
+                .get_mut("unobserved")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for path in unobserved {
+                    *path = serde_json::json!(REDACTED);
+                }
+            }
+        }
         _ => return None,
     }
     serde_json::from_value(value).ok()
@@ -403,14 +418,31 @@ fn redacted_row(event: &wirken_audit::SessionEvent) -> Option<wirken_audit::Sess
 /// reason. A row a redaction already rewrote is left as it is. Returns
 /// how many rows were rewritten.
 pub(crate) fn redact_rows(lane: &str, reason: &str) -> Result<usize> {
-    use wirken_audit::SessionLog as _;
     let log = super::open_signed_session_log(&config())?;
+    redact_rows_in(
+        &log,
+        &config().data_dir,
+        lane,
+        reason,
+        &super::local_operator(),
+    )
+}
+
+/// [`redact_rows`] over `log`, destroying kept workspace content in
+/// `data_dir`'s history.
+fn redact_rows_in(
+    log: &wirken_audit::SqliteSessionLog,
+    data_dir: &std::path::Path,
+    lane: &str,
+    reason: &str,
+    operator: &str,
+) -> Result<usize> {
+    use wirken_audit::SessionLog as _;
     let handle = log.handle_for(wirken_audit::SessionId::new(lane.to_string()));
     let rows = log
         .get_since(&handle, 0)
         .context("session log query failed")?;
     let done = wirken_audit::search::rewritten(&rows);
-    let operator = super::local_operator();
     let mut rewritten = 0;
     for row in &rows {
         if done.contains(&row.seq) {
@@ -419,7 +451,18 @@ pub(crate) fn redact_rows(lane: &str, reason: &str) -> Result<usize> {
         let Some(replacement) = redacted_row(&row.event) else {
             continue;
         };
-        log.redact(&handle, row.seq, &replacement, &operator, reason)
+        // The content a change row names is destroyed before the row is
+        // rewritten, as a body's key is.
+        let kept = super::rollback::kept_hashes(&row.event);
+        if !kept.is_empty() {
+            wirken_agent::workspace_history::destroy_in(data_dir, &kept).map_err(|e| {
+                anyhow::anyhow!(
+                    "the content row {} of {lane} names was not destroyed: {e}",
+                    row.seq
+                )
+            })?;
+        }
+        log.redact(&handle, row.seq, &replacement, operator, reason)
             .with_context(|| format!("row {} of {lane} was not rewritten", row.seq))?;
         rewritten += 1;
     }
@@ -589,6 +632,65 @@ pub fn token_list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Redacting a lane that holds a change row destroys the kept
+    /// content the row names, removes its objects, and leaves the row
+    /// with its paths gone and its hashes in place.
+    #[test]
+    fn redacting_a_change_row_destroys_the_content_it_names() {
+        use wirken_agent::workspace_history::{Kept, WorkspaceHistory};
+        use wirken_audit::{HashHex, SessionEvent, SessionLog as _, WorkspaceChange};
+        let tmp = tempfile::tempdir().unwrap();
+        let history =
+            WorkspaceHistory::open(tmp.path(), zeroize::Zeroizing::new(vec![3; 32])).unwrap();
+        let (before, _) = history.keep(b"what was there").unwrap();
+        let (after, _) = history.keep(b"what the agent wrote").unwrap();
+        let log = wirken_audit::SqliteSessionLog::open_in_memory_with_signer(std::sync::Arc::new(
+            wirken_audit::AuditSigningKey::generate(),
+        ))
+        .unwrap();
+        let handle = log.handle_for(wirken_audit::SessionId::new("a/web/1".to_string()));
+        log.append(
+            &handle,
+            wirken_audit::TrustLevel::Tool,
+            SessionEvent::WorkspaceChanged {
+                agent_id: "a".into(),
+                tool: "write_file".into(),
+                changes: vec![WorkspaceChange {
+                    path: "plans/q3.md".into(),
+                    before: Some(HashHex(before.clone())),
+                    after: Some(HashHex(after.clone())),
+                }],
+                excluded: Vec::new(),
+                unobserved: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let rewritten = redact_rows_in(&log, tmp.path(), "a/web/1", "asked", "op").unwrap();
+        assert_eq!(rewritten, 1);
+        for sha in [&before, &after] {
+            assert_eq!(history.state(sha).unwrap(), Kept::Destroyed);
+            assert_eq!(history.read(sha).unwrap(), None);
+        }
+        let row = log
+            .get_since(&handle, 0)
+            .unwrap()
+            .into_iter()
+            .find_map(|r| match r.event {
+                SessionEvent::WorkspaceChanged { changes, .. } => Some(changes),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(row[0].path, "[redacted]");
+        assert_eq!(row[0].before, Some(HashHex(before)));
+        assert!(
+            !std::fs::read_dir(tmp.path().join("workspace-history"))
+                .unwrap()
+                .flatten()
+                .any(|d| std::fs::read_dir(d.path()).unwrap().next().is_some())
+        );
+    }
 
     #[test]
     fn a_token_is_described_by_what_it_allows() {

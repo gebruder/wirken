@@ -6870,6 +6870,13 @@ pub fn session_events(
             SessionEvent::PermissionApprovalRefused { .. } => None,
             // Written to the heads lane, which no conversation shows.
             SessionEvent::LaneHeadRecorded { .. } => None,
+            // The thread shows the call and its result; what it changed on
+            // disk is read from the chain.
+            SessionEvent::WorkspaceChanged { .. } | SessionEvent::WorkspaceUnobserved { .. } => {
+                None
+            }
+            // Written to the operator lane, which no conversation shows.
+            SessionEvent::WorkspaceRestored { .. } => None,
             // Written to the verify lane, which no conversation shows.
             SessionEvent::ExecLocationDisagreement { .. } => None,
             SessionEvent::BinaryInstalled { .. } => None,

@@ -605,6 +605,16 @@ pub enum SandboxRuntimeLabel {
     Host,
 }
 
+/// One file of an agent's workspace that a tool changed, or that a
+/// rollback put back: its path from the workspace root, and the SHA-256
+/// of its content before and after. `None` is no file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceChange {
+    pub path: String,
+    pub before: Option<HashHex>,
+    pub after: Option<HashHex>,
+}
+
 /// Where an `exec` tool call ran.
 ///
 /// Written by the code that dispatched the command rather than read
@@ -2258,6 +2268,61 @@ pub enum SessionEvent {
     SessionLivenessUnavailable {
         /// The open error.
         error: String,
+    },
+    /// What a `write_file` or an `exec` changed in the agent's
+    /// workspace, on the session's lane after the call. The content
+    /// each change replaced is kept, encrypted under a key of its own,
+    /// for `wirken agents rollback`.
+    ///
+    /// - `agent_id` is the agent whose workspace it is. A sub-agent's
+    ///   lane names its parent; this names the child.
+    /// - `tool` is `write_file` or `exec`.
+    /// - `excluded` names the directories the walk around an `exec`
+    ///   left out, at any depth. Empty for `write_file`.
+    /// - `unobserved` names files the call changed whose content was
+    ///   not kept: over the size a file is kept at.
+    WorkspaceChanged {
+        agent_id: String,
+        tool: String,
+        changes: Vec<WorkspaceChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unobserved: Vec<String>,
+    },
+    /// A call whose changes to the workspace were not recorded, and
+    /// why: the walk around an `exec` went over its file or byte limit,
+    /// or the workspace could not be read.
+    WorkspaceUnobserved {
+        agent_id: String,
+        tool: String,
+        reason: String,
+    },
+    /// `wirken agents rollback`, on the operator lane, sealed by a
+    /// chain head.
+    ///
+    /// - `scope` is the session the rows were taken from, or the agent
+    ///   id when every session of the agent was.
+    /// - `to_seq` is the row the rollback went back to on that session.
+    /// - `restored` holds each file put back, `before` being what was
+    ///   there and `after` what was written, `None` for a file removed.
+    /// - `conflicts` names files changed since the call that wrote them,
+    ///   left as they are; `unavailable` names files whose earlier
+    ///   content is not kept, removed by a redaction or never kept.
+    /// - `forced` is `--force`: conflicts were overwritten.
+    WorkspaceRestored {
+        agent_id: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_seq: Option<u64>,
+        restored: Vec<WorkspaceChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        conflicts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unavailable: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        forced: bool,
+        run_by: String,
     },
     /// `wirken agents stop`, on the operator lane, sealed by a chain
     /// head. Nothing runs under `agent_id` until it is resumed.

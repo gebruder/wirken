@@ -21,6 +21,18 @@ tagged.
   holds its newest recorded head
   (`a_redaction_and_a_rewind_leave_the_recorded_heads_whole`). The
   `lane_head_recorded` rows are forwarded to a typed SIEM by default.
+- `write_file` and `exec` keep the content they replace in the agent's
+  workspace, each file encrypted under a key of its own in
+  `workspace-history/`, wrapped under the vault entry `workspace-history-key`,
+  and record each change as a `workspace_changed` row with the hash before and
+  after (`write_file_and_exec_keep_what_they_replace_and_name_it_on_the_chain`).
+  A `write_file` whose prior content cannot be kept does not write. An `exec`
+  is walked before and after, leaving out `.git`, `node_modules`, `target`,
+  `.venv` and `__pycache__`; a walk over 20,000 files or 512 MiB read is a
+  `workspace_unobserved` row, and a file over 64 MiB is named as unobserved.
+  Redacting a `workspace_changed` row with `wirken proxy archive redact
+  --session` destroys the content it names
+  (`redacting_a_change_row_destroys_the_content_it_names`).
 
 ## [3.6.4] - 2026-12-01
 

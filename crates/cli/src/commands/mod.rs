@@ -53,6 +53,7 @@ pub mod proxy_oidc;
 #[cfg(unix)]
 pub mod proxy_run;
 pub mod proxy_server;
+pub mod rollback;
 pub mod run;
 pub mod senders;
 pub mod service;

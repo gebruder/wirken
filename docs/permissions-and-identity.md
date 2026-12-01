@@ -385,6 +385,42 @@ clear the `WIRKEN_EXEC` marker, so a model-driven `exec` can stop or resume
 an agent; that is the same residual as a `setsid` child escaping the process
 group.
 
+### Rolling back what an agent wrote
+
+Stopping an agent holds it; what it already changed stays changed. So that a
+change can be undone, `write_file` and `exec` keep the content they replace in
+the agent's workspace:
+
+- `write_file` keeps the file it is about to overwrite, then writes. A file
+  whose content cannot be kept is not written, and the call fails saying so.
+- `exec` walks the workspace before and after the command and keeps the
+  content of every file whose size or times moved. The walk leaves out
+  `.git`, `node_modules`, `target`, `.venv` and `__pycache__` at any depth,
+  does not follow links, and reads only files changed since the last walk.
+  A file over 64 MiB is watched by its size and times and not kept.
+
+Each call that changed something writes one `workspace_changed` row on its
+session's lane, after the call, naming each file with the SHA-256 of its
+content before and after. A walk over 20,000 files or 512 MiB of changed
+content, or a workspace that cannot be read, writes a `workspace_unobserved`
+row with the reason instead.
+
+Kept content is under `workspace-history/` in the data directory, one file per
+content, named by its hash and encrypted with XChaCha20-Poly1305 under a key
+of its own. Each key is in `workspace_history_keys.db`, wrapped under the
+vault entry `workspace-history-key`, which `wirken run` makes on first use.
+Reading kept content takes the vault and both: back them up together. With
+the vault locked at start nothing is kept, and the gateway logs that it is
+not. Redacting a `workspace_changed` row destroys the keys of the content it
+names and removes their files
+([proxy-archive.md](proxy-archive.md#redacting-a-session)).
+
+What is not kept: a change made by anything other than `write_file` and
+`exec` (an image `generate_image` saves, the operator's own edits), a change
+an `exec` makes between two of its own writes to one file, and files under
+the left-out directories. Kept content stays until it is redacted; nothing
+removes it when rows are pruned.
+
 ### Channel process isolation
 
 Each adapter runs in its own OS process with a distinct ed25519 IPC identity. A compromised adapter can only deliver inbound frames for its own channel and request outbound sends for its own channel. It cannot invoke tools directly, cannot read other channels' sessions through the IPC surface, and cannot request other channels' credentials through the IPC surface.

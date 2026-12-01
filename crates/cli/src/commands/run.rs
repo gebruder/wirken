@@ -2200,10 +2200,18 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         })
         .as_ref(),
     ) {
-        Ok(store) => factory.attach_credential_resolver(Arc::new(VaultCredentialResolver {
-            store: std::sync::Mutex::new(store),
-            leak: leak_matcher.clone(),
-        })),
+        Ok(store) => {
+            match super::rollback::open_history(&store, &cfg.data_dir) {
+                Ok(history) => factory.attach_workspace_history(Arc::new(history)),
+                Err(e) => tracing::warn!(
+                    "write_file and exec keep nothing for wirken agents rollback: {e}"
+                ),
+            }
+            factory.attach_credential_resolver(Arc::new(VaultCredentialResolver {
+                store: std::sync::Mutex::new(store),
+                leak: leak_matcher.clone(),
+            }))
+        }
         Err(e) => tracing::warn!(
             vault = %cfg.vault_db_path().display(),
             "http_request credential resolver disabled (vault unavailable): {e}"

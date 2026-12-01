@@ -52,6 +52,11 @@ cap-std = "4.0"
 # writes are refused at the connection layer, not by string-pattern
 # checks on the SQL.
 rusqlite = { workspace = true }
+# The prior content of what `write_file` and `exec` change, each kept
+# under a key of its own (`workspace_history`), as the proxy archive
+# keeps bodies.
+chacha20poly1305 = { workspace = true }
+zeroize = { workspace = true }
 # Tinfoil confidential-inference SDK. Three-step verification (AMD
 # SEV-SNP attestation + Sigstore code provenance + measurement
 # comparison) bundled into client construction; the returned client

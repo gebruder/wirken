@@ -138,6 +138,10 @@ pub struct ToolRegistry {
     /// Imported-archive store and this turn's attribution. `None`
     /// leaves the imported tools reporting themselves unconfigured.
     imported: RwLock<Option<crate::imported_tool::ImportedContext>>,
+    /// Where `write_file` and `exec` keep the content they replace,
+    /// recorded on the session's lane through the `http_audit`
+    /// context. `None` keeps nothing and records nothing.
+    history: RwLock<Option<Arc<crate::workspace_history::WorkspaceHistory>>>,
 }
 
 impl ToolRegistry {
@@ -500,7 +504,38 @@ impl ToolRegistry {
             sandbox_egress: RwLock::new(None),
             imported: RwLock::new(None),
             memory: RwLock::new(None),
+            history: RwLock::new(None),
         })
+    }
+
+    /// Keep what `write_file` and `exec` replace in this workspace.
+    pub fn set_workspace_history(&self, history: Arc<crate::workspace_history::WorkspaceHistory>) {
+        if let Ok(mut g) = self.history.write() {
+            *g = Some(history);
+        }
+    }
+
+    /// The history and the lane its rows go on, when both are set.
+    fn history_ctx(
+        &self,
+    ) -> Option<(
+        Arc<crate::workspace_history::WorkspaceHistory>,
+        crate::http_tool::HttpAuditCtx,
+    )> {
+        let history = self.history.read().ok()?.clone()?;
+        let audit = self.http_audit.read().ok()?.clone()?;
+        Some((history, audit))
+    }
+
+    /// Record what a call changed in the workspace. A row that cannot
+    /// be written is logged: the change has already happened.
+    fn record_workspace(audit: &crate::http_tool::HttpAuditCtx, event: wirken_audit::SessionEvent) {
+        if let Err(e) = audit
+            .log
+            .append(&audit.handle, wirken_audit::TrustLevel::Tool, event)
+        {
+            tracing::error!("the workspace change row was not written: {e}");
+        }
     }
 
     /// Inject the host-side credential resolver used by `http_request`.
@@ -723,7 +758,7 @@ impl ToolRegistry {
             .map_err(|e| AgentError::Tool(format!("invalid arguments: {e}")))?;
 
         match name {
-            "exec" => self.exec_command(&args).await,
+            "exec" => self.exec_recorded(&args).await,
             "read_file" => self.read_file(&args).await,
             "write_file" => self.write_file(&args).await,
             "list_files" => self.list_files(&args).await,
@@ -759,6 +794,59 @@ impl ToolRegistry {
             "generate_image" => self.generate_image(&args).await,
             _ => Err(AgentError::ToolNotFound(name.to_string())),
         }
+    }
+
+    /// `exec`, with the workspace walked before and after it when a
+    /// history is set: the content each change replaced is kept, and
+    /// one `WorkspaceChanged` row names the changes, or one
+    /// `WorkspaceUnobserved` row says why they were not recorded.
+    async fn exec_recorded(&self, args: &serde_json::Value) -> Result<ToolResult, AgentError> {
+        let Some((history, audit)) = self.history_ctx() else {
+            return self.exec_command(args).await;
+        };
+        let limits = crate::workspace_history::Limits::default();
+        let walk = |history: Arc<crate::workspace_history::WorkspaceHistory>,
+                    workspace: PathBuf| async move {
+            tokio::task::spawn_blocking(move || history.snapshot(&workspace, &limits))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(crate::workspace_history::WalkError::Io(format!(
+                        "the walk did not finish: {e}"
+                    )))
+                })
+        };
+        let before = walk(history.clone(), self.workspace.clone()).await;
+        let result = self.exec_command(args).await;
+        let unobserved = |reason: String| wirken_audit::SessionEvent::WorkspaceUnobserved {
+            agent_id: audit.agent_id.clone(),
+            tool: "exec".into(),
+            reason,
+        };
+        match before {
+            Err(e) => Self::record_workspace(&audit, unobserved(e.to_string())),
+            Ok(before) => match walk(history, self.workspace.clone()).await {
+                Err(e) => Self::record_workspace(&audit, unobserved(e.to_string())),
+                Ok(after) => {
+                    let diff = crate::workspace_history::diff(&before, &after);
+                    if !diff.is_empty() {
+                        Self::record_workspace(
+                            &audit,
+                            wirken_audit::SessionEvent::WorkspaceChanged {
+                                agent_id: audit.agent_id.clone(),
+                                tool: "exec".into(),
+                                changes: diff.changes,
+                                excluded: crate::workspace_history::EXCLUDED
+                                    .iter()
+                                    .map(|d| d.to_string())
+                                    .collect(),
+                                unobserved: diff.unobserved,
+                            },
+                        );
+                    }
+                }
+            },
+        }
+        result
     }
 
     async fn exec_command(&self, args: &serde_json::Value) -> Result<ToolResult, AgentError> {
@@ -927,16 +1015,57 @@ impl ToolRegistry {
         let dir = self.workspace_dir.clone();
         let path_for_err = path_str.clone();
         let content_len = content.len();
+        let history = self.history_ctx();
+        let keeps = history.as_ref().map(|(h, _)| h.clone());
         let result = tokio::task::spawn_blocking(move || {
+            // The content this write replaces is kept first. One that
+            // cannot be kept stops the write: nothing is overwritten that
+            // a rollback could not put back.
+            let replaced = match &keeps {
+                Some(history) => Some(keep_replaced(history, &dir, &path_str)?),
+                None => None,
+            };
             if let Some(parent) = std::path::Path::new(&path_str).parent()
                 && !parent.as_os_str().is_empty()
             {
                 dir.create_dir_all(parent)?;
             }
-            dir.write(&path_str, content.as_bytes())
+            dir.write(&path_str, content.as_bytes())?;
+            Ok::<_, std::io::Error>(replaced.map(|replaced| (replaced, content)))
         })
         .await
         .map_err(|e| AgentError::Tool(format!("write_file join: {e}")))?;
+
+        let result = result.map(|written| {
+            if let (Some((replaced, content)), Some((_, audit))) = (written, &history) {
+                let path = crate::workspace_history::row_path(&path_for_err)
+                    .unwrap_or_else(|| path_for_err.clone());
+                let after = Some(wirken_audit::HashHex(crate::workspace_history::sha256_hex(
+                    content.as_bytes(),
+                )));
+                let (changes, unobserved) = match replaced {
+                    Replaced::Content(before) => (
+                        vec![wirken_audit::WorkspaceChange {
+                            path,
+                            before: before.map(wirken_audit::HashHex),
+                            after,
+                        }],
+                        Vec::new(),
+                    ),
+                    Replaced::Unkept => (Vec::new(), vec![path]),
+                };
+                Self::record_workspace(
+                    audit,
+                    wirken_audit::SessionEvent::WorkspaceChanged {
+                        agent_id: audit.agent_id.clone(),
+                        tool: "write_file".into(),
+                        changes,
+                        excluded: Vec::new(),
+                        unobserved,
+                    },
+                );
+            }
+        });
 
         match result {
             Ok(()) => Ok(ToolResult {
@@ -1682,6 +1811,37 @@ fn urlencoding_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+/// What a `write_file` replaced.
+enum Replaced {
+    /// The hash of the file it replaced, kept; `None` when there was no
+    /// file.
+    Content(Option<String>),
+    /// A file larger than a history keeps, or not a regular file.
+    Unkept,
+}
+
+/// Keep the content at `path` before a write replaces it. An error
+/// means it could not be kept, and the write does not happen.
+fn keep_replaced(
+    history: &crate::workspace_history::WorkspaceHistory,
+    dir: &cap_std::fs::Dir,
+    path: &str,
+) -> std::io::Result<Replaced> {
+    let meta = match dir.symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Replaced::Content(None)),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > crate::workspace_history::Limits::default().file_bytes {
+        return Ok(Replaced::Unkept);
+    }
+    let content = dir.read(path)?;
+    let (sha256, _) = history.keep(&content).map_err(|e| {
+        std::io::Error::other(format!("the content it replaces could not be kept: {e}"))
+    })?;
+    Ok(Replaced::Content(Some(sha256)))
 }
 
 /// Extract the shell command string from an `exec` tool call's args.

@@ -1628,6 +1628,12 @@ impl Agent {
         self.tools.set_credential_resolver(resolver);
     }
 
+    /// Keep what this agent's `write_file` and `exec` replace in its
+    /// workspace, recorded on its session's lane.
+    pub fn set_workspace_history(&self, history: Arc<crate::workspace_history::WorkspaceHistory>) {
+        self.tools.set_workspace_history(history);
+    }
+
     /// Mark the `exec` runtime as found unavailable, as the first
     /// `exec` would on a host that lacks it.
     #[cfg(test)]

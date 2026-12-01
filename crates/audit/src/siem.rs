@@ -938,6 +938,11 @@ fn extract_identity_for_sentinel(
         SessionEvent::SessionLivenessUnavailable { .. } => (None, None, None),
         // An operator command about one agent.
         SessionEvent::AgentStopped { agent_id, .. } => (None, None, Some(agent_id.clone())),
+        SessionEvent::WorkspaceRestored { agent_id, .. }
+        | SessionEvent::WorkspaceChanged { agent_id, .. }
+        | SessionEvent::WorkspaceUnobserved { agent_id, .. } => {
+            (None, None, Some(agent_id.clone()))
+        }
         SessionEvent::AgentResumed { agent_id, .. } => (None, None, Some(agent_id.clone())),
         // The cancelling actor and a count; the chat's identity is on
         // its own rows.
@@ -1352,6 +1357,34 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
             "agent {agent_id} stopped by={stopped_by} grants_revoked={grants_revoked} \
              session_grants_cleared={session_grants_cleared}"
         ),
+        SessionEvent::WorkspaceChanged {
+            tool,
+            changes,
+            unobserved,
+            ..
+        } => format!(
+            "workspace changed by {tool}: {} file(s), {} unobserved",
+            changes.len(),
+            unobserved.len()
+        ),
+        SessionEvent::WorkspaceUnobserved { tool, reason, .. } => {
+            format!("workspace changes of {tool} not recorded: {reason}")
+        }
+        SessionEvent::WorkspaceRestored {
+            agent_id,
+            restored,
+            conflicts,
+            unavailable,
+            forced,
+            run_by,
+            ..
+        } => format!(
+            "agent {agent_id} rolled back by={run_by} restored={} conflicts={} unavailable={} \
+             forced={forced}",
+            restored.len(),
+            conflicts.len(),
+            unavailable.len()
+        ),
         SessionEvent::TurnCancelled {
             cancelled_by,
             approvals_denied,
@@ -1676,6 +1709,8 @@ pub(crate) fn typed_level(event: &crate::session_log::SessionEvent) -> &'static 
         SessionEvent::OperatorCommandRefused { .. } => "warn",
         SessionEvent::SessionLivenessUnavailable { .. } => "warn",
         SessionEvent::AgentStopped { .. } => "warn",
+        SessionEvent::WorkspaceRestored { .. } => "warn",
+        SessionEvent::WorkspaceUnobserved { .. } => "warn",
         SessionEvent::McpServerExited {
             stopped_by_proxy, ..
         } => {

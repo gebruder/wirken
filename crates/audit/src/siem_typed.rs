@@ -73,6 +73,9 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   MCP output out of that escalation.
 /// - `ChainHead`: per-session signed-head feed.
 /// - `LaneHeadRecorded`: each signed head, recorded on `gateway-heads`.
+/// - `WorkspaceChanged`, `WorkspaceUnobserved`, `WorkspaceRestored`:
+///   what a tool changed in a workspace, what it changed unrecorded, and
+///   a rollback.
 /// - `McpEntryVerified`, `McpEntryRefused`: MCP load-time signature
 ///   and sandbox posture on the `gateway-mcp` sentinel session.
 /// - `McpServerSandboxed`, `McpServerUnsandboxed`: what each stdio MCP
@@ -304,6 +307,12 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::OperatorCommandRefused { .. } => true,
         SessionEvent::SessionLivenessUnavailable { .. } => true,
         SessionEvent::AgentStopped { .. } => true,
+        // What a tool changed on disk, forwarded for the reason a tool
+        // result is; a rollback, for the reason a stop is; a call whose
+        // changes went unrecorded, so the gap is seen where the rows are.
+        SessionEvent::WorkspaceChanged { .. } => true,
+        SessionEvent::WorkspaceUnobserved { .. } => true,
+        SessionEvent::WorkspaceRestored { .. } => true,
         SessionEvent::TurnCancelled { .. } => true,
         SessionEvent::AgentResumed { .. } => true,
         // The tool-call hook's verdict; EgressHookDispatched is the egress
@@ -399,6 +408,9 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::OperatorCommandRefused { .. } => "operator_command_refused",
         SessionEvent::SessionLivenessUnavailable { .. } => "session_liveness_unavailable",
         SessionEvent::AgentStopped { .. } => "agent_stopped",
+        SessionEvent::WorkspaceChanged { .. } => "workspace_changed",
+        SessionEvent::WorkspaceUnobserved { .. } => "workspace_unobserved",
+        SessionEvent::WorkspaceRestored { .. } => "workspace_restored",
         SessionEvent::TurnCancelled { .. } => "turn_cancelled",
         SessionEvent::AgentResumed { .. } => "agent_resumed",
         SessionEvent::HookDispatched { .. } => "hook_dispatched",

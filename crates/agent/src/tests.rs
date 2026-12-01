@@ -1124,6 +1124,144 @@ fn tool_definitions_include_all_builtins() {
     assert!(names.contains(&"generate_image"));
 }
 
+/// `write_file` and `exec` keep the content each change replaced, and
+/// name every change on the session's lane: what was there, and what
+/// is there now.
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_and_exec_keep_what_they_replace_and_name_it_on_the_chain() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use crate::workspace_history::{WorkspaceHistory, sha256_hex};
+    use wirken_audit::{HashHex, SessionEvent, SessionId, WorkspaceChange};
+
+    let tmp = TempDir::new().unwrap();
+    let tools = ToolRegistry::new(
+        tmp.path().join("ws"),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let history = Arc::new(
+        WorkspaceHistory::open(
+            &tmp.path().join("data"),
+            zeroize::Zeroizing::new(vec![9; 32]),
+        )
+        .unwrap(),
+    );
+    tools.set_workspace_history(history.clone());
+    let log = test_session_log();
+    let handle = log.handle_for(SessionId::new("a/web/1"));
+    tools.set_http_audit(crate::http_tool::HttpAuditCtx {
+        log: log.clone(),
+        handle: handle.clone(),
+        agent_id: "a".into(),
+    });
+
+    for (path, content) in [("notes.txt", "first"), ("./notes.txt", "second")] {
+        let args = serde_json::json!({ "path": path, "content": content }).to_string();
+        assert!(tools.execute("write_file", &args).await.unwrap().success);
+    }
+    let result = tools
+        .execute(
+            "exec",
+            r#"{"command":"printf third > notes.txt; printf new > made.txt"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(result.success, "{}", result.output);
+
+    let h = |s: &str| Some(HashHex(sha256_hex(s.as_bytes())));
+    let change = |path: &str, before, after| WorkspaceChange {
+        path: path.into(),
+        before,
+        after,
+    };
+    let rows: Vec<(String, Vec<WorkspaceChange>)> = log
+        .get_since(&handle, 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r.event {
+            SessionEvent::WorkspaceChanged { tool, changes, .. } => Some((tool, changes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "write_file".to_string(),
+                vec![change("notes.txt", None, h("first"))]
+            ),
+            (
+                "write_file".to_string(),
+                vec![change("notes.txt", h("first"), h("second"))]
+            ),
+            (
+                "exec".to_string(),
+                vec![
+                    change("made.txt", None, h("new")),
+                    change("notes.txt", h("second"), h("third")),
+                ]
+            ),
+        ]
+    );
+    for kept in ["first", "second"] {
+        assert_eq!(
+            history
+                .read(&sha256_hex(kept.as_bytes()))
+                .unwrap()
+                .as_deref(),
+            Some(kept.as_bytes())
+        );
+    }
+}
+
+/// With no history set, `write_file` and `exec` keep nothing and write
+/// no change rows.
+#[cfg(unix)]
+#[tokio::test]
+async fn without_a_history_nothing_is_kept_or_recorded() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use wirken_audit::{SessionEvent, SessionId};
+
+    let tmp = TempDir::new().unwrap();
+    let tools = ToolRegistry::new(
+        tmp.path().to_path_buf(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let log = test_session_log();
+    let handle = log.handle_for(SessionId::new("a/web/1"));
+    tools.set_http_audit(crate::http_tool::HttpAuditCtx {
+        log: log.clone(),
+        handle: handle.clone(),
+        agent_id: "a".into(),
+    });
+    tools
+        .execute("write_file", r#"{"path":"x","content":"y"}"#)
+        .await
+        .unwrap();
+    tools
+        .execute("exec", r#"{"command":"printf z > x"}"#)
+        .await
+        .unwrap();
+    assert!(!log.get_since(&handle, 0).unwrap().iter().any(|r| matches!(
+        r.event,
+        SessionEvent::WorkspaceChanged { .. } | SessionEvent::WorkspaceUnobserved { .. }
+    )));
+}
+
 #[tokio::test]
 async fn generate_image_requires_api_key() {
     let tmp = TempDir::new().unwrap();

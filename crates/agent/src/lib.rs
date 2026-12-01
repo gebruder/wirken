@@ -45,6 +45,7 @@ pub mod stop;
 pub mod telegram_approval_gate;
 pub mod terminal_approval_gate;
 pub mod tool;
+pub mod workspace_history;
 pub mod yaml;
 
 /// The control-sequence strip, kept at this path for its callers; it

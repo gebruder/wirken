@@ -338,6 +338,9 @@ pub struct AgentFactory {
     /// refuses rather than proceeding. The CLI runs
     /// `attach_credential_resolver` after opening the vault.
     credential_resolver: std::sync::RwLock<Option<Arc<dyn crate::http_tool::CredentialResolver>>>,
+    /// Where waked agents keep what `write_file` and `exec` replace.
+    /// Set by `attach_workspace_history`.
+    workspace_history: std::sync::RwLock<Option<Arc<crate::workspace_history::WorkspaceHistory>>>,
     /// Where each agent reads its model key on every call, by agent id
     /// and channel override (`None` for the agent's own key). An agent
     /// with no entry uses the key in its static config.
@@ -522,6 +525,7 @@ impl AgentFactory {
             imported_store: std::sync::RwLock::new(None),
             imported_search_key: std::sync::RwLock::new(None),
             credential_resolver: std::sync::RwLock::new(None),
+            workspace_history: std::sync::RwLock::new(None),
             provider_keys: Default::default(),
             exempt_exec_mcp_output: Default::default(),
             max_spawns_per_round: Default::default(),
@@ -731,6 +735,15 @@ impl AgentFactory {
         resolver: Arc<dyn crate::http_tool::CredentialResolver>,
     ) {
         *self.credential_resolver.write().unwrap() = Some(resolver);
+    }
+
+    /// Keep what the `write_file` and `exec` of every agent waked from
+    /// here on replace in its workspace.
+    pub fn attach_workspace_history(
+        &self,
+        history: Arc<crate::workspace_history::WorkspaceHistory>,
+    ) {
+        *self.workspace_history.write().unwrap() = Some(history);
     }
 
     /// Install the leak matcher every subsequently-waked Agent checks
@@ -1146,6 +1159,9 @@ impl AgentFactory {
         agent.set_egress_dispatcher(self.current_egress_dispatcher());
         if let Some(resolver) = self.credential_resolver.read().unwrap().clone() {
             agent.set_credential_resolver(resolver);
+        }
+        if let Some(history) = self.workspace_history.read().unwrap().clone() {
+            agent.set_workspace_history(history);
         }
         if let Some(bw) = self.budget_wiring.read().unwrap().as_ref() {
             // Per-agent override (keyed by the base agent id) beats the

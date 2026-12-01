@@ -4433,6 +4433,28 @@ fn every_session_event() -> Vec<SessionEvent> {
             head_seq: 0,
             head_hash: HashHex(String::new()),
         },
+        SessionEvent::WorkspaceChanged {
+            agent_id: String::new(),
+            tool: String::new(),
+            changes: Vec::new(),
+            excluded: Vec::new(),
+            unobserved: Vec::new(),
+        },
+        SessionEvent::WorkspaceUnobserved {
+            agent_id: String::new(),
+            tool: String::new(),
+            reason: String::new(),
+        },
+        SessionEvent::WorkspaceRestored {
+            agent_id: String::new(),
+            scope: String::new(),
+            to_seq: None,
+            restored: Vec::new(),
+            conflicts: Vec::new(),
+            unavailable: Vec::new(),
+            forced: false,
+            run_by: String::new(),
+        },
     ]
 }
 
@@ -4480,6 +4502,9 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "Attestation",
         SessionEvent::ChainHead { .. } => "ChainHead",
         SessionEvent::LaneHeadRecorded { .. } => "LaneHeadRecorded",
+        SessionEvent::WorkspaceChanged { .. } => "WorkspaceChanged",
+        SessionEvent::WorkspaceUnobserved { .. } => "WorkspaceUnobserved",
+        SessionEvent::WorkspaceRestored { .. } => "WorkspaceRestored",
         SessionEvent::SystemPromptSet { .. } => "SystemPromptSet",
         SessionEvent::ChildOpened { .. } => "ChildOpened",
         SessionEvent::Rewind { .. } => "Rewind",
@@ -4556,7 +4581,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 106;
+const SESSION_EVENT_VARIANTS: usize = 109;
 
 /// The list covers the enum.
 #[test]

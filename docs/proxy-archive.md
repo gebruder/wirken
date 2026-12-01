@@ -104,6 +104,13 @@ hash it had, the operator and the reason. The session still verifies, and
 the rewrite is on the record. Afterwards `wirken sessions search` and
 `wirken sessions export` find nothing of what the rows held.
 
+A `workspace_changed` row is rewritten the same way: its paths become
+`[redacted]`, and before the row is rewritten the content it names, before
+and after each change, is destroyed in the
+[workspace history](permissions-and-identity.md#rolling-back-what-an-agent-wrote):
+its key is removed from `workspace_history_keys.db` and its file from
+`workspace-history/`. The same content kept for another row goes too.
+
 What it does not do:
 
 - A body is redacted by its hash. Redacting one body leaves the others of

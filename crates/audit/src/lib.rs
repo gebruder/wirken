@@ -48,7 +48,8 @@ pub use session_log::{
     SandboxRuntimeLabel, SchemaDriftRecord, SessionEvent, SessionHandle, SessionId, SessionLog,
     SessionScope, SessionVerifyResult, SkillDeniedReason, SqliteSessionLog, StoredSessionEvent,
     SubagentCrossCheck, SubagentStatus, ToolCallRecord, ToolsHashVersion, TrustLevel,
-    cross_check_spawned_children, cross_check_subagent_session, proxy_session, set_build_identity,
+    WorkspaceChange, cross_check_spawned_children, cross_check_subagent_session, proxy_session,
+    set_build_identity,
 };
 pub use siem::{
     SentinelTypedEndpoint, SiemConfig, SiemForwarder, SiemTarget, build_datadog_payload,
