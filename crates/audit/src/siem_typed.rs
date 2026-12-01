@@ -73,6 +73,8 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   MCP output out of that escalation.
 /// - `ChainHead`: per-session signed-head feed.
 /// - `LaneHeadRecorded`: each signed head, recorded on `gateway-heads`.
+/// - `ExecInjectRefused`: a request on an exec's injected route turned away.
+/// - `ExecCredentialInjected`: a request an exec sent with a granted credential set.
 /// - `ProxyRunRecordingArchived`: the recorded pieces of a run written to the archive bucket.
 /// - `SandboxEgressUnasked`: the sidecar refusals that wrote no verdict, counted by reason.
 /// - `ObservationSources`: the recorders live for a lane, and those not.
@@ -174,6 +176,10 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         // A copy of each recorded head off the box is what makes a lane
         // cut together with its heads visible.
         SessionEvent::LaneHeadRecorded { .. } => true,
+        // A refusal on a credentialed route, as an MCP server's is.
+        SessionEvent::ExecInjectRefused { .. } => true,
+        // A request made with a credential, as an MCP server's is.
+        SessionEvent::ExecCredentialInjected { .. } => true,
         // Where a recording's pieces went, beside the pieces.
         SessionEvent::ProxyRunRecordingArchived { .. } => true,
         // Refusals that wrote no verdict, counted, beside the verdicts.
@@ -391,6 +397,8 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "attestation",
         SessionEvent::ChainHead { .. } => "chain_head",
         SessionEvent::LaneHeadRecorded { .. } => "lane_head_recorded",
+        SessionEvent::ExecInjectRefused { .. } => "exec_inject_refused",
+        SessionEvent::ExecCredentialInjected { .. } => "exec_credential_injected",
         SessionEvent::ProxyRunRecordingArchived { .. } => "proxy_run_recording_archived",
         SessionEvent::SandboxEgressUnasked { .. } => "sandbox_egress_unasked",
         SessionEvent::ObservationSources { .. } => "observation_sources",

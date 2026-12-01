@@ -6870,6 +6870,10 @@ pub fn session_events(
             SessionEvent::PermissionApprovalRefused { .. } => None,
             // Written to the heads lane, which no conversation shows.
             SessionEvent::LaneHeadRecorded { .. } => None,
+            // The thread shows the exec; its requests are read from the chain.
+            SessionEvent::ExecInjectRefused { .. } => None,
+            // The thread shows the exec; its requests are read from the chain.
+            SessionEvent::ExecCredentialInjected { .. } => None,
             // A run's lane, which no conversation shows.
             SessionEvent::ProxyRunRecordingArchived { .. } => None,
             // A count of refusals, which no conversation shows.

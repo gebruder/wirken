@@ -524,6 +524,43 @@ impl wirken_sandbox::egress::EgressDecider for SandboxEgressContext {
     }
 }
 
+/// An `exec`'s egress with granted credentials: the hosts those are
+/// bound to are reached through their route alone, so the broker refuses
+/// them directly whatever the channel allows.
+#[cfg(unix)]
+pub struct InjectedHosts {
+    pub inner: SandboxEgressContext,
+    pub hosts: Vec<String>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl wirken_sandbox::egress::EgressDecider for InjectedHosts {
+    async fn decide(
+        &self,
+        host: &str,
+        port: u16,
+        kind: RequestKind,
+        seen: RequestSeen<'_>,
+    ) -> Verdict {
+        if self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            return Verdict::deny(SandboxEgressDenyReason::InjectedHost);
+        }
+        self.inner.decide(host, port, kind, seen).await
+    }
+
+    fn record(&self, host: &str, port: u16, method: &str, verdict: &Verdict) -> Result<(), String> {
+        self.inner.record(host, port, method, verdict)
+    }
+
+    fn record_unasked(
+        &self,
+        refused: &wirken_sandbox::egress::UnaskedCounts,
+    ) -> Result<(), String> {
+        self.inner.record_unasked(refused)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

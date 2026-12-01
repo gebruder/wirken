@@ -145,6 +145,8 @@ pub struct ToolRegistry {
     /// `http_request`'s rate per host, (per minute, burst), and a bucket
     /// for each host it has reached. `None` is not limited.
     http_rate: RwLock<Option<(u32, u32)>>,
+    /// Credentials the operator granted to this agent's `exec`.
+    exec_grants: RwLock<Vec<crate::exec_credentials::ExecGrant>>,
     http_buckets: std::sync::Mutex<HashMap<String, Arc<wirken_mcp_proxy::inject::RateGate>>>,
 }
 
@@ -510,8 +512,23 @@ impl ToolRegistry {
             memory: RwLock::new(None),
             history: RwLock::new(None),
             http_rate: RwLock::new(None),
+            exec_grants: RwLock::new(Vec::new()),
             http_buckets: Default::default(),
         })
+    }
+
+    /// The credentials the operator granted to this agent's `exec`.
+    pub fn set_exec_grants(&self, grants: Vec<crate::exec_credentials::ExecGrant>) {
+        if let Ok(mut g) = self.exec_grants.write() {
+            *g = grants;
+        }
+    }
+
+    fn exec_grants(&self) -> Vec<crate::exec_credentials::ExecGrant> {
+        self.exec_grants
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Hold `http_request` to `per_minute` a minute per host, `burst` at
@@ -692,7 +709,11 @@ impl ToolRegistry {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|ctx| ctx.policy.clone()));
-        crate::exec_location::network_words(&self.sandbox_config, egress.as_ref())
+        let words = crate::exec_location::network_words(&self.sandbox_config, egress.as_ref());
+        match crate::exec_credentials::card_words(&self.exec_grants()) {
+            Some(credentials) => format!("{words}; {credentials}"),
+            None => words,
+        }
     }
 
     /// The sandbox egress context the last turn installed.
@@ -985,8 +1006,12 @@ impl ToolRegistry {
         match self.sandbox().await {
             ExecSandbox::Container(sandbox) => {
                 let egress = self.sandbox_egress.read().ok().and_then(|g| g.clone());
+                let resolver = self.credential_resolver.read().ok().and_then(|g| g.clone());
+                let audit = self.http_audit.read().ok().and_then(|g| g.clone());
+                let routes = crate::exec_credentials::routes(&self.exec_grants(), resolver, audit)
+                    .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
                 return sandbox
-                    .exec(&command, &self.workspace, egress.as_ref())
+                    .exec_with(&command, &self.workspace, egress.as_ref(), routes)
                     .await;
             }
             ExecSandbox::Unavailable(status) => {
@@ -997,6 +1022,15 @@ impl ToolRegistry {
             ExecSandbox::Host => {}
         }
 
+        // A granted credential is set by a route the host has no way to
+        // put a command behind.
+        if !self.exec_grants().is_empty() {
+            return Err(AgentError::Sandbox(
+                "exec refused: a credential is granted to this agent's exec, which reaches it \
+                 only from a container, and the sandbox mode is off"
+                    .into(),
+            ));
+        }
         // Host execution: reached only under `off`, which the match
         // above is the one way into.
         let resolved = self.sandbox_config.shell.resolve().ok_or_else(|| {

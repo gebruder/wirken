@@ -856,7 +856,7 @@ impl Injector {
     }
 
     /// Answer one request from the server.
-    async fn handle(&self, req: Request<Incoming>) -> Response<ReplyBody> {
+    pub async fn handle(&self, req: Request<Incoming>) -> Response<ReplyBody> {
         let mut seen = Seen {
             method: req.method().as_str().to_string(),
             path: row_path(req.uri().path()),
@@ -1033,6 +1033,48 @@ impl Injector {
             Some(query) => format!("{}?{query}", next.path()),
             None => next.path().to_string(),
         })
+    }
+}
+
+/// Several injected routes behind one listener, told apart by the first
+/// segment of the path: `/<name>/rest` goes to the route named `name`
+/// as `/rest`. A name no route has is answered 404 and reaches nothing.
+pub struct InjectorMux {
+    pub routes: Vec<(String, Arc<Injector>)>,
+}
+
+impl InjectorMux {
+    async fn handle(&self, mut req: Request<Incoming>) -> Response<ReplyBody> {
+        let path = req.uri().path().to_string();
+        let rest = path.strip_prefix('/').unwrap_or(&path);
+        let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some((_, route)) = self.routes.iter().find(|(n, _)| n == name) else {
+            return text_reply(StatusCode::NOT_FOUND, "no injected route of that name\n");
+        };
+        let mut target = format!("/{tail}");
+        if let Some(query) = req.uri().query() {
+            target = format!("{target}?{query}");
+        }
+        match target.parse::<hyper::Uri>() {
+            Ok(uri) => *req.uri_mut() = uri,
+            Err(_) => return text_reply(StatusCode::BAD_REQUEST, "malformed path\n"),
+        }
+        route.handle(req).await
+    }
+}
+
+#[async_trait::async_trait]
+impl InjectRoute for InjectorMux {
+    async fn serve(&self, stream: Box<dyn InjectStream>) {
+        let service = hyper::service::service_fn(|req| async move {
+            Ok::<_, std::convert::Infallible>(self.handle(req).await)
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .max_buf_size(MAX_HEAD)
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(std::time::Duration::from_secs(30))
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await;
     }
 }
 
@@ -1943,6 +1985,39 @@ mod tests {
         assert_eq!(got[0].header("x-amz-meta-kind"), Some("note"));
         assert_eq!(got[0].body, body.as_bytes());
         rig.assert_no_value_in_rows();
+    }
+
+    /// Behind a mux, `/<name>/rest` reaches the route named `name` as
+    /// `/rest`, query kept; an unknown name reaches nothing.
+    #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
+    #[tokio::test]
+    async fn a_mux_sends_each_name_to_its_route() {
+        let rig = rig(|_, _| ok("[]")).await;
+        let mux = Arc::new(InjectorMux {
+            routes: vec![("github-token".into(), rig.injector.clone())],
+        });
+        let send = |raw: String| {
+            let mux = mux.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                let served = tokio::spawn(async move { mux.serve(Box::new(server)).await });
+                client.write_all(raw.as_bytes()).await.unwrap();
+                let mut answer = Vec::new();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.read_to_end(&mut answer),
+                )
+                .await;
+                let _ = served.await;
+                String::from_utf8_lossy(&answer).to_string()
+            }
+        };
+        let answer = send(get("/github-token/api/v3/repos/o/r?page=2")).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert_eq!(rig.got()[0].target, "/repos/o/r?page=2");
+        let answer = send(get("/other/api/v3/repos/o/r")).await;
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        assert_eq!(rig.got().len(), 1);
     }
 
     #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]

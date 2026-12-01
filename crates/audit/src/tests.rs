@@ -4567,6 +4567,21 @@ fn every_session_event() -> Vec<SessionEvent> {
             archived: Vec::new(),
             failed: 0,
         },
+        SessionEvent::ExecCredentialInjected {
+            agent_id: String::new(),
+            credential: String::new(),
+            host: String::new(),
+            method: String::new(),
+            path: String::new(),
+        },
+        SessionEvent::ExecInjectRefused {
+            agent_id: String::new(),
+            credential: String::new(),
+            host: String::new(),
+            method: String::new(),
+            path: String::new(),
+            reason: crate::McpInjectRefusal::Malformed,
+        },
     ]
 }
 
@@ -4614,6 +4629,8 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Attestation { .. } => "Attestation",
         SessionEvent::ChainHead { .. } => "ChainHead",
         SessionEvent::LaneHeadRecorded { .. } => "LaneHeadRecorded",
+        SessionEvent::ExecInjectRefused { .. } => "ExecInjectRefused",
+        SessionEvent::ExecCredentialInjected { .. } => "ExecCredentialInjected",
         SessionEvent::ProxyRunRecordingArchived { .. } => "ProxyRunRecordingArchived",
         SessionEvent::SandboxEgressUnasked { .. } => "SandboxEgressUnasked",
         SessionEvent::ObservationSources { .. } => "ObservationSources",
@@ -4697,7 +4714,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 113;
+const SESSION_EVENT_VARIANTS: usize = 115;
 
 /// The list covers the enum.
 #[test]

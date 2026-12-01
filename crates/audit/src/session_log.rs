@@ -2298,6 +2298,26 @@ pub enum SessionEvent {
     /// start of a `wirken proxy run`, so a quiet lane can be told from
     /// one the chain could not see.
     ObservationSources { sources: Vec<ObservationSource> },
+    /// One request an `exec` sent to the host a credential granted to
+    /// the agent's `exec` is bound to, made by the gateway with the
+    /// credential set. Written before the request is made, on the
+    /// session's lane. Never the value.
+    ExecCredentialInjected {
+        agent_id: String,
+        credential: String,
+        host: String,
+        method: String,
+        path: String,
+    },
+    /// One request on an `exec`'s injected route turned away, with why.
+    ExecInjectRefused {
+        agent_id: String,
+        credential: String,
+        host: String,
+        method: String,
+        path: String,
+        reason: McpInjectRefusal,
+    },
     /// What a `write_file` or an `exec` changed in the agent's
     /// workspace, on the session's lane after the call. The content
     /// each change replaced is kept, encrypted under a key of its own,

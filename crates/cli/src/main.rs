@@ -751,6 +751,26 @@ enum AgentCommands {
         /// Agent ID
         id: String,
     },
+    /// Grant a vault credential to the agent's exec, set by the gateway
+    /// on the route the file describes, in the shape of an MCP entry's
+    /// `inject` block. Takes effect at the next start of `wirken run`.
+    GrantExecCredential {
+        /// Agent ID
+        id: String,
+        /// The vault entry
+        credential: String,
+        /// A JSON file with the route: credential_env, host, header or
+        /// basic or query or sigv4, base_url_env, paths, and rate.
+        #[arg(long)]
+        route: std::path::PathBuf,
+    },
+    /// Take back a credential granted to the agent's exec.
+    RevokeExecCredential {
+        /// Agent ID
+        id: String,
+        /// The vault entry
+        credential: String,
+    },
     /// Put back what the agent's write_file and exec changed in its
     /// workspace. Run by the operator at a terminal; refuses inside a
     /// Wirken `exec`.
@@ -2005,6 +2025,8 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
                 AgentCommands::Stop { .. } => "stop",
                 AgentCommands::Resume { .. } => "resume",
                 AgentCommands::Rollback { .. } => "rollback",
+                AgentCommands::GrantExecCredential { .. } => "grant-exec-credential",
+                AgentCommands::RevokeExecCredential { .. } => "revoke-exec-credential",
                 AgentCommands::List => return None,
             },
         ),
@@ -2846,6 +2868,14 @@ async fn main() -> Result<()> {
             AgentCommands::List => commands::agents::list().await,
             AgentCommands::Remove { id } => commands::agents::remove(&id).await,
             AgentCommands::Stop { id, revoke_all } => commands::agents::stop(&id, revoke_all).await,
+            AgentCommands::GrantExecCredential {
+                id,
+                credential,
+                route,
+            } => commands::agents::grant_exec_credential(&id, &credential, &route),
+            AgentCommands::RevokeExecCredential { id, credential } => {
+                commands::agents::revoke_exec_credential(&id, &credential)
+            }
             AgentCommands::Rollback {
                 id,
                 session,

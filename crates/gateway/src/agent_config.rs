@@ -272,6 +272,14 @@ impl AgentConfigStore {
             return Err(e.into());
         }
 
+        // Credentials granted to the agent's `exec`, a JSON list of
+        // {credential, route}. NULL: none.
+        if let Err(e) = conn.execute("ALTER TABLE agents ADD COLUMN exec_credentials TEXT", [])
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+
         // One-sentence role the operator set for the agent. NULL: none
         // set; readers fall back to the preset description.
         if let Err(e) = conn.execute("ALTER TABLE agents ADD COLUMN role TEXT", [])
@@ -548,6 +556,34 @@ impl AgentConfigStore {
         let changes = self.conn.execute(
             "UPDATE agents SET http_rate = ?1 WHERE id = ?2",
             params![rate.map(|(n, b)| format!("{n}/{b}")), agent_id],
+        )?;
+        if changes == 0 {
+            return Err(GatewayError::Config(format!(
+                "agent '{agent_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The credentials granted to this agent's `exec`, as the JSON list
+    /// the agent crate reads; `None` when there are none.
+    pub fn exec_credentials(&self, agent_id: &str) -> Result<Option<String>, GatewayError> {
+        Ok(self.conn.query_row(
+            "SELECT exec_credentials FROM agents WHERE id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Set or clear [`Self::exec_credentials`] for an existing agent.
+    pub fn set_exec_credentials(
+        &self,
+        agent_id: &str,
+        json: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let changes = self.conn.execute(
+            "UPDATE agents SET exec_credentials = ?1 WHERE id = ?2",
+            params![json, agent_id],
         )?;
         if changes == 0 {
             return Err(GatewayError::Config(format!(

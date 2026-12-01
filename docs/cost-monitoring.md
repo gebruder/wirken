@@ -54,6 +54,8 @@ Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a
         "read_sensitivity_exempted",
         "chain_head",
         "lane_head_recorded",
+        "exec_inject_refused",
+        "exec_credential_injected",
         "proxy_run_recording_archived",
         "sandbox_egress_unasked",
         "observation_sources",

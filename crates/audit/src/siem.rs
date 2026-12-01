@@ -886,6 +886,10 @@ fn extract_identity_for_sentinel(
         // A sequence range and a signature; none of the three.
         SessionEvent::ChainHead { .. } => (None, None, None),
         SessionEvent::LaneHeadRecorded { .. } => (None, None, None),
+        SessionEvent::ExecInjectRefused { agent_id, .. } => (None, None, Some(agent_id.clone())),
+        SessionEvent::ExecCredentialInjected { agent_id, .. } => {
+            (None, None, Some(agent_id.clone()))
+        }
         SessionEvent::ProxyRunRecordingArchived { token_id, .. } => {
             (None, Some(proxy_token_actor(token_id)), None)
         }
@@ -1200,6 +1204,23 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "proxy_run_recording_archived token={token_id} archived={} failed={failed}",
             archived.len()
+        ),
+        SessionEvent::ExecCredentialInjected {
+            credential,
+            host,
+            method,
+            ..
+        } => {
+            format!("exec_credential_injected credential={credential} host={host} method={method}")
+        }
+        SessionEvent::ExecInjectRefused {
+            credential,
+            host,
+            reason,
+            ..
+        } => format!(
+            "exec_inject_refused credential={credential} host={host} reason={}",
+            reason.as_str()
         ),
         SessionEvent::LaneHeadRecorded { lane, head_seq, .. } => {
             format!("lane_head_recorded lane={lane} seq={head_seq}")

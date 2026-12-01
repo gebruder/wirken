@@ -13,6 +13,7 @@ pub mod conversation;
 pub mod discord_approval_gate;
 pub mod egress;
 pub mod error;
+pub mod exec_credentials;
 pub mod exec_location;
 pub mod factory;
 pub mod file_scope;

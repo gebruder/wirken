@@ -353,6 +353,8 @@ pub struct AgentFactory {
     max_spawns_per_round: std::sync::RwLock<HashMap<String, u32>>,
     /// Each agent's `http_request` rate per host, (per minute, burst).
     http_rates: std::sync::RwLock<HashMap<String, (u32, u32)>>,
+    /// Credentials granted to each agent's `exec`.
+    exec_grants: std::sync::RwLock<HashMap<String, Vec<crate::exec_credentials::ExecGrant>>>,
     /// The stored secrets every waked Agent refuses to let model-authored
     /// content carry. Empty (the default) refuses nothing; the CLI
     /// attaches one seeded from the vault.
@@ -532,6 +534,7 @@ impl AgentFactory {
             exempt_exec_mcp_output: Default::default(),
             max_spawns_per_round: Default::default(),
             http_rates: Default::default(),
+            exec_grants: Default::default(),
             leak_matcher: std::sync::RwLock::new(
                 Arc::new(wirken_gateway::leak::LeakMatcher::new()),
             ),
@@ -733,6 +736,14 @@ impl AgentFactory {
             .write()
             .unwrap()
             .insert(agent_id.to_string(), (per_minute, burst));
+    }
+
+    /// The credentials granted to `agent_id`'s `exec`.
+    pub fn set_exec_grants(&self, agent_id: &str, grants: Vec<crate::exec_credentials::ExecGrant>) {
+        self.exec_grants
+            .write()
+            .unwrap()
+            .insert(agent_id.to_string(), grants);
     }
 
     pub fn set_max_spawns_per_round(&self, agent_id: &str, limit: u32) {
@@ -1091,6 +1102,9 @@ impl AgentFactory {
         }
         if let Some((per_minute, burst)) = self.http_rates.read().unwrap().get(agent_id) {
             agent.set_http_rate(*per_minute, *burst);
+        }
+        if let Some(grants) = self.exec_grants.read().unwrap().get(agent_id) {
+            agent.set_exec_grants(grants.clone());
         }
         if self
             .exempt_exec_mcp_output

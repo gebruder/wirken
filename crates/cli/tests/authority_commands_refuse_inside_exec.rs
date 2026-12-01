@@ -146,6 +146,23 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
     ("agents", "stop", &["agents", "stop", "default"]),
     ("agents", "resume", &["agents", "resume", "default"]),
     ("agents", "rollback", &["agents", "rollback", "default"]),
+    (
+        "agents",
+        "grant-exec-credential",
+        &[
+            "agents",
+            "grant-exec-credential",
+            "default",
+            "cred",
+            "--route",
+            "/nonexistent",
+        ],
+    ),
+    (
+        "agents",
+        "revoke-exec-credential",
+        &["agents", "revoke-exec-credential", "default", "cred"],
+    ),
     ("channel", "remove", &["channel", "remove", "telegram"]),
     ("vault", "reset", &["vault", "reset"]),
     ("vault", "migrate", &["vault", "migrate"]),

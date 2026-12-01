@@ -874,6 +874,26 @@ impl DockerSandbox {
         workspace: &Path,
         egress: Option<&SandboxEgressContext>,
     ) -> Result<ToolResult, AgentError> {
+        self.exec_with(command, workspace, egress, None).await
+    }
+
+    /// [`Self::exec`], with the routes of the credentials granted to the
+    /// agent's `exec`: the command starts under the loopback relay, its
+    /// variables hold placeholders and base URLs, and the sidecar hands
+    /// each connection to the relay's port to `inject`.
+    pub async fn exec_with(
+        &self,
+        command: &str,
+        workspace: &Path,
+        egress: Option<&SandboxEgressContext>,
+        inject: Option<crate::exec_credentials::ExecRoutes>,
+    ) -> Result<ToolResult, AgentError> {
+        #[cfg(not(unix))]
+        if inject.is_some() {
+            return Err(AgentError::Sandbox(
+                "a credential is granted to exec, and its route needs a Unix host".into(),
+            ));
+        }
         let workspace_str = workspace
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf())
@@ -892,9 +912,29 @@ impl DockerSandbox {
         // before the container exists, so the container is never
         // startable without the enforcement point already up. Both
         // are torn down on every exit path below.
+        // A granted credential needs the sidecar whatever the egress
+        // mode: its route is the one way to the bound host. With no
+        // channel policy the mode is `none`, and the route is all the
+        // command reaches.
         #[cfg(unix)]
-        if let Some(ctx) = egress.filter(|c| c.policy.mode.needs_proxy()) {
-            resources.route = Some(self.provision_egress(ctx).await?);
+        let none = SandboxEgressContext {
+            policy: Default::default(),
+            attribution: Default::default(),
+            audit: None,
+            observed: Default::default(),
+            approval: None,
+        };
+        #[cfg(unix)]
+        let proxied = match (egress, &inject) {
+            (Some(ctx), _) if ctx.policy.mode.needs_proxy() => Some(ctx),
+            (Some(ctx), Some(_)) => Some(ctx),
+            (None, Some(_)) => Some(&none),
+            _ => None,
+        };
+        #[cfg(unix)]
+        if let Some(ctx) = proxied {
+            let route = inject.as_ref().map(|r| (r.route.clone(), r.hosts.clone()));
+            resources.route = Some(self.provision_egress_with(ctx, route).await?);
         }
         // Platforms without the broker transport refuse here. The
         // refusal is recorded before it is returned; see
@@ -919,7 +959,7 @@ impl DockerSandbox {
         }
         #[cfg(unix)]
         let decision = egress_decision(
-            egress.is_some(),
+            egress.is_some() || inject.is_some(),
             resources
                 .route
                 .as_ref()
@@ -940,6 +980,40 @@ impl DockerSandbox {
         let mut env: Vec<String> = Vec::new();
         let reach = reach_value();
         env.push(format!("{REACH_ENV}={reach}"));
+        // Under the relay: the credentials' variables, and the command as
+        // the relay's child.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut cmd = vec!["sh".to_string(), "-c".to_string(), command.to_string()];
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut entrypoint = None;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut relay_bind = None;
+        #[cfg(unix)]
+        if let Some(routes) = &inject {
+            let to = resources
+                .route
+                .as_ref()
+                .and_then(EgressRoute::inject_addr)
+                .ok_or_else(|| AgentError::Sandbox("the credential route did not start".into()))?;
+            env.retain(|e| !e.starts_with("NO_PROXY=") && !e.starts_with("no_proxy="));
+            env.extend(routes.env.iter().cloned());
+            relay_bind = Some(format!(
+                "{}:{EXEC_RELAY_TARGET}:ro",
+                self.sidecar_binary()?.display()
+            ));
+            entrypoint = Some(vec![EXEC_RELAY_TARGET.to_string()]);
+            cmd = [
+                "inject-relay".to_string(),
+                "--listen".to_string(),
+                format!("127.0.0.1:{}", crate::exec_credentials::RELAY_PORT),
+                "--to".to_string(),
+                to.to_string(),
+                "--".to_string(),
+            ]
+            .into_iter()
+            .chain(cmd)
+            .collect();
+        }
         let env = Some(env);
 
         // The same profile on either runtime, handed over the way that
@@ -950,7 +1024,8 @@ impl DockerSandbox {
 
         let container_config = ContainerCreateBody {
             image: Some(self.config.image.clone()),
-            cmd: Some(vec!["sh".into(), "-c".into(), command.into()]),
+            entrypoint,
+            cmd: Some(cmd),
             working_dir: Some("/workspace".into()),
             user: Some(format!("{SANDBOX_ID}:{SANDBOX_ID}")),
             env,
@@ -960,6 +1035,7 @@ impl DockerSandbox {
                 // `/etc/passwd` and `/etc/group` with a name for the
                 // sandbox's uid, read-only over the image's own.
                 host.binds.get_or_insert_with(Vec::new).extend(identity);
+                host.binds.get_or_insert_with(Vec::new).extend(relay_bind);
                 host
             }),
             labels: Some(exec_labels(&self.config.instance)),
@@ -1146,9 +1222,16 @@ impl DockerSandbox {
     }
 
     #[cfg(unix)]
-    async fn provision_egress(
+    /// Provision this exec's internal network, sidecar and broker, with
+    /// the injected route of its granted credentials and the hosts that
+    /// route alone reaches, which the broker then refuses directly.
+    async fn provision_egress_with(
         &self,
         ctx: &SandboxEgressContext,
+        inject: Option<(
+            std::sync::Arc<dyn wirken_sandbox::egress::InjectRoute>,
+            Vec<String>,
+        )>,
     ) -> Result<EgressRoute, AgentError> {
         // Resolve the sidecar binary before allocating anything.
         // This is the one check that can fail on pure configuration,
@@ -1173,13 +1256,19 @@ impl DockerSandbox {
         // The profile the exec container gets, handed to this runtime
         // the same way.
         spec.seccomp = self.seccomp().await?;
-        let route = wirken_sandbox::egress_net::provision(
-            &self.client,
-            spec,
-            std::sync::Arc::new(ctx.clone()),
-        )
-        .await
-        .map_err(AgentError::Sandbox)?;
+        let decider: std::sync::Arc<dyn wirken_sandbox::egress::EgressDecider> = match inject {
+            Some((route, hosts)) => {
+                spec.inject = Some(route);
+                std::sync::Arc::new(crate::sandbox_egress::InjectedHosts {
+                    inner: ctx.clone(),
+                    hosts,
+                })
+            }
+            None => std::sync::Arc::new(ctx.clone()),
+        };
+        let route = wirken_sandbox::egress_net::provision(&self.client, spec, decider)
+            .await
+            .map_err(AgentError::Sandbox)?;
         tracing::info!(
             "sandbox egress for exec on {} (mode={})",
             route.internal_network,
@@ -1245,6 +1334,10 @@ impl DockerSandbox {
 /// three-state type alone does not prevent the collapse; something has
 /// to assert that a deny policy is read as `Denied` rather than folded
 /// back into `Unset`, and that assertion needs a callable seam.
+/// Where the relay binary is mounted in an `exec` container that holds
+/// a granted credential's placeholder.
+pub const EXEC_RELAY_TARGET: &str = "/wirken-relay";
+
 pub fn egress_decision(policy_present: bool, proxy_network: Option<&str>) -> EgressDecision<'_> {
     match (policy_present, proxy_network) {
         (_, Some(network)) => EgressDecision::Proxied(network),

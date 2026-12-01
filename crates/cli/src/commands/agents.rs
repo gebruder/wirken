@@ -1248,6 +1248,97 @@ fn validate_egress_domain(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// The credentials granted to `id`'s `exec`, as stored.
+fn exec_grants(
+    store: &AgentConfigStore,
+    id: &str,
+) -> Result<Vec<wirken_agent::exec_credentials::ExecGrant>> {
+    match store.exec_credentials(id)? {
+        Some(json) => wirken_agent::exec_credentials::parse_grants(&json)
+            .map_err(|e| anyhow::anyhow!("agent '{id}': {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn store_exec_grants(
+    store: &AgentConfigStore,
+    id: &str,
+    grants: &[wirken_agent::exec_credentials::ExecGrant],
+) -> Result<()> {
+    let json = (!grants.is_empty())
+        .then(|| serde_json::to_string(grants))
+        .transpose()?;
+    store
+        .set_exec_credentials(id, json.as_deref())
+        .context("Failed to update the exec credentials")?;
+    Ok(())
+}
+
+/// `wirken agents grant-exec-credential`.
+pub fn grant_exec_credential(id: &str, credential: &str, route: &std::path::Path) -> Result<()> {
+    let cfg = config();
+    let store = AgentConfigStore::open(&cfg.agent_config_db_path())
+        .context("Failed to open agent config store")?;
+    store.get(id).context(format!("Agent '{id}' not found"))?;
+    let text =
+        std::fs::read_to_string(route).with_context(|| format!("--route {}", route.display()))?;
+    let block: wirken_mcp_proxy::mcp_config::SandboxInject = serde_json::from_str(&text)
+        .with_context(|| format!("--route {} is not an inject block", route.display()))?;
+    let grant = wirken_agent::exec_credentials::ExecGrant {
+        credential: credential.to_string(),
+        route: block,
+    };
+    let plan = grant.plan().map_err(|e| anyhow::anyhow!("--route: {e}"))?;
+    let mut grants = exec_grants(&store, id)?;
+    grants.retain(|g| g.credential != credential);
+    if grants
+        .iter()
+        .any(|g| g.route.credential_env == grant.route.credential_env)
+    {
+        anyhow::bail!(
+            "another credential granted to '{id}' uses the variable {}",
+            grant.route.credential_env
+        );
+    }
+    grants.push(grant);
+    store_exec_grants(&store, id, &grants)?;
+    println!(
+        "  Agent '{id}': exec may use {credential} at {} through the gateway; its command holds \
+         a placeholder in {} and the route's base URL in {}.",
+        plan.host, plan.credential_env, plan.base_url_env
+    );
+    println!(
+        "  The vault entry must allow {}: `wirken credentials grant {credential} --host {}`.",
+        plan.host, plan.host
+    );
+    println!("{RESTART_HINT}");
+    super::note_operator_command(
+        "agents grant-exec-credential",
+        id,
+        &format!("{credential} to {}", plan.host),
+    );
+    Ok(())
+}
+
+/// `wirken agents revoke-exec-credential`.
+pub fn revoke_exec_credential(id: &str, credential: &str) -> Result<()> {
+    let cfg = config();
+    let store = AgentConfigStore::open(&cfg.agent_config_db_path())
+        .context("Failed to open agent config store")?;
+    store.get(id).context(format!("Agent '{id}' not found"))?;
+    let mut grants = exec_grants(&store, id)?;
+    let before = grants.len();
+    grants.retain(|g| g.credential != credential);
+    if grants.len() == before {
+        anyhow::bail!("{credential} is not granted to '{id}''s exec");
+    }
+    store_exec_grants(&store, id, &grants)?;
+    println!("  Agent '{id}': exec no longer uses {credential}.");
+    println!("{RESTART_HINT}");
+    super::note_operator_command("agents revoke-exec-credential", id, credential);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

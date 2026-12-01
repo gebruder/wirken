@@ -356,6 +356,8 @@ wirken agents remove <ID>
 wirken agents stop <ID> [--revoke-all]
 wirken agents resume <ID>
 wirken agents rollback <ID> [--session S] [--to SEQ] [--dry-run] [--force]
+wirken agents grant-exec-credential <ID> <CREDENTIAL> --route <FILE>
+wirken agents revoke-exec-credential <ID> <CREDENTIAL>
 wirken agents bind <AGENT> <CHANNEL>
 wirken agents set <ID> [--model M] [--base-url U] [--tools-enabled true|false|auto] [--api-key]
                        [--exempt-exec-mcp-output true|false] [--max-spawns-per-round N]

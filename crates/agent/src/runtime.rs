@@ -1999,6 +1999,11 @@ impl Agent {
     }
 
     /// Set the most `spawn_subagent` calls one model round may fan out.
+    /// The credentials the operator granted to this agent's `exec`.
+    pub fn set_exec_grants(&self, grants: Vec<crate::exec_credentials::ExecGrant>) {
+        self.tools.set_exec_grants(grants);
+    }
+
     /// Hold this agent's `http_request` to `per_minute` a minute per
     /// host, `burst` at once.
     pub fn set_http_rate(&self, per_minute: u32, burst: u32) {

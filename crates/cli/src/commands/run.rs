@@ -1163,6 +1163,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     let mut exempt_agents: Vec<String> = Vec::new();
     let mut spawn_limits: Vec<(String, u32)> = Vec::new();
     let mut http_rates: Vec<(String, (u32, u32))> = Vec::new();
+    let mut exec_grants: Vec<(String, Vec<wirken_agent::exec_credentials::ExecGrant>)> = Vec::new();
     // One token source per plan sign-in entry, shared by every agent on
     // it, so this process has one refresher per entry.
     let mut plan_sources: HashMap<String, Arc<wirken_agent::plan_auth::PlanTokenSource>> =
@@ -1190,6 +1191,13 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
             }
             if let Ok(Some(rate)) = agent_store.http_rate(&agent_cfg.id) {
                 http_rates.push((agent_cfg.id.clone(), rate));
+            }
+            if let Ok(Some(json)) = agent_store.exec_credentials(&agent_cfg.id) {
+                // A list that does not read is refused at start, not taken
+                // for none: the operator granted something.
+                let grants = wirken_agent::exec_credentials::parse_grants(&json)
+                    .map_err(|e| anyhow::anyhow!("agent '{}': {e}", agent_cfg.id))?;
+                exec_grants.push((agent_cfg.id.clone(), grants));
             }
             if agent_store
                 .exempt_exec_mcp_output(&agent_cfg.id)
@@ -1991,6 +1999,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     }
     for (agent_id, (per_minute, burst)) in &http_rates {
         factory.set_http_rate(agent_id, *per_minute, *burst);
+    }
+    for (agent_id, grants) in exec_grants {
+        factory.set_exec_grants(&agent_id, grants);
     }
 
     // Every model key named by a vault entry is read from the vault on

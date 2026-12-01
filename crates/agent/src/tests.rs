@@ -1324,6 +1324,46 @@ async fn http_request_is_held_to_its_rate_per_host() {
     );
 }
 
+/// A credential granted to `exec` is named on its approval card, and an
+/// `exec` that would run on the host with one granted is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_granted_exec_credential_is_on_the_card_and_never_on_the_host() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    let tmp = TempDir::new().unwrap();
+    let tools = ToolRegistry::new(
+        tmp.path().to_path_buf(),
+        ToolConfig {
+            sandbox: SandboxConfig {
+                mode: SandboxMode::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let grant: crate::exec_credentials::ExecGrant = serde_json::from_value(serde_json::json!({
+        "credential": "github-token",
+        "route": {"credential_env": "GH_TOKEN", "host": "api.github.com",
+                  "header": "Authorization", "scheme": "Bearer", "base_url_env": "GH_API",
+                  "paths": [{"from": "/", "to": "/"}]}
+    }))
+    .unwrap();
+    tools.set_exec_grants(vec![grant]);
+    assert!(
+        tools
+            .exec_network()
+            .contains("github-token to api.github.com"),
+        "{}",
+        tools.exec_network()
+    );
+    let refused = tools.execute("exec", r#"{"command":"true"}"#).await;
+    assert!(
+        matches!(&refused, Err(crate::error::AgentError::Sandbox(m)) if m.contains("granted")),
+        "{refused:?}"
+    );
+}
+
 /// With no history set, `write_file` and `exec` keep nothing and write
 /// no change rows.
 #[cfg(unix)]

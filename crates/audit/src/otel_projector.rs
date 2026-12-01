@@ -522,6 +522,8 @@ impl OtelProjector {
             // A signed chain head.
             SessionEvent::ChainHead { .. } => Vec::new(),
             SessionEvent::LaneHeadRecorded { .. } => Vec::new(),
+            SessionEvent::ExecInjectRefused { .. } => Vec::new(),
+            SessionEvent::ExecCredentialInjected { .. } => Vec::new(),
             SessionEvent::ProxyRunRecordingArchived { .. } => Vec::new(),
             SessionEvent::SandboxEgressUnasked { .. } => Vec::new(),
             SessionEvent::ObservationSources { .. } => Vec::new(),

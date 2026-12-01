@@ -283,6 +283,38 @@ The platform refusal is a separate variant rather than a reason on this one, bec
 
 Both variants are forwarded to a typed SIEM by default.
 
+### Credentials for `exec`
+
+The operator can grant a vault credential to an agent's `exec`:
+
+```bash
+wirken agents grant-exec-credential work github-token --route github-route.json
+wirken agents revoke-exec-credential work github-token
+```
+
+The route file is an MCP entry's `inject` block ([mcp.md](mcp.md#injecting-a-credential)):
+`credential_env`, `host`, the header and scheme or `basic` or `query` or
+`sigv4`, `base_url_env`, `paths` with their `methods`, and `rate`. It is
+checked as that block is, the grant is an `operator_command` row, and it
+takes effect at the next start of `wirken run`. The vault entry must allow
+the host (`wirken credentials grant <credential> --host <host>`): the value is
+read through the same resolver as `http_request`'s, bound to that host.
+
+An `exec` of an agent with grants runs under the loopback relay, the static
+`wirken` binary mounted read-only at `/wirken-relay`, whatever the channel's
+egress mode. Each granted credential's variable holds a placeholder made for
+that `exec`, and its `base_url_env` holds `http://127.0.0.1:3180/<credential>`.
+What the command sends there is copied by the relay and the sidecar, unread,
+to the gateway, which maps the path, checks the methods and the rate, sets
+the value, and makes the HTTPS request to the host itself. Each request is an
+`exec_credential_injected` row on the session's lane, written before it is
+made, and each refusal an `exec_inject_refused` row, with the reasons of
+[mcp.md](mcp.md#what-is-refused). The broker refuses the bound host directly
+with reason `injected_host`, and with mode `none` the route is all the command
+reaches. The approval card for the `exec` names each credential and its
+host. An agent with a grant whose sandbox mode is `off` has every `exec`
+refused: the route needs a container.
+
 ### MCP server egress
 
 A contained stdio MCP server whose entry lists `sandbox.egress.hosts` gets the same topology, sidecar, broker protocol and properties as an `exec` under `allowlist`, with these differences:
