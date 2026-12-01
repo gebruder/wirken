@@ -1,12 +1,11 @@
 # Acknowledgements
 
-People outside the project who found a defect, reported one, proposed a
-feature or supplied a design that Wirken shipped. Each line is taken from the
-[CHANGELOG](CHANGELOG.md) entry of the release it names.
+People outside the project whose findings, reports, proposals and designs
+shaped what Wirken ships. Each line is taken from the
+[CHANGELOG](CHANGELOG.md) entry of the release it names, and credits what the
+person did in the changelog's own word: found, reported, proposed, designed.
 
-This is not a list of code authors. Who wrote a commit is in the git history.
-A person is listed here for what they did, in the changelog's own word:
-found, reported, proposed, designed.
+Commit authorship is recorded in the git history.
 
 ## @wf-jaxley
 
