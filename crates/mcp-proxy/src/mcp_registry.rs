@@ -861,10 +861,32 @@ pub(crate) async fn start_stdio(
             ));
         }
         Some(StdioSandbox::Off(_)) => {
+            // No container, and still a floor: Landlock and the socket
+            // filter. A host that cannot give it does not start the
+            // server.
+            let scratch = host
+                .data_dir
+                .join("mcp-scratch")
+                .join(entry.agent_id)
+                .join(entry.server);
+            let path_var = resolved_env
+                .get("PATH")
+                .cloned()
+                .or_else(|| std::env::var("PATH").ok());
+            let (floor, words) =
+                crate::mcp_transport::Floor::new(entry.command, path_var.as_deref(), scratch)
+                    .map_err(|e| {
+                        StartError::Failed(ProxyError::Mcp(format!(
+                            "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
+                             a network-socket filter, and this host cannot give them: {e}",
+                            entry.server
+                        )))
+                    })?;
             tracing::warn!(
                 agent_id = entry.agent_id,
                 server = entry.server,
-                "MCP server '{}' runs on the host without a sandbox (\"sandbox\": \"off\")",
+                "MCP server '{}' runs on the host without a container (\"sandbox\": \"off\"), \
+                 under {words}",
                 entry.server
             );
             record(
@@ -872,11 +894,17 @@ pub(crate) async fn start_stdio(
                 SessionEvent::McpServerUnsandboxed {
                     server_name: entry.server.to_string(),
                     agent_id: entry.agent_id.to_string(),
+                    floor: Some(words),
                 },
             );
-            return StdioTransport::spawn(entry.command, entry.args, resolved_env)
-                .await
-                .map_err(StartError::Failed);
+            return StdioTransport::spawn_floored(
+                entry.command,
+                entry.args,
+                resolved_env,
+                Some(floor),
+            )
+            .await
+            .map_err(StartError::Failed);
         }
     };
 
@@ -1537,21 +1565,32 @@ mod start_tests {
 
     #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
     #[tokio::test]
-    async fn sandbox_off_starts_on_the_host_and_says_so() {
+    async fn sandbox_off_starts_on_the_host_under_its_floor_and_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let (_, events) = load(
             host(dir.path(), None),
             serde_json::json!({ "command": "/bin/true", "sandbox": "off" }),
         )
         .await;
-        assert!(refused(&events).is_empty(), "{events:?}");
-        assert!(
-            events.contains(&SessionEvent::McpServerUnsandboxed {
-                server_name: "srv".into(),
-                agent_id: "agent-1".into(),
-            }),
-            "{events:?}"
-        );
+        // Where the kernel cannot give the floor, the server does not
+        // start and no row says it ran unsandboxed.
+        #[cfg(target_os = "linux")]
+        let floored = wirken_sandbox::confine::abi() >= wirken_sandbox::confine::REQUIRED_ABI;
+        #[cfg(not(target_os = "linux"))]
+        let floored = false;
+        let started = events.iter().find_map(|e| match e {
+            SessionEvent::McpServerUnsandboxed {
+                server_name, floor, ..
+            } if server_name == "srv" => Some(floor.clone()),
+            _ => None,
+        });
+        if floored {
+            assert!(refused(&events).is_empty(), "{events:?}");
+            let floor = started.flatten().expect("a floor on the row");
+            assert!(floor.starts_with("landlock-abi-"), "{floor}");
+        } else {
+            assert!(started.is_none(), "{events:?}");
+        }
     }
 
     /// A stop unloads the agent's servers and keeps its place; a

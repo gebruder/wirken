@@ -118,6 +118,85 @@ pub struct StdioTransport {
     next_id: u64,
 }
 
+/// The confinement an MCP server run with the sandbox off gets on the
+/// host: Landlock and the network-socket filter, built, and the scratch
+/// directory it may write.
+pub struct Floor {
+    #[cfg(target_os = "linux")]
+    prepared: wirken_sandbox::confine::Prepared,
+    #[cfg(target_os = "linux")]
+    scratch: std::path::PathBuf,
+}
+
+impl Floor {
+    /// The floor for `command`: read and execute the system's
+    /// directories and the tree the command is installed in, read and
+    /// write `scratch`, no network socket. Refused on a kernel without
+    /// the Landlock ABI it needs, and anywhere Landlock is not.
+    pub fn new(
+        command: &str,
+        path_var: Option<&str>,
+        scratch: std::path::PathBuf,
+    ) -> Result<(Self, String), String> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+            let mut read_exec: Vec<std::path::PathBuf> = [
+                "/usr",
+                "/bin",
+                "/sbin",
+                "/lib",
+                "/lib32",
+                "/lib64",
+                "/etc",
+                "/opt",
+                "/dev/zero",
+                "/dev/random",
+                "/dev/urandom",
+            ]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+            if let Some(installed) = installed_tree(command, path_var) {
+                read_exec.push(installed);
+            }
+            let rules = wirken_sandbox::confine::Rules {
+                read_exec,
+                read_write: vec![scratch.clone(), std::path::PathBuf::from("/dev/null")],
+                no_network: true,
+            };
+            let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false)?;
+            let words = format!(
+                "landlock-abi-{}, no network sockets",
+                wirken_sandbox::confine::abi()
+            );
+            Ok((Self { prepared, scratch }, words))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (command, path_var, scratch);
+            Err("Landlock is a Linux interface".into())
+        }
+    }
+}
+
+/// The directory above the one `command` resolves to on `path_var`: the
+/// tree a `bin/` it is in belongs to.
+#[cfg(target_os = "linux")]
+fn installed_tree(command: &str, path_var: Option<&str>) -> Option<std::path::PathBuf> {
+    let resolved = if command.contains('/') {
+        Some(std::path::PathBuf::from(command))
+    } else {
+        path_var?
+            .split(':')
+            .map(|d| std::path::Path::new(d).join(command))
+            .find(|p| p.is_file())
+    }?;
+    let resolved = resolved.canonicalize().ok()?;
+    let dir = resolved.parent()?;
+    Some(dir.parent().unwrap_or(dir).to_path_buf())
+}
+
 /// What the stdio stream is attached to.
 enum StdioProcess {
     Host(Child),
@@ -130,6 +209,17 @@ impl StdioTransport {
         command: &str,
         args: &[String],
         env: &HashMap<String, String>,
+    ) -> Result<Self, ProxyError> {
+        Self::spawn_floored(command, args, env, None).await
+    }
+
+    /// [`Self::spawn`], the child confined before it execs by `floor`
+    /// when one is given.
+    pub async fn spawn_floored(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        floor: Option<Floor>,
     ) -> Result<Self, ProxyError> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -144,6 +234,20 @@ impl StdioTransport {
         cmd.env_clear();
         let spawn_env = build_spawn_env(std::env::vars(), env);
         cmd.envs(spawn_env);
+        #[cfg(target_os = "linux")]
+        if let Some(floor) = floor {
+            cmd.env("HOME", &floor.scratch);
+            cmd.env("TMPDIR", &floor.scratch);
+            cmd.current_dir(&floor.scratch);
+            let prepared = std::sync::Arc::new(floor.prepared);
+            // SAFETY: Prepared::apply makes system calls only and is
+            // written for the window between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || prepared.apply());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = floor;
 
         let mut child = cmd
             .spawn()

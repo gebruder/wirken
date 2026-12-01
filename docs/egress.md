@@ -169,7 +169,7 @@ A stdio MCP server runs in its own container with `--network none`, unless its s
 Two kinds of MCP traffic are outside that boundary:
 
 - **HTTP MCP servers.** `wirken-mcp-proxy` connects to the entry's `url` itself, from the host.
-- **`"sandbox": "off"`.** A stdio server whose entry turns the sandbox off runs as a host process at the wirken UID and opens its own outbound connections directly through the OS.
+- **`"sandbox": "off"`.** A stdio server whose entry turns the sandbox off runs as a host process at the wirken UID. On Linux it runs under a Landlock and network-socket floor, so it opens no network connection at all ([mcp.md](mcp.md#sandbox-off)); elsewhere it does not start.
 
 **Mitigation for those two.** Same as the `exec` sink under `mode: off`: OS-level network controls. Install MCP servers only from trusted sources, and pin versions in `mcp.json`.
 

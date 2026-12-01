@@ -2947,6 +2947,7 @@ mod identity_tests {
                 SessionEvent::McpServerUnsandboxed {
                     server_name: "github".into(),
                     agent_id: agent(),
+                    floor: None,
                 },
                 None,
                 None,

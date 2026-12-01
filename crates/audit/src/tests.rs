@@ -4198,6 +4198,7 @@ fn every_session_event() -> Vec<SessionEvent> {
         SessionEvent::McpServerUnsandboxed {
             server_name: String::new(),
             agent_id: String::new(),
+            floor: None,
         },
         SessionEvent::McpServerExited {
             server_name: String::new(),

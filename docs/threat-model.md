@@ -463,7 +463,9 @@ What each control leaves outside it, stated once. Other pages link here.
 - A signature covers the entry's configuration, not the binary at `command`
   or the contents of an image tag.
 - A stdio server with `"sandbox": "off"` runs as a child of the proxy as the
-  operator, with no container, seccomp profile or limit. Secrets in its
+  operator, with no container or limit, under a Landlock and network-socket
+  floor on Linux: what the system and its install tree hold is readable to
+  it. Secrets in its
   `env` are plaintext in its environment. Secrets delivered to a contained
   server through `secrets_in_env` are readable by anyone with the Docker
   socket.

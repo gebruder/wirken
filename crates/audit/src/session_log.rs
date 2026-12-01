@@ -2803,6 +2803,10 @@ pub enum SessionEvent {
     McpServerUnsandboxed {
         server_name: String,
         agent_id: String,
+        /// The confinement it runs under on the host: the Landlock ABI
+        /// and the network-socket filter. Absent where there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floor: Option<String>,
     },
     /// A contained stdio MCP server's container exited: on its own,
     /// after it had started and answered `initialize`, which the proxy
