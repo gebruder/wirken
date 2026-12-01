@@ -1551,6 +1551,8 @@ mod tests {
             "memory_mb": 2048,
             "pids_limit": 1024,
             "timeout_secs": 900,
+            "cgroup_parent": "/sys/fs/cgroup/wirken.slice",
+            "commands": {"default": "ask", "rules": [{"argv": ["rm"], "decision": "deny"}]},
         });
         assert_eq!(
             every_key.as_object().unwrap().len(),
@@ -1586,6 +1588,15 @@ mod tests {
             cfg.sidecar_binary.as_deref(),
             Some(std::path::Path::new("/opt/wirken/egress-sidecar")),
             "sidecar_binary is not read"
+        );
+        assert_eq!(
+            cfg.cgroup_parent.as_deref(),
+            Some(std::path::Path::new("/sys/fs/cgroup/wirken.slice")),
+            "cgroup_parent is not read"
+        );
+        assert_ne!(
+            cfg.command_rules, default.command_rules,
+            "commands is not read"
         );
 
         // Direction two: nothing the loader reads is missing from the
