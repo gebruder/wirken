@@ -76,6 +76,22 @@ struct Rule {
     to: String,
     /// `from` ends in `/` and matches every path under it.
     prefix: bool,
+    /// The methods it forwards, uppercase; empty forwards any.
+    methods: Vec<String>,
+}
+
+/// How the credential goes on a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Delivery {
+    /// In `header`, after `scheme` when there is one.
+    Header {
+        header: HeaderName,
+        scheme: Option<String>,
+    },
+    /// In `Authorization`, as HTTP Basic credentials.
+    Basic,
+    /// As this query parameter.
+    Query(String),
 }
 
 /// An `inject` block, checked. A plan exists only for a block the
@@ -88,11 +104,12 @@ pub struct InjectPlan {
     pub credential: String,
     /// The bound host, lowercase.
     pub host: String,
-    header: HeaderName,
-    scheme: Option<String>,
+    delivery: Delivery,
     /// The variable the base URL is put in.
     pub base_url_env: String,
     rules: Vec<Rule>,
+    /// Requests a minute, and how many at once.
+    pub rate: Option<crate::mcp_config::InjectRate>,
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -165,18 +182,60 @@ impl InjectPlan {
                 block.host
             ));
         }
-        let header = HeaderName::from_bytes(block.header.as_bytes())
-            .map_err(|_| format!("inject.header {:?} is not a header name", block.header))?;
-        if RESERVED_HEADERS.contains(&header.as_str()) {
-            return Err(format!("inject.header {header} is set by the proxy itself"));
-        }
-        if let Some(scheme) = &block.scheme
-            && (scheme.is_empty()
-                || !scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        let delivery = match (&block.query, block.basic) {
+            (Some(_), true) => return Err("inject.query and inject.basic are both set".into()),
+            (Some(param), false) => {
+                if !block.header.is_empty() || block.scheme.is_some() {
+                    return Err(
+                        "inject.query carries the value, so inject.header and inject.scheme \
+                         are not set"
+                            .into(),
+                    );
+                }
+                if param.is_empty()
+                    || !param
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    return Err(format!("inject.query {param:?} is not a parameter name"));
+                }
+                Delivery::Query(param.clone())
+            }
+            (None, true) => {
+                if !block.header.eq_ignore_ascii_case("authorization") || block.scheme.is_some() {
+                    return Err(
+                        "inject.basic sends Authorization: Basic, so inject.header is \
+                         Authorization and inject.scheme is not set"
+                            .into(),
+                    );
+                }
+                Delivery::Basic
+            }
+            (None, false) => {
+                let header = HeaderName::from_bytes(block.header.as_bytes()).map_err(|_| {
+                    format!("inject.header {:?} is not a header name", block.header)
+                })?;
+                if RESERVED_HEADERS.contains(&header.as_str()) {
+                    return Err(format!("inject.header {header} is set by the proxy itself"));
+                }
+                if let Some(scheme) = &block.scheme
+                    && (scheme.is_empty()
+                        || !scheme
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                {
+                    return Err(format!("inject.scheme {scheme:?} is not one word"));
+                }
+                Delivery::Header {
+                    header,
+                    scheme: block.scheme.clone(),
+                }
+            }
+        };
+        if let Some(rate) = &block.rate
+            && (rate.per_minute == 0 || rate.burst == 0)
         {
-            return Err(format!("inject.scheme {scheme:?} is not one word"));
+            return Err("inject.rate per_minute and burst are at least 1".into());
         }
         if !is_env_name(&block.base_url_env) {
             return Err(format!(
@@ -207,64 +266,153 @@ impl InjectPlan {
             if rules.iter().any(|r| r.from == path.from) {
                 return Err(format!("inject.paths repeats from {:?}", path.from));
             }
+            let mut methods = Vec::new();
+            for method in &path.methods {
+                let upper = method.to_ascii_uppercase();
+                if upper.is_empty() || !upper.chars().all(|c| c.is_ascii_uppercase()) {
+                    return Err(format!(
+                        "inject.paths from {:?} lists {method:?}, which is not a method",
+                        path.from
+                    ));
+                }
+                if !methods.contains(&upper) {
+                    methods.push(upper);
+                }
+            }
             rules.push(Rule {
                 from: path.from.clone(),
                 to: path.to.clone(),
                 prefix,
+                methods,
             });
         }
         Ok(Self {
             credential_env: block.credential_env.clone(),
             credential: credential.to_string(),
             host,
-            header,
-            scheme: block.scheme.clone(),
+            delivery,
             base_url_env: block.base_url_env.clone(),
             rules,
+            rate: block.rate,
         })
     }
 
-    /// The path on the bound host that `path` is forwarded to. The
-    /// longest matching `from` wins.
-    fn map(&self, path: &str) -> Result<String, McpInjectRefusal> {
+    /// The path on the bound host that `method` on `path` is forwarded
+    /// to. The longest matching `from` wins, and a rule that lists
+    /// methods forwards only those.
+    fn map(&self, method: &str, path: &str) -> Result<String, McpInjectRefusal> {
         check_request_path(path)?;
-        self.rules
+        let (rule, mapped) = self
+            .rules
             .iter()
             .filter_map(|rule| {
                 if rule.prefix {
                     path.strip_prefix(rule.from.as_str())
-                        .map(|rest| (rule.from.len(), format!("{}{rest}", rule.to)))
+                        .map(|rest| (rule, format!("{}{rest}", rule.to)))
                 } else {
-                    (path == rule.from).then(|| (rule.from.len(), rule.to.clone()))
+                    (path == rule.from).then(|| (rule, rule.to.clone()))
                 }
             })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, mapped)| mapped)
-            .ok_or(McpInjectRefusal::UnmappedPath)
+            .max_by_key(|(rule, _)| rule.from.len())
+            .ok_or(McpInjectRefusal::UnmappedPath)?;
+        if !rule.methods.is_empty() && !rule.methods.iter().any(|m| m == method) {
+            return Err(McpInjectRefusal::MethodNotAllowed);
+        }
+        Ok(mapped)
     }
 
-    /// Whether `path` on the bound host is one the path map can
-    /// produce: under a prefix rule's `to`, or an exact rule's `to`.
-    fn covers(&self, path: &str) -> bool {
+    /// Whether `method` on `path` on the bound host is one the path map
+    /// can produce: under a prefix rule's `to`, or an exact rule's `to`,
+    /// whose methods allow it.
+    fn covers(&self, method: &str, path: &str) -> bool {
         check_request_path(path).is_ok()
             && self.rules.iter().any(|rule| {
-                if rule.prefix {
+                let at = if rule.prefix {
                     path.starts_with(rule.to.as_str())
                 } else {
                     path == rule.to
-                }
+                };
+                at && (rule.methods.is_empty() || rule.methods.iter().any(|m| m == method))
             })
     }
 
-    /// The header value for `secret`.
-    fn header_value(&self, secret: &str) -> Option<HeaderValue> {
-        let text = match &self.scheme {
-            Some(scheme) => format!("{scheme} {secret}"),
-            None => secret.to_string(),
+    /// The header the credential goes in and its value, or `None` for a
+    /// credential sent as a query parameter.
+    fn credential_header(&self, secret: &str) -> Result<Option<(HeaderName, HeaderValue)>, ()> {
+        use base64::Engine as _;
+        let (name, text) = match &self.delivery {
+            Delivery::Header { header, scheme } => (
+                header.clone(),
+                match scheme {
+                    Some(scheme) => format!("{scheme} {secret}"),
+                    None => secret.to_string(),
+                },
+            ),
+            Delivery::Basic => (
+                header::AUTHORIZATION,
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(secret)
+                ),
+            ),
+            Delivery::Query(_) => return Ok(None),
         };
-        let mut value = HeaderValue::from_str(&text).ok()?;
+        let mut value = HeaderValue::from_str(&text).map_err(|_| ())?;
         value.set_sensitive(true);
-        Some(value)
+        Ok(Some((name, value)))
+    }
+
+    /// `target` with the credential as its query parameter, any value
+    /// the server gave that parameter removed; `target` as it is for a
+    /// credential sent in a header.
+    fn with_query(&self, target: &str, secret: &str) -> String {
+        let Delivery::Query(param) = &self.delivery else {
+            return target.to_string();
+        };
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut pairs = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+            if k != param.as_str() {
+                pairs.append_pair(&k, &v);
+            }
+        }
+        pairs.append_pair(param, secret);
+        format!("{path}?{}", pairs.finish())
+    }
+}
+
+/// A route's rate: a bucket of `burst` requests, refilled at
+/// `per_minute` a minute.
+pub struct RateGate {
+    rate: Option<crate::mcp_config::InjectRate>,
+    bucket: std::sync::Mutex<(f64, std::time::Instant)>,
+}
+
+impl RateGate {
+    pub fn new(rate: Option<crate::mcp_config::InjectRate>) -> Self {
+        let tokens = rate.map_or(0.0, |r| f64::from(r.burst));
+        Self {
+            rate,
+            bucket: std::sync::Mutex::new((tokens, std::time::Instant::now())),
+        }
+    }
+
+    /// Take one request from the bucket; `false` when it is empty.
+    pub fn take(&self) -> bool {
+        let Some(rate) = self.rate else {
+            return true;
+        };
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let refill = now.duration_since(bucket.1).as_secs_f64() * f64::from(rate.per_minute) / 60.0;
+        bucket.0 = (bucket.0 + refill).min(f64::from(rate.burst));
+        bucket.1 = now;
+        if bucket.0 >= 1.0 {
+            bucket.0 -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -417,6 +565,8 @@ pub struct Injector {
     pub credentials: SharedCredentials,
     pub audit: Option<Arc<dyn SessionLog>>,
     pub upstream: Upstream,
+    /// The route's rate, from the plan.
+    pub rate: RateGate,
 }
 
 /// A request's method and path, as rows carry them.
@@ -529,6 +679,8 @@ impl Injector {
         }
         let status = match reason {
             McpInjectRefusal::UnmappedPath => StatusCode::NOT_FOUND,
+            McpInjectRefusal::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            McpInjectRefusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             McpInjectRefusal::PathShape | McpInjectRefusal::Malformed => StatusCode::BAD_REQUEST,
             McpInjectRefusal::ResolutionFailed
             | McpInjectRefusal::CredentialUnavailable
@@ -547,10 +699,13 @@ impl Injector {
         if malformed(&req) {
             return self.refuse(&seen, McpInjectRefusal::Malformed);
         }
-        let mapped = match self.plan.map(req.uri().path()) {
+        let mapped = match self.plan.map(req.method().as_str(), req.uri().path()) {
             Ok(mapped) => mapped,
             Err(reason) => return self.refuse(&seen, reason),
         };
+        if !self.rate.take() {
+            return self.refuse(&seen, McpInjectRefusal::RateLimited);
+        }
         // A token exchanged for the caller of the call under way is
         // set in place of the entry's credential. Between such calls
         // the credential is, as for any call the agent's own model
@@ -563,7 +718,7 @@ impl Injector {
         let Some(secret) = secret.filter(|s| !s.expose().is_empty()) else {
             return self.refuse(&seen, McpInjectRefusal::CredentialUnavailable);
         };
-        let Some(credential_header) = self.plan.header_value(secret.expose()) else {
+        let Ok(credential_header) = self.plan.credential_header(secret.expose()) else {
             return self.refuse(&seen, McpInjectRefusal::CredentialUnavailable);
         };
 
@@ -571,8 +726,10 @@ impl Injector {
         let mut headers = end_to_end(req.headers());
         headers.remove(header::HOST);
         headers.remove(header::AUTHORIZATION);
-        headers.remove(&self.plan.header);
-        headers.insert(self.plan.header.clone(), credential_header);
+        if let Some((name, value)) = credential_header {
+            headers.remove(&name);
+            headers.insert(name, value);
+        }
 
         let mut target = match req.uri().query() {
             Some(query) => format!("{mapped}?{query}"),
@@ -588,7 +745,10 @@ impl Injector {
 
         let mut hops = 0;
         loop {
-            let Some(url) = self.upstream.url(&target) else {
+            let Some(url) = self
+                .upstream
+                .url(&self.plan.with_query(&target, secret.expose()))
+            else {
                 return self.refuse(&seen, McpInjectRefusal::Malformed);
             };
             // The row first: no request carries the credential without
@@ -658,7 +818,7 @@ impl Injector {
     ) -> Option<String> {
         let location = headers.get(reqwest::header::LOCATION)?.to_str().ok()?;
         let next = from.join(location).ok()?;
-        if !self.upstream.same_origin(&next) || !self.plan.covers(next.path()) {
+        if !self.upstream.same_origin(&next) || !self.plan.covers("GET", next.path()) {
             return None;
         }
         Some(match next.query() {
@@ -857,13 +1017,87 @@ mod tests {
                 InjectPath {
                     from: "/api/v3/".into(),
                     to: "/".into(),
+                    methods: Vec::new(),
                 },
                 InjectPath {
                     from: "/api/graphql".into(),
                     to: "/graphql".into(),
+                    methods: Vec::new(),
                 },
             ],
+            basic: false,
+            query: None,
+            rate: None,
         }
+    }
+
+    /// A rule that lists methods forwards only those, the longest match
+    /// deciding; a redirect is followed only where GET is allowed.
+    #[test]
+    fn a_rule_that_lists_methods_forwards_only_those() {
+        let mut b = block();
+        b.paths[0].methods = vec!["get".into(), "HEAD".into()];
+        b.paths.push(InjectPath {
+            from: "/api/v3/issues/".into(),
+            to: "/issues/".into(),
+            methods: vec!["POST".into()],
+        });
+        let plan = InjectPlan::new(&b, &env(), &[]).unwrap();
+        assert_eq!(plan.map("GET", "/api/v3/repos/x").unwrap(), "/repos/x");
+        assert_eq!(
+            plan.map("DELETE", "/api/v3/repos/x"),
+            Err(McpInjectRefusal::MethodNotAllowed)
+        );
+        assert_eq!(plan.map("POST", "/api/v3/issues/1").unwrap(), "/issues/1");
+        assert_eq!(
+            plan.map("GET", "/api/v3/issues/1"),
+            Err(McpInjectRefusal::MethodNotAllowed)
+        );
+        assert_eq!(plan.map("PATCH", "/api/graphql").unwrap(), "/graphql");
+        assert!(plan.covers("GET", "/repos/x"));
+        assert!(!plan.covers("GET", "/graphql/") || plan.covers("GET", "/graphql"));
+        b.paths[0].methods = vec!["GE T".into()];
+        assert!(InjectPlan::new(&b, &env(), &[]).is_err());
+    }
+
+    /// Basic sends the value base64-encoded after `Basic`; a query
+    /// parameter replaces any the server sent and puts nothing in a
+    /// header.
+    #[test]
+    fn basic_and_query_put_the_credential_where_they_say() {
+        let mut b = block();
+        b.scheme = None;
+        b.basic = true;
+        let plan = InjectPlan::new(&b, &env(), &[]).unwrap();
+        let (name, value) = plan.credential_header("user:pw").unwrap().unwrap();
+        assert_eq!(name, header::AUTHORIZATION);
+        assert_eq!(value.to_str().unwrap(), "Basic dXNlcjpwdw==");
+
+        let mut q = block();
+        q.header = String::new();
+        q.scheme = None;
+        q.query = Some("api_key".into());
+        let plan = InjectPlan::new(&q, &env(), &[]).unwrap();
+        assert_eq!(plan.credential_header("k").unwrap(), None);
+        assert_eq!(
+            plan.with_query("/v1/x?api_key=placeholder&a=1", "real"),
+            "/v1/x?a=1&api_key=real"
+        );
+        q.header = "Authorization".into();
+        assert!(InjectPlan::new(&q, &env(), &[]).is_err());
+    }
+
+    /// A route's rate lets `burst` through at once and refuses the next.
+    #[test]
+    fn a_route_rate_refuses_past_its_burst() {
+        let gate = RateGate::new(Some(crate::mcp_config::InjectRate {
+            per_minute: 1,
+            burst: 2,
+        }));
+        assert!(gate.take());
+        assert!(gate.take());
+        assert!(!gate.take());
+        assert!(RateGate::new(None).take());
     }
 
     fn env() -> HashMap<String, String> {
@@ -904,6 +1138,7 @@ mod tests {
         let path = |from: &str, to: &str| InjectPath {
             from: from.into(),
             to: to.into(),
+            methods: Vec::new(),
         };
         let cases: Vec<(&str, SandboxInject, Vec<String>)> = vec![
             (
@@ -1078,14 +1313,17 @@ mod tests {
                     InjectPath {
                         from: "/api/v3/".into(),
                         to: "/".into(),
+                        methods: Vec::new(),
                     },
                     InjectPath {
                         from: "/api/v3/enterprise/".into(),
                         to: "/ent/".into(),
+                        methods: Vec::new(),
                     },
                     InjectPath {
                         from: "/api/graphql".into(),
                         to: "/graphql".into(),
+                        methods: Vec::new(),
                     },
                 ],
                 ..block()
@@ -1094,10 +1332,10 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(plan.map("/api/v3/user").unwrap(), "/user");
-        assert_eq!(plan.map("/api/v3/").unwrap(), "/");
-        assert_eq!(plan.map("/api/v3/enterprise/x").unwrap(), "/ent/x");
-        assert_eq!(plan.map("/api/graphql").unwrap(), "/graphql");
+        assert_eq!(plan.map("GET", "/api/v3/user").unwrap(), "/user");
+        assert_eq!(plan.map("GET", "/api/v3/").unwrap(), "/");
+        assert_eq!(plan.map("GET", "/api/v3/enterprise/x").unwrap(), "/ent/x");
+        assert_eq!(plan.map("GET", "/api/graphql").unwrap(), "/graphql");
         for unmapped in [
             "/api/v3",
             "/api/graphql/x",
@@ -1106,7 +1344,7 @@ mod tests {
             "/api/uploads/x",
         ] {
             assert_eq!(
-                plan.map(unmapped),
+                plan.map("GET", unmapped),
                 Err(McpInjectRefusal::UnmappedPath),
                 "{unmapped}"
             );
@@ -1121,7 +1359,7 @@ mod tests {
             "/api/v3/a\\b",
         ] {
             assert_eq!(
-                plan.map(shaped),
+                plan.map("GET", shaped),
                 Err(McpInjectRefusal::PathShape),
                 "{shaped}"
             );
@@ -1135,6 +1373,7 @@ mod tests {
                 paths: vec![InjectPath {
                     from: "/api/graphql".into(),
                     to: "/graphql".into(),
+                    methods: Vec::new(),
                 }],
                 ..block()
             },
@@ -1142,11 +1381,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(exact_only.covers("/graphql"));
-        assert!(!exact_only.covers("/graphql/x"));
-        assert!(!exact_only.covers("/repositories/1"));
-        assert!(plan().covers("/repositories/1"));
-        assert!(!plan().covers("/a/../b"));
+        assert!(exact_only.covers("GET", "/graphql"));
+        assert!(!exact_only.covers("GET", "/graphql/x"));
+        assert!(!exact_only.covers("GET", "/repositories/1"));
+        assert!(plan().covers("GET", "/repositories/1"));
+        assert!(!plan().covers("GET", "/a/../b"));
     }
 
     #[test]
@@ -1204,6 +1443,7 @@ mod tests {
             credentials,
             audit: Some(log.clone()),
             upstream: Upstream::at(origin),
+            rate: RateGate::new(None),
         });
         Rig { injector, log, got }
     }
@@ -1522,6 +1762,7 @@ mod tests {
                 credentials,
                 audit: Some(log.clone()),
                 upstream: Upstream::at(origin),
+                rate: RateGate::new(None),
             }),
             log,
             got,
@@ -1605,6 +1846,7 @@ mod tests {
                 paths: vec![InjectPath {
                     from: "/api/graphql".into(),
                     to: "/graphql".into(),
+                    methods: Vec::new(),
                 }],
                 ..block()
             },

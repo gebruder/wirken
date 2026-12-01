@@ -935,6 +935,7 @@ pub(crate) async fn start_stdio(
                     credentials: entry.credentials.clone(),
                     audit: audit.cloned(),
                     upstream,
+                    rate: crate::inject::RateGate::new(inject.rate),
                 });
             // The gateway's, which its leak matcher knows. A proxy
             // started without one makes its own.

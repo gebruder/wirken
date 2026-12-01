@@ -3275,6 +3275,10 @@ pub enum McpInjectRefusal {
     /// The injection row could not be written, so the request was not
     /// made.
     RecordFailed,
+    /// The path's rule lists methods, and this is not one of them.
+    MethodNotAllowed,
+    /// The route's rate was spent.
+    RateLimited,
 }
 
 impl McpInjectRefusal {
@@ -3288,6 +3292,8 @@ impl McpInjectRefusal {
             Self::CredentialUnavailable => "credential_unavailable",
             Self::CredentialInResponse => "credential_in_response",
             Self::RecordFailed => "record_failed",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::RateLimited => "rate_limited",
         }
     }
 }

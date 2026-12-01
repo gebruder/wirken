@@ -262,12 +262,25 @@ pub struct SandboxInject {
     /// The host the credential is sent to: one domain name, HTTPS on
     /// port 443.
     pub host: String,
-    /// The header the proxy sets.
+    /// The header the proxy sets. Empty when `query` carries the value.
+    #[serde(default)]
     pub header: String,
     /// Put before the value with one space, as in `Bearer <value>`.
     /// Absent sends the value alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
+    /// Send the value as HTTP Basic credentials: `header` is
+    /// `Authorization`, and the vault value, `user:password`, is sent
+    /// base64-encoded after `Basic`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub basic: bool,
+    /// Send the value as this query parameter instead of a header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// The most requests the route makes per minute, and how many may
+    /// come at once. Absent, the route is not limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<InjectRate>,
     /// The variable the server reads its API base URL from. The proxy
     /// sets it.
     pub base_url_env: String,
@@ -277,11 +290,27 @@ pub struct SandboxInject {
 
 /// One rule of an injected route's path map. A `from` ending in `/`
 /// matches every path under it and `to` replaces that prefix; any
-/// other `from` matches that path alone.
+/// other `from` matches that path alone. `methods`, when listed, are
+/// the only methods the rule forwards.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InjectPath {
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+}
+
+/// An injected route's rate: `per_minute` requests a minute on
+/// average, `burst` of them at once.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InjectRate {
+    pub per_minute: u32,
+    #[serde(default = "default_burst")]
+    pub burst: u32,
+}
+
+fn default_burst() -> u32 {
+    1
 }
 
 /// Where the install directory appears inside the container.

@@ -1623,7 +1623,11 @@ mod tests {
                 paths: vec![crate::mcp_config::InjectPath {
                     from: "/api/v3/".into(),
                     to: "/".into(),
+                    methods: Vec::new(),
                 }],
+                basic: false,
+                query: None,
+                rate: None,
             })),
             ..block(dirs)
         }
@@ -2496,7 +2500,11 @@ read rest"#;
                     paths: vec![crate::mcp_config::InjectPath {
                         from: "/api/v3/".into(),
                         to: "/".into(),
+                        methods: Vec::new(),
                     }],
+                    basic: false,
+                    query: None,
+                    rate: None,
                 })),
                 ..Default::default()
             },
@@ -2528,6 +2536,7 @@ read rest"#;
                 credentials,
                 audit: Some(log.clone()),
                 upstream: crate::inject::Upstream::at(origin),
+                rate: crate::inject::RateGate::new(None),
             });
         let placeholder = crate::inject::new_placeholder();
         let route = start_route(

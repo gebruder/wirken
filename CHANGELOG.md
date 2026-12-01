@@ -70,6 +70,15 @@ tagged.
   terminal capture. It is written again when the set changes
   (`a_lane_opens_with_the_recorders_watching_it`). A `wirken proxy run` lane
   opens with its own. `wirken sessions verify` prints them.
+- An MCP `inject` block's path rules can list `methods`, and the block can send
+  the value as HTTP Basic credentials (`basic`) or a query parameter (`query`)
+  and limit its requests (`rate`). Each is inside the signed entry hash, and a
+  block without them hashes as before
+  (`the_route_rules_are_under_the_signature_and_absent_ones_add_nothing`,
+  `a_rule_that_lists_methods_forwards_only_those`,
+  `basic_and_query_put_the_credential_where_they_say`,
+  `a_route_rate_refuses_past_its_burst`). Refusals are `method_not_allowed`
+  and `rate_limited`.
 
 ## [3.6.4] - 2026-12-01
 

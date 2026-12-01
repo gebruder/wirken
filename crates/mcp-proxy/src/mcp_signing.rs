@@ -275,6 +275,40 @@ fn hash_sandbox(hasher: &mut Sha256, sandbox: &StdioSandbox) {
                     write_len_prefixed(hasher, from.as_bytes());
                     write_len_prefixed(hasher, to.as_bytes());
                 }
+                // Each written only when set, so a block without them
+                // hashes as it did before they existed.
+                if inject.paths.iter().any(|p| !p.methods.is_empty()) {
+                    hasher.update(b"methods\0");
+                    let mut rules: Vec<(&str, Vec<String>)> = inject
+                        .paths
+                        .iter()
+                        .map(|p| {
+                            let mut methods: Vec<String> =
+                                p.methods.iter().map(|m| m.to_ascii_uppercase()).collect();
+                            methods.sort_unstable();
+                            methods.dedup();
+                            (p.from.as_str(), methods)
+                        })
+                        .collect();
+                    rules.sort_unstable();
+                    for (from, methods) in rules {
+                        write_len_prefixed(hasher, from.as_bytes());
+                        let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
+                        write_list(hasher, &methods);
+                    }
+                }
+                if inject.basic {
+                    hasher.update(b"basic\0");
+                }
+                if let Some(query) = &inject.query {
+                    hasher.update(b"query\0");
+                    write_len_prefixed(hasher, query.as_bytes());
+                }
+                if let Some(rate) = &inject.rate {
+                    hasher.update(b"rate\0");
+                    hasher.update(rate.per_minute.to_le_bytes());
+                    hasher.update(rate.burst.to_le_bytes());
+                }
             }
         }
         StdioSandbox::Invalid(value) => {
@@ -1083,5 +1117,36 @@ mod tests {
         );
         assert_ne!(reordered, INJECT);
         assert_eq!(base, hash_mcp_entry("github", &with_inject(&reordered)));
+    }
+
+    /// A method list, Basic, a query parameter and a rate are each under
+    /// the signature, and a block without them hashes as before they
+    /// existed.
+    #[test]
+    fn the_route_rules_are_under_the_signature_and_absent_ones_add_nothing() {
+        let base = hash_mcp_entry("github", &with_inject(INJECT));
+        let pinned = hash_mcp_entry(
+            "github",
+            &with_inject(&INJECT.replace(r#""to":"/"}"#, r#""to":"/","methods":[]}"#)),
+        );
+        assert_eq!(base, pinned);
+        for changed in [
+            INJECT.replace(r#""to":"/"}"#, r#""to":"/","methods":["GET"]}"#),
+            INJECT.replace(r#""scheme":"Bearer","#, r#""basic":true,"#),
+            INJECT.replace(
+                r#""header":"Authorization","scheme":"Bearer","#,
+                r#""query":"api_key","#,
+            ),
+            INJECT.replace(
+                r#""base_url_env""#,
+                r#""rate":{"per_minute":60,"burst":5},"base_url_env""#,
+            ),
+        ] {
+            assert_ne!(
+                base,
+                hash_mcp_entry("github", &with_inject(&changed)),
+                "{changed}"
+            );
+        }
     }
 }
