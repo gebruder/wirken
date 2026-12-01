@@ -415,8 +415,14 @@ mod tests {
                 .contains("systemctl --user stop wirken.service"),
             "{err:#}"
         );
-        // The socket file left behind by a gateway that is gone.
+        // The socket file left behind by a gateway that is gone. A child
+        // another test forks holds the listener until it execs, so the
+        // socket can answer for that long after the drop.
         drop(listener);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gateway_answers(&sock) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!gateway_answers(&sock));
         assert!(
             preflight(&Environment {
