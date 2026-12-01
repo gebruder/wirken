@@ -5349,6 +5349,34 @@ impl SessionLog for SqliteSessionLog {
             )
             .map(|n| n as u64)
             .unwrap_or(0);
+        // A redaction's head is the record that a row was rewritten and
+        // what it was before; earlier heads' claims are waived on its
+        // word. The cut stops after the newest one rather than take it.
+        let cutoff = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, payload FROM session_events
+                  WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq DESC",
+            )?;
+            let rows = stmt.query_map(params![session_id, cutoff as i64], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+            })?;
+            let mut floor = cutoff;
+            for row in rows {
+                let (seq, payload) = row?;
+                if let Ok(SessionEvent::ChainHead {
+                    reason: ChainHeadReason::Redaction,
+                    ..
+                }) = serde_json::from_str::<SessionEvent>(&payload)
+                {
+                    floor = seq + 1;
+                    break;
+                }
+            }
+            floor
+        };
+        if cutoff > old_last_seq {
+            return Ok(0);
+        }
         let heads_fresh = self.heads_lane_fresh(&tx, handle);
         let deleted = tx.execute(
             "DELETE FROM session_events WHERE session_id = ?1 AND seq >= ?2",

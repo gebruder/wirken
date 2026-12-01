@@ -80,6 +80,12 @@ tagged.
   `a_route_rate_refuses_past_its_burst`). Refusals are `method_not_allowed`
   and `rate_limited`.
 
+### Changed
+
+- A rewind stops after the newest redaction head rather than take it, so the
+  redaction stays on the record and the log still verifies
+  (`a_rewind_keeps_a_redactions_head`).
+
 ## [3.6.4] - 2026-12-01
 
 ### Changed

@@ -3522,6 +3522,53 @@ mod chain_head_signing {
         }
     }
 
+    /// A rewind that reaches a redaction's head stops after it: the
+    /// head, and the waiver it gives the heads before it, stay, and the
+    /// log still verifies.
+    #[test]
+    fn a_rewind_keeps_a_redactions_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(AuditSigningKey::generate());
+        let audit = AuditLog::open_with_signer(&tmp.path().join("audit.db"), signer).unwrap();
+        let log = audit.session_log();
+        let h = log.handle_for(SessionId::new("kept"));
+        for n in 0..4 {
+            log.append(&h, TrustLevel::User, user_msg(&format!("row {n}")))
+                .unwrap();
+        }
+        log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .expect("a signed head");
+        log.append(&h, TrustLevel::User, user_msg("later")).unwrap();
+        let redaction_head = log
+            .redact(&h, 2, &user_msg("[removed]"), "op", "test")
+            .unwrap();
+        log.append(&h, TrustLevel::User, user_msg("after")).unwrap();
+
+        // Asked for five, it takes only the row after the head.
+        assert_eq!(log.rewind(&h, 5, "user_undo").unwrap(), 1);
+        assert!(
+            log.get_since(&h, 0)
+                .unwrap()
+                .iter()
+                .any(|r| r.seq == redaction_head)
+        );
+        match audit.verify_require_signed().unwrap() {
+            VerifyResult::Ok { .. } => {}
+            other => panic!("a rewound redacted log does not verify: {other:?}"),
+        }
+        // Nothing past the head left to take.
+        let last = log.last_index(&h).unwrap().unwrap();
+        let _ = log.rewind(&h, 1, "user_undo").unwrap();
+        assert!(
+            log.get_since(&h, 0)
+                .unwrap()
+                .iter()
+                .any(|r| r.seq == redaction_head)
+        );
+        assert!(log.last_index(&h).unwrap().unwrap() >= last);
+    }
+
     /// A recorded head numbered below a lane's first row went with the
     /// rows pruned from its front, and is not held against the lane. A
     /// recorded head inside the lane's range that is gone is.

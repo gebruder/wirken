@@ -99,7 +99,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `agent_stopped` | `agent_id` | `wirken agents stop`, on the `gateway-operator` lane, sealed by a chain head. Carries `stopped_by`, `grants_revoked` (persisted grants `--revoke-all` removed) and `session_grants_cleared`. Forwarded by default, at `warn`. |
 | `workspace_restored` | `agent_id` | `wirken agents rollback`, on the `gateway-operator` lane, sealed by a chain head. Carries `scope` (the session, or the agent id for all of them), `to_seq`, `restored` (each file put back, with the hash of what was there and of what was written, absent for a file removed), `conflicts`, `unavailable`, `forced` and `run_by`. Forwarded by default, at `warn`. See [rollback](permissions-and-identity.md#rolling-back-what-an-agent-wrote). |
 | `agent_resumed` | `agent_id` | `wirken agents resume`, on the `gateway-operator` lane, sealed by a chain head. Carries `resumed_by`. Forwarded by default, at `info`. |
-| `rewind` | `agent_id`, `reason` | Sentinel emitted before truncating the most recent N events. |
+| `rewind` | `agent_id`, `reason` | Sentinel emitted before truncating the most recent N events. A rewind stops after a redaction's head rather than take it, so it can remove fewer rows than asked; `deleted_count` says how many. |
 | `audit_legacy` | `actor_kind`, `actor_id`, `action`, `target` | Gateway-emitted flat-tuple events. |
 
 Every row a CLI command writes names the OS account it ran as, read from the
