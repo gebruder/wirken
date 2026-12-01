@@ -8,9 +8,15 @@ This is not a list of code authors. Who wrote a commit is in the git history.
 A person is listed here for what they did, in the changelog's own word:
 found, reported, proposed, designed.
 
+## @wf-jaxley
+
+- 3.6.4: reported that HTTP MCP servers on the Streamable HTTP transport did
+  not start, since no POST accepted the reply forms the transport requires
+  (#323).
+
 ## @kmq
 
-- Unreleased: reported that `wirken setup` saved a plain-HTTP Ollama URL on
+- 3.6.0: reported that `wirken setup` saved a plain-HTTP Ollama URL on
   another host, which the LLM client then refused at the first message
   (#318).
 
@@ -25,7 +31,7 @@ found, reported, proposed, designed.
 
 ## Tanmay Maka (@maka-tanmay)
 
-- Unreleased: proposed plan sign-in, which a Lyrik run can now use.
+- 3.5.0: proposed plan sign-in, which a Lyrik run can now use.
 - 3.0.0: found that a turn hitting a ChatGPT plan's usage limit did not reply
   with the limit notice and the Manage usage link.
 - 2.5.0: designed the light Markdown rendering of `wirken chat` replies
@@ -51,6 +57,14 @@ found, reported, proposed, designed.
 
 ## @olive-mm
 
+- 3.6.4: found that `whoami` and `id -un` gave no name inside the exec
+  sandbox where the image names no user at 1000.
+- 3.6.3: found that an approval card posted in the approval chat for a
+  request raised in another conversation carried that conversation's text.
+- 3.6.3: found that a refused Discord press was recorded where
+  `wirken audit log --channel`, `--session` and `--actor` did not find it.
+- 3.6.3: found that a press from someone not on the approver list disabled
+  the Discord approval card.
 - 3.2.1: reported, with a patch, that a Discord approval card's buttons
   stayed live after the first press (#309).
 - 3.0.0: reported, with a first implementation, the Discord channel approval
