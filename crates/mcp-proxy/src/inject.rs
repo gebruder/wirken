@@ -630,15 +630,119 @@ fn text_reply(status: StatusCode, text: &'static str) -> Response<ReplyBody> {
     reply
 }
 
-/// One contained server's injected route.
-pub struct Injector {
-    pub plan: InjectPlan,
+/// Where an injected route's credential comes from, and where what it
+/// does is recorded.
+pub trait InjectSource: Send + Sync {
+    /// Who the route is for, for log lines.
+    fn label(&self) -> String;
+    /// The value to set now, and the audience it was exchanged for when
+    /// it is a token exchanged for the caller of the call under way.
+    fn secret(&self) -> Option<(VaultSecret, Option<String>)>;
+    /// Record a request about to be made with the credential set. An
+    /// `Err` means the row did not land and the request is not made.
+    fn injected(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        exchanged_for: Option<String>,
+    ) -> Result<(), String>;
+    /// Record a request turned away.
+    fn refused(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        reason: McpInjectRefusal,
+    ) -> Result<(), String>;
+}
+
+/// A contained MCP server's credential, from the proxy's hand-off,
+/// recorded on the `gateway-mcp` lane.
+pub struct McpSource {
     pub agent_id: String,
     pub server: String,
     /// The entry the credential is read for.
     pub pin: ServerPin,
+    /// The vault name.
+    pub credential: String,
     pub credentials: SharedCredentials,
     pub audit: Option<Arc<dyn SessionLog>>,
+}
+
+impl McpSource {
+    fn record(&self, event: SessionEvent) -> Result<(), String> {
+        let Some(log) = &self.audit else {
+            return Ok(());
+        };
+        let handle = log.handle_for(SessionId::new(MCP_SENTINEL_SESSION));
+        log.append(&handle, TrustLevel::System, event)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl InjectSource for McpSource {
+    fn label(&self) -> String {
+        format!("MCP server {} of agent {}", self.server, self.agent_id)
+    }
+
+    fn secret(&self) -> Option<(VaultSecret, Option<String>)> {
+        // A token exchanged for the caller of the call under way is set
+        // in place of the entry's credential. Between such calls the
+        // credential is, as for any call the agent's own model makes.
+        match self.credentials.exchanged_for(&self.agent_id, &self.server) {
+            Some(call) => Some((
+                VaultSecret::new(call.token.expose().to_string()),
+                Some(call.audience.clone()),
+            )),
+            None => self
+                .credentials
+                .get_for(&self.pin, &self.credential)
+                .map(|s| (s, None)),
+        }
+    }
+
+    fn injected(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        exchanged_for: Option<String>,
+    ) -> Result<(), String> {
+        self.record(SessionEvent::McpCredentialInjected {
+            server_name: self.server.clone(),
+            agent_id: self.agent_id.clone(),
+            credential: self.credential.clone(),
+            host: host.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            exchanged_for,
+        })
+    }
+
+    fn refused(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        reason: McpInjectRefusal,
+    ) -> Result<(), String> {
+        self.record(SessionEvent::McpInjectRefused {
+            server_name: self.server.clone(),
+            agent_id: self.agent_id.clone(),
+            host: host.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            reason,
+        })
+    }
+}
+
+/// One injected route: a contained MCP server's, or an `exec`'s.
+pub struct Injector {
+    pub plan: InjectPlan,
+    pub source: Arc<dyn InjectSource>,
     pub upstream: Upstream,
     /// The route's rate, from the plan.
     pub rate: RateGate,
@@ -721,36 +825,21 @@ fn is_redirect(status: reqwest::StatusCode) -> bool {
 }
 
 impl Injector {
-    fn record(&self, event: SessionEvent) -> Result<(), String> {
-        let Some(log) = &self.audit else {
-            return Ok(());
-        };
-        let handle = log.handle_for(SessionId::new(MCP_SENTINEL_SESSION));
-        log.append(&handle, TrustLevel::System, event)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
     /// Record a refusal and build the answer the server gets. Terse:
     /// the detail is on the row.
     fn refuse(&self, seen: &Seen, reason: McpInjectRefusal) -> Response<ReplyBody> {
         tracing::warn!(
-            agent_id = %self.agent_id,
-            server = %self.server,
-            "MCP injected route refused: method={} path={} reason={}",
+            "injected route of {} refused: method={} path={} reason={}",
+            self.source.label(),
             seen.method,
             seen.path,
             reason.as_str(),
         );
-        if let Err(e) = self.record(SessionEvent::McpInjectRefused {
-            server_name: self.server.clone(),
-            agent_id: self.agent_id.clone(),
-            host: self.plan.host.clone(),
-            method: seen.method.clone(),
-            path: seen.path.clone(),
-            reason,
-        }) {
-            tracing::error!("MCP injected route: refusal not recorded: {e}");
+        if let Err(e) = self
+            .source
+            .refused(&self.plan.host, &seen.method, &seen.path, reason)
+        {
+            tracing::error!("injected route: refusal not recorded: {e}");
         }
         let status = match reason {
             McpInjectRefusal::UnmappedPath => StatusCode::NOT_FOUND,
@@ -782,14 +871,9 @@ impl Injector {
         if !self.rate.take() {
             return self.refuse(&seen, McpInjectRefusal::RateLimited);
         }
-        // A token exchanged for the caller of the call under way is
-        // set in place of the entry's credential. Between such calls
-        // the credential is, as for any call the agent's own model
-        // makes.
-        let exchanged = self.credentials.exchanged_for(&self.agent_id, &self.server);
-        let secret = match &exchanged {
-            Some(call) => Some(VaultSecret::new(call.token.expose().to_string())),
-            None => self.credentials.get_for(&self.pin, &self.plan.credential),
+        let (secret, exchanged) = match self.source.secret() {
+            Some((secret, exchanged)) => (Some(secret), exchanged),
+            None => (None, None),
         };
         let Some(secret) = secret.filter(|s| !s.expose().is_empty()) else {
             return self.refuse(&seen, McpInjectRefusal::CredentialUnavailable);
@@ -856,16 +940,13 @@ impl Injector {
             };
             // The row first: no request carries the credential without
             // one saying so.
-            if let Err(e) = self.record(SessionEvent::McpCredentialInjected {
-                server_name: self.server.clone(),
-                agent_id: self.agent_id.clone(),
-                credential: self.plan.credential.clone(),
-                host: self.plan.host.clone(),
-                method: seen.method.clone(),
-                path: row_path(url.path()),
-                exchanged_for: exchanged.as_ref().map(|call| call.audience.clone()),
-            }) {
-                tracing::error!("MCP injected route: request not recorded, so not made: {e}");
+            if let Err(e) = self.source.injected(
+                &self.plan.host,
+                &seen.method,
+                &row_path(url.path()),
+                exchanged.clone(),
+            ) {
+                tracing::error!("injected route: request not recorded, so not made: {e}");
                 return self.refuse(&seen, McpInjectRefusal::RecordFailed);
             }
             let mut sent = headers.clone();
@@ -908,9 +989,8 @@ impl Injector {
                         return self.refuse(&seen, McpInjectRefusal::ResolutionFailed);
                     }
                     tracing::warn!(
-                        agent_id = %self.agent_id,
-                        server = %self.server,
-                        "MCP injected route: request to {} failed: {}",
+                        "injected route of {}: request to {} failed: {}",
+                        self.source.label(),
                         self.plan.host,
                         e.without_url(),
                     );
@@ -1551,6 +1631,7 @@ mod tests {
 
     struct Rig {
         injector: Arc<Injector>,
+        credentials: SharedCredentials,
         log: Arc<dyn SessionLog>,
         got: Arc<Mutex<Vec<Got>>>,
     }
@@ -1562,19 +1643,27 @@ mod tests {
             None,
         ));
         let injector = Arc::new(Injector {
-            plan,
-            agent_id: "agent-1".into(),
-            server: "github".into(),
-            pin: ServerPin {
+            source: Arc::new(McpSource {
+                agent_id: "agent-1".into(),
                 server: "github".into(),
-                entry: "sha256:aa".into(),
-            },
-            credentials,
-            audit: Some(log.clone()),
+                pin: ServerPin {
+                    server: "github".into(),
+                    entry: "sha256:aa".into(),
+                },
+                credential: plan.credential.clone(),
+                credentials: credentials.clone(),
+                audit: Some(log.clone()),
+            }),
+            plan,
             upstream: Upstream::at(origin),
             rate: RateGate::new(None),
         });
-        Rig { injector, log, got }
+        Rig {
+            injector,
+            credentials,
+            log,
+            got,
+        }
     }
 
     async fn rig(answer: Answer) -> Rig {
@@ -1693,15 +1782,14 @@ mod tests {
             token: ExchangedToken::new(token.into()),
         };
         {
-            let _elsewhere = rig.injector.credentials.exchanged_during(
+            let _elsewhere = rig.credentials.exchanged_during(
                 "agent-1",
                 "linear",
                 call("held-for-another-server"),
             );
-            let _held =
-                rig.injector
-                    .credentials
-                    .exchanged_during("agent-1", "github", call(EXCHANGED));
+            let _held = rig
+                .credentials
+                .exchanged_during("agent-1", "github", call(EXCHANGED));
             rig.send(&get("/api/v3/user")).await;
         }
         rig.send(&get("/api/v3/user")).await;
@@ -1801,18 +1889,22 @@ mod tests {
         let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
         let rig = Rig {
             injector: Arc::new(Injector {
-                plan,
-                agent_id: "agent-1".into(),
-                server: "github".into(),
-                pin: ServerPin {
+                source: Arc::new(McpSource {
+                    agent_id: "agent-1".into(),
                     server: "github".into(),
-                    entry: "sha256:aa".into(),
-                },
-                credentials,
-                audit: Some(log.clone()),
+                    pin: ServerPin {
+                        server: "github".into(),
+                        entry: "sha256:aa".into(),
+                    },
+                    credential: plan.credential.clone(),
+                    credentials: credentials.clone(),
+                    audit: Some(log.clone()),
+                }),
+                plan,
                 upstream: Upstream::at(origin),
                 rate: RateGate::new(None),
             }),
+            credentials,
             log,
             got,
         };
@@ -1963,15 +2055,19 @@ mod tests {
         );
         let rig = Rig {
             injector: Arc::new(Injector {
+                source: Arc::new(McpSource {
+                    agent_id: "agent-1".into(),
+                    server: "github".into(),
+                    pin,
+                    credential: plan().credential.clone(),
+                    credentials: credentials.clone(),
+                    audit: Some(log.clone()),
+                }),
                 plan: plan(),
-                agent_id: "agent-1".into(),
-                server: "github".into(),
-                pin,
-                credentials,
-                audit: Some(log.clone()),
                 upstream: Upstream::at(origin),
                 rate: RateGate::new(None),
             }),
+            credentials,
             log,
             got,
         };

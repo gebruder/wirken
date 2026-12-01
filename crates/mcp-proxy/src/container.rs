@@ -2528,15 +2528,18 @@ read rest"#;
         ));
         let injector: Arc<dyn wirken_sandbox::egress::InjectRoute> =
             Arc::new(crate::inject::Injector {
+                source: Arc::new(crate::inject::McpSource {
+                    agent_id: plan.agent_id.clone(),
+                    server: plan.server.clone(),
+                    pin: crate::credentials::ServerPin {
+                        server: "github".into(),
+                        entry: "sha256:aa".into(),
+                    },
+                    credential: plan.inject.as_ref().unwrap().credential.clone(),
+                    credentials,
+                    audit: Some(log.clone()),
+                }),
                 plan: plan.inject.clone().unwrap(),
-                agent_id: plan.agent_id.clone(),
-                server: plan.server.clone(),
-                pin: crate::credentials::ServerPin {
-                    server: "github".into(),
-                    entry: "sha256:aa".into(),
-                },
-                credentials,
-                audit: Some(log.clone()),
                 upstream: crate::inject::Upstream::at(origin),
                 rate: crate::inject::RateGate::new(None),
             });

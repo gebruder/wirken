@@ -928,12 +928,15 @@ pub(crate) async fn start_stdio(
                 .map_err(|e| StartError::Failed(ProxyError::Mcp(e)))?;
             let route: Arc<dyn wirken_sandbox::egress::InjectRoute> =
                 Arc::new(crate::inject::Injector {
+                    source: Arc::new(crate::inject::McpSource {
+                        agent_id: plan.agent_id.clone(),
+                        server: plan.server.clone(),
+                        pin: entry.pin.clone(),
+                        credential: inject.credential.clone(),
+                        credentials: entry.credentials.clone(),
+                        audit: audit.cloned(),
+                    }),
                     plan: inject.clone(),
-                    agent_id: plan.agent_id.clone(),
-                    server: plan.server.clone(),
-                    pin: entry.pin.clone(),
-                    credentials: entry.credentials.clone(),
-                    audit: audit.cloned(),
                     upstream,
                     rate: crate::inject::RateGate::new(inject.rate),
                 });
