@@ -418,6 +418,31 @@ impl AgentConfigStore {
     }
 
     /// List all agent configs.
+    /// The ids of the agents in the store at `db_path`, read without
+    /// writing ([`crate::read_only`]), so a process that may read the
+    /// file and create nothing beside it, the confined MCP proxy, can
+    /// list them. None when the file or its
+    /// table is not there.
+    pub fn agent_ids(db_path: &Path) -> Result<Vec<String>, GatewayError> {
+        if !db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = crate::read_only::open(db_path)?;
+        let has_table: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'agents'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT id FROM agents ORDER BY id")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn list(&self) -> Result<Vec<AgentConfig>, GatewayError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, provider, model, base_url, api_key_credential, allowed_subagents, tools_enabled, preset, channel_egress, auth
@@ -890,6 +915,48 @@ mod tests {
         assert_eq!(got.name, "Work Agent");
         assert_eq!(got.model, "gpt-4o");
         assert_eq!(got.channels, vec!["slack", "teams"]);
+    }
+
+    /// The ids are read from a store in a directory nothing can be
+    /// created in, as the confined MCP proxy reads it; a missing store
+    /// lists none.
+    #[cfg(unix)]
+    #[test]
+    fn agent_ids_are_read_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent_config.db");
+        let store = AgentConfigStore::open(&path).unwrap();
+        for id in ["work", "ops"] {
+            store
+                .register(&AgentConfig {
+                    id: id.into(),
+                    name: id.into(),
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    base_url: String::new(),
+                    api_key_credential: String::new(),
+                    channels: vec![],
+                    allowed_subagents: Default::default(),
+                    tools_enabled: None,
+                    preset: None,
+                    channel_egress: Default::default(),
+                    auth: Default::default(),
+                })
+                .unwrap();
+        }
+        drop(store);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ids = AgentConfigStore::agent_ids(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ids.unwrap(), ["ops", "work"]);
+        assert!(
+            AgentConfigStore::agent_ids(&dir.join("missing.db"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// The exec and MCP output exemption is off for a new agent, sticks

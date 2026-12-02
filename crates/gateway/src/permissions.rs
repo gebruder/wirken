@@ -526,12 +526,13 @@ const STOPPED_AGENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS stopped_agents (
  );";
 
 /// The stopped agents in the permission store at `db_path`, read
-/// without opening the store for writing. An absent store has none.
+/// without writing beside it ([`crate::read_only`]). An absent store
+/// has none.
 pub fn stopped_agents(db_path: &std::path::Path) -> Result<Vec<String>, GatewayError> {
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = crate::read_only::open(db_path)?;
     let has_table: bool = conn.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'stopped_agents'",
         [],
@@ -2944,6 +2945,27 @@ mod tier_tests {
         assert!(!store.resume_agent("work").unwrap());
         assert!(!store.is_stopped("work").unwrap());
         assert!(stopped_agents(tmp.path()).unwrap().is_empty());
+    }
+
+    /// The stopped agents are read from a store in a directory nothing
+    /// can be created in, as the confined MCP proxy reads them: a read
+    /// that failed there would start none of its servers.
+    #[cfg(unix)]
+    #[test]
+    fn stopped_agents_are_read_where_nothing_can_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("permissions.db");
+        {
+            let store = PermissionStore::open(&path).unwrap();
+            assert!(store.stop_agent("work", "uid:1000").unwrap());
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let stopped = stopped_agents(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(stopped.unwrap(), ["work"]);
     }
 
     #[test]

@@ -406,20 +406,12 @@ pub fn configured_credentials(data_dir: &Path) -> ConfiguredCredentials {
 }
 
 fn list_agent_ids(data_dir: &Path) -> Vec<String> {
-    let path = data_dir.join("agent_config.db");
-    if !path.exists() {
-        return Vec::new();
-    }
-    let store = match AgentConfigStore::open(&path) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    store
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| c.id)
-        .collect()
+    // Read-only: the proxy may read the store and create nothing beside
+    // it, so an open that writes its schema would fail.
+    AgentConfigStore::agent_ids(&data_dir.join("agent_config.db")).unwrap_or_else(|e| {
+        tracing::error!("could not list the agents: {e}; only 'default' is registered");
+        Vec::new()
+    })
 }
 
 /// The MCP config `agent_id` runs with: its own `mcp.json`, else the
