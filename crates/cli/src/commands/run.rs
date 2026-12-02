@@ -1728,6 +1728,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                         }
                     }
                 };
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 let mut child = adapter_handoff::spawn_with_handoff(&mut cmd, handoff)?;
                 #[cfg(target_os = "linux")]
                 if let Some(supervision) = supervision
@@ -1856,6 +1857,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 None
             }
         };
+    #[cfg(target_os = "linux")]
     let on_behalf = mcp_refresh_service
         .as_ref()
         .map(|service| service.on_behalf_of_proxy());

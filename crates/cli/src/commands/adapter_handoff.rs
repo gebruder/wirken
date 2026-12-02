@@ -124,6 +124,7 @@ impl Handoff {
     }
 
     /// The value of `name`, left in the hand-off.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn peek(&self, name: &str) -> Option<&str> {
         self.credentials.get(name).map(|v| v.expose())
     }
