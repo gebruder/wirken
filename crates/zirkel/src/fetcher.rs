@@ -353,7 +353,9 @@ pub fn parse_feed(
         let published_at = entry
             .published
             .or(entry.updated)
-            .map(|dt| dt.to_rfc3339())
+            // RFC 3339 with the feed's offset, `+00:00` for UTC, as it
+            // was written before the feed parser's dates moved to jiff.
+            .map(|dt| dt.timestamp().display_with_offset(dt.offset()).to_string())
             .unwrap_or_default();
         out.push(FetchedItem {
             source_name: source_name.to_string(),
@@ -438,7 +440,7 @@ mod tests {
         assert_eq!(items[0].url, "http://arxiv.org/abs/2604.00001");
         assert!(items[0].abstract_text.contains("BIPA"));
         assert_eq!(items[0].source_name, "arxiv-cs-cy");
-        assert!(!items[0].published_at.is_empty());
+        assert_eq!(items[0].published_at, "2026-04-28T12:00:00+00:00");
     }
 
     #[test]
