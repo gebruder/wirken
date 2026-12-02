@@ -82,7 +82,7 @@ pub(crate) fn adapter_rules(adapter_id: &str, data_dir: &Path, exe: &Path) -> Ru
     Rules {
         read_exec: granted(base(exe), &excluded),
         read_write,
-        no_network: false,
+        network: wirken_sandbox::confine::Network::Host,
     }
 }
 
@@ -137,14 +137,14 @@ pub(crate) fn mcp_proxy_rules(data_dir: &Path, exe: &Path) -> Rules {
     Rules {
         read_exec: granted(read_exec, &keys),
         read_write: granted(read_write, &keys),
-        no_network: false,
+        network: wirken_sandbox::confine::Network::Host,
     }
 }
 
 /// Have `cmd`'s child confined to `rules` before its program runs. The
 /// Landlock ABI in use when it is, or why it cannot be.
 pub(crate) fn confine(cmd: &mut tokio::process::Command, rules: &Rules) -> Result<i32, String> {
-    let prepared = Arc::new(Prepared::new(rules, None, false)?);
+    let prepared = Arc::new(Prepared::new(rules, None, false, None)?);
     // SAFETY: Prepared::apply makes system calls only and is written for
     // the window between fork and exec.
     unsafe {

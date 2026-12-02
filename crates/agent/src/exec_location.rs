@@ -56,7 +56,8 @@ pub fn describe(
         SandboxMode::Off => format!("runs on this host as {host_user}"),
         SandboxMode::Landlock => format!(
             "runs on this host as {host_user} under Landlock (workspace read-write, system \
-             read-only, nothing else), no network"
+             read-only, nothing else, no socket), {}",
+            landlock_network(egress)
         ),
         SandboxMode::ExecOnly | SandboxMode::GVisor => {
             let label = match config.mode {
@@ -78,8 +79,24 @@ pub fn describe(
 pub fn network_words(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy>) -> String {
     match config.mode {
         SandboxMode::Off => "the host's own network".to_string(),
-        SandboxMode::Landlock => "no network: every network socket is refused".to_string(),
+        SandboxMode::Landlock => landlock_network(egress),
         SandboxMode::ExecOnly | SandboxMode::GVisor => network(config, egress),
+    }
+}
+
+/// What a landlock exec reaches: nothing, or under an allowlist the
+/// hosts it names through the proxy on its own loopback. Open egress
+/// is refused there.
+fn landlock_network(egress: Option<&SandboxEgressPolicy>) -> String {
+    match egress {
+        Some(policy) if policy.mode == SandboxEgressMode::Allowlist => {
+            let config = SandboxConfig::default();
+            network(&config, Some(policy))
+        }
+        Some(policy) if policy.mode == SandboxEgressMode::Open => {
+            "refused: open egress is not served under landlock".to_string()
+        }
+        _ => "no network".to_string(),
     }
 }
 

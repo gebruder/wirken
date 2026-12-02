@@ -673,11 +673,34 @@ pub async fn run_sidecar(
 }
 
 #[cfg(unix)]
+/// The sidecar on a listener already bound in the gateway, for a
+/// confined host exec: a connection whose peer `admit` does not know is
+/// closed unread, so only the sockets put in the exec's place reach it,
+/// and the broker at `socket_path` decides each request.
+pub async fn serve_sidecar_on(
+    socket_path: std::path::PathBuf,
+    listener: TcpListener,
+    admit: Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>,
+) -> std::io::Result<()> {
+    serve_sidecar_admitting(socket_path, listener, None, Some(admit)).await
+}
+
+#[cfg(unix)]
 /// [`run_sidecar`] on listeners that are already bound.
 async fn serve_sidecar(
     socket_path: std::path::PathBuf,
     listener: TcpListener,
     inject: Option<TcpListener>,
+) -> std::io::Result<()> {
+    serve_sidecar_admitting(socket_path, listener, inject, None).await
+}
+
+#[cfg(unix)]
+async fn serve_sidecar_admitting(
+    socket_path: std::path::PathBuf,
+    listener: TcpListener,
+    inject: Option<TcpListener>,
+    admit: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
 ) -> std::io::Result<()> {
     if let Some(inject) = inject {
         let socket_path = socket_path.clone();
@@ -703,9 +726,12 @@ async fn serve_sidecar(
         s.flush().await?;
     }
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             continue;
         };
+        if admit.as_ref().is_some_and(|admit| !admit(peer)) {
+            continue;
+        }
         let socket_path = socket_path.clone();
         tokio::spawn(async move {
             if let Err(e) = sidecar_connection(stream, socket_path).await {

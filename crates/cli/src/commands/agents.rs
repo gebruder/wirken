@@ -1202,8 +1202,9 @@ pub async fn set_egress(id: &str, channel: &str, mode: &str, domains: Option<&st
     }
     if mode != "none" {
         println!(
-            "  Requires rootful Docker; under a rootless runtime exec is refused \
-             rather than run unproxied."
+            "  Under a container mode it needs rootful Docker, and under a rootless \
+             runtime exec is refused rather than run unproxied. Under sandbox mode \
+             landlock, allowlist is served on the host and open is refused."
         );
     }
     let detail = if parsed.is_empty() {

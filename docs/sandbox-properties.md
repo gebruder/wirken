@@ -88,10 +88,31 @@ privilege (`crates/sandbox/src/confine.rs`, `crates/agent/src/landlock_exec.rs`)
   temporary directory of its own (its `TMPDIR`, removed afterwards) and
   `/dev/null`, and nothing else. The data directory, the operator's home,
   `/proc` and `/sys` are not reachable. Its `HOME` is the workspace.
-- **Network.** A seccomp filter refuses every `socket` call but a Unix one,
-  and `io_uring_setup`, with `EACCES`. There is no egress proxy: a channel
-  whose egress mode is `allowlist` or `open` has its `exec` refused, and a
-  credential granted to `exec` refuses it too.
+- **Network.** A seccomp filter refuses every `socket` call, a Unix one
+  included, and `io_uring_setup`, with `EACCES`, and kills the process on
+  an x32 system call. Landlock below ABI 9 does not hold a connect to a
+  Unix socket, so this filter is what keeps the command from the container
+  runtime's socket, the session bus and an agent socket. `socketpair` is
+  left: it reaches no path. A credential granted to `exec` refuses it.
+- **Egress.** Under a channel whose egress mode is `allowlist`, the command
+  may open IPv4 and IPv6 stream sockets and nothing else, and every
+  `connect` it makes goes to the gateway as a seccomp notification. The
+  gateway connects a socket of its own to a listener it serves on its
+  loopback and puts that socket in place of the command's at the same
+  descriptor, with `SECCOMP_IOCTL_NOTIF_ADDFD`; the kernel never connects
+  the command's own socket, and the address the command named is not read,
+  so wherever it dials it reaches that listener (`ConnectSupervisor`,
+  `crates/sandbox/src/confine.rs`). The listener admits only the sockets
+  put in the command's place and serves them as the egress sidecar does:
+  each request is decided by the exec's broker, with the same rows and the
+  same operator questions as an `exec` container's
+  ([egress.md](egress.md)). The proxy variables name
+  `http://127.0.0.1:3128`. A connection that does not start with a request
+  line, from a client that dialled past the proxy, is refused at once and
+  counted in `sandbox_egress_unasked`. `bind`, `listen` and TCP Fast Open
+  sends are refused, and with Landlock ABI 4 the command may neither bind
+  nor connect a TCP socket itself. Egress mode `open` has the `exec`
+  refused.
 - **Namespaces.** Where the kernel lets an unprivileged process make them,
   the child gets a user and a network namespace of its own; where it does
   not, the ruleset and filter still hold.
@@ -106,13 +127,15 @@ privilege (`crates/sandbox/src/confine.rs`, `crates/agent/src/landlock_exec.rs`)
 
 The ruleset hard-requires Landlock ABI 3 (Linux 6.2). A kernel without it has
 every `exec` refused with the ABI it offers; it never runs unconfined.
-`wirken doctor` prints the ABI the kernel offers and whether unprivileged
-namespaces are allowed, and each session's `observation_sources` row names
-the ABI, the namespaces and the cgroup an `exec` runs under. The row of each
+`wirken doctor` prints the ABI the kernel offers, whether unprivileged
+namespaces are allowed and whether the kernel can hand a connect to the
+gateway, and each session's `observation_sources` row names the ABI, the
+namespaces, the egress and the cgroup an `exec` runs under. The row of each
 `exec` carries mode `landlock` and runtime `host`. Shown by
 `a_landlock_exec_reaches_the_workspace_and_nothing_beside_it`
-(`crates/agent/src/tests.rs`) and
-`a_confined_child_reaches_only_what_its_rules_allow`
+(`crates/agent/src/tests.rs`),
+`a_confined_child_reaches_only_what_its_rules_allow` and
+`a_proxied_child_reaches_the_parents_listener_wherever_it_dials`
 (`crates/sandbox/src/confine.rs`), run on the kernel the tests run on.
 
 **Command rules.** Under `landlock`, `sandbox.json` can carry rules on an

@@ -121,6 +121,17 @@ tagged.
   (`a_landlock_exec_reaches_the_workspace_and_nothing_beside_it`,
   `a_confined_child_reaches_only_what_its_rules_allow`). `wirken doctor`
   reports the Landlock ABI.
+- Under sandbox mode `landlock`, a channel whose egress mode is `allowlist`
+  is served on the host: the command may open IPv4 and IPv6 stream sockets,
+  and the gateway answers each `connect` with a socket of its own connected
+  to a per-exec listener that runs the sidecar's code and asks the exec's
+  broker, with the same rows and operator questions as an `exec` container
+  (`a_proxied_child_reaches_the_parents_listener_wherever_it_dials`). The
+  address the command named is never read. Mode `open` stays refused.
+  `wirken doctor` says whether the kernel can hand a connect to the gateway.
+- The egress sidecar refuses a connection that does not open with a request
+  line at once, not at the head timeout
+  (`a_tls_hello_is_refused_at_once_and_counted`).
 - Under sandbox mode `landlock`, `sandbox.json`'s `commands` rules allow, ask
   or deny an `exec` by its command and arguments; a denial is a
   `permission_denied` row of `denial_source` `command_rule`
@@ -142,8 +153,12 @@ tagged.
   them unconfined with a warning.
 - `wirken proxy archive redact --session` rewrites `user_message` and
   `assistant_message` content as well.
+- A command under sandbox mode `landlock` and an MCP server with
+  `"sandbox": "off"` open no socket of any family, a Unix one included, and
+  an x32 system call kills them: Landlock below ABI 9 does not hold a
+  connect to a Unix socket.
 - An MCP server with `"sandbox": "off"` runs under Landlock and the
-  network-socket filter on Linux: it reads the system and its install tree,
+  socket filter on Linux: it reads the system and its install tree,
   which never takes in `/`, the home directory or the data directory, writes
   `<data dir>/mcp-scratch/<agent>/<server>`, and opens no network
   socket; a kernel without Landlock ABI 3, or another system, does not start

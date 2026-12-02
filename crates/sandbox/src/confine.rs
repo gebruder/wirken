@@ -13,12 +13,12 @@
 //! refusal, never a process run with less.
 
 use std::ffi::CString;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use landlock::{
-    ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreatedAttr,
+    ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+    RulesetAttr, RulesetCreatedAttr,
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -53,9 +53,33 @@ pub struct Rules {
     pub read_exec: Vec<PathBuf>,
     /// Read, write, create and remove beneath each.
     pub read_write: Vec<PathBuf>,
-    /// Refuse every socket but a Unix one, and `io_uring`, which opens
-    /// sockets without the `socket` call.
-    pub no_network: bool,
+    /// Which sockets it may open.
+    pub network: Network,
+}
+
+/// The sockets a confined process may open. Under every kind but
+/// [`Network::Host`], `io_uring`, which opens sockets without the
+/// `socket` call, is refused, and so is any x32 system call, which the
+/// per-call rules would not see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Network {
+    /// No filter: whatever its user can reach. For the gateway's own
+    /// processes, which speak to the gateway over Unix sockets.
+    Host,
+    /// No socket of any family, a Unix one included: Landlock below ABI
+    /// 9 does not hold a connect to a Unix socket, so the filter is
+    /// what keeps it from the container runtime's socket, the session
+    /// bus or an agent socket. `socketpair` is left: it reaches no path.
+    #[default]
+    None,
+    /// IPv4 and IPv6 stream sockets only, and every `connect` on one
+    /// answered by the parent ([`ConnectSupervisor`]): the kernel never
+    /// connects the child's own socket. The parent puts a socket of its
+    /// own, connected where it chooses, in its place. `bind`, `listen`
+    /// and TCP Fast Open sends are refused, and where the kernel has
+    /// Landlock ABI 4 the child may itself neither bind nor connect a
+    /// TCP socket.
+    Proxied,
 }
 
 /// A path that exists, so the ruleset can open it. Paths that do not are
@@ -74,12 +98,19 @@ fn ruleset(rules: &Rules) -> Result<landlock::RulesetCreated, String> {
     }
     let all = AccessFs::from_all(ABI::V3);
     let read_exec = AccessFs::from_read(ABI::V3);
-    let mut created = Ruleset::default()
+    let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(all)
-        .map_err(|e| format!("landlock: {e}"))?
-        .create()
         .map_err(|e| format!("landlock: {e}"))?;
+    // Under a proxied network, where the kernel has TCP rules: no bind
+    // and no connect of the child's own. A socket the parent connected
+    // and put in its place is already connected.
+    if rules.network == Network::Proxied && have >= 4 {
+        ruleset = ruleset
+            .handle_access(AccessNet::from_all(ABI::V4))
+            .map_err(|e| format!("landlock: {e}"))?;
+    }
+    let mut created = ruleset.create().map_err(|e| format!("landlock: {e}"))?;
     // A file takes only the rights that apply to a file.
     let for_path = |path: &Path, access: landlock::BitFlags<AccessFs>| {
         if path.is_dir() {
@@ -99,43 +130,411 @@ fn ruleset(rules: &Rules) -> Result<landlock::RulesetCreated, String> {
     Ok(created)
 }
 
-/// The filter that refuses network sockets.
-fn network_filter() -> Result<BpfProgram, String> {
+#[cfg(target_arch = "x86_64")]
+const ARCH: TargetArch = TargetArch::x86_64;
+#[cfg(target_arch = "aarch64")]
+const ARCH: TargetArch = TargetArch::aarch64;
+
+/// A placeholder action the notify filter is compiled with, then
+/// rewritten to `SECCOMP_RET_USER_NOTIF`, which the compiler has no
+/// action for.
+const NOTIFY_MARK: u32 = 0x7a11;
+
+/// Compile `rules`, matched calls returning `action`, with the x32
+/// guard after the architecture check.
+fn compile(
+    rules: std::collections::BTreeMap<i64, Vec<SeccompRule>>,
+    action: SeccompAction,
+) -> Result<BpfProgram, String> {
+    let mut program: BpfProgram = SeccompFilter::new(rules, SeccompAction::Allow, action, ARCH)
+        .map_err(|e| format!("seccomp: {e}"))?
+        .try_into()
+        .map_err(|e: seccompiler::BackendError| format!("seccomp: {e}"))?;
+    // The compiler's first three instructions check the architecture.
+    // An x32 call carries bit 30 in its number under the x86_64
+    // architecture and would match no rule: it is killed instead.
     #[cfg(target_arch = "x86_64")]
-    let arch = TargetArch::x86_64;
-    #[cfg(target_arch = "aarch64")]
-    let arch = TargetArch::aarch64;
-    let not_unix = SeccompRule::new(vec![
-        SeccompCondition::new(
-            0,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Ne,
-            libc::AF_UNIX as u64,
+    {
+        const X32_BIT: u32 = 0x4000_0000;
+        let guard = [
+            seccompiler::sock_filter {
+                code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            seccompiler::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: X32_BIT,
+            },
+            seccompiler::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_KILL_PROCESS,
+            },
+        ];
+        program.splice(3..3, guard);
+    }
+    Ok(program)
+}
+
+/// One condition on argument `arg`.
+fn cond(arg: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
+    SeccompCondition::new(arg, SeccompCmpArgLen::Dword, op, value)
+        .map_err(|e| format!("seccomp: {e}"))
+}
+
+fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
+    SeccompRule::new(conditions).map_err(|e| format!("seccomp: {e}"))
+}
+
+/// The refusing filter for `network`: `None` for [`Network::Host`].
+fn socket_filter(network: Network) -> Result<Option<BpfProgram>, String> {
+    let mut rules = std::collections::BTreeMap::new();
+    match network {
+        Network::Host => return Ok(None),
+        // Every call to `socket` matches, whatever its family.
+        Network::None => {
+            rules.insert(libc::SYS_socket, Vec::new());
+        }
+        Network::Proxied => {
+            // A family other than IPv4 and IPv6, or a type other than a
+            // stream, the flags masked off.
+            let mut refused = vec![rule(vec![
+                cond(0, SeccompCmpOp::Ne, libc::AF_INET as u64)?,
+                cond(0, SeccompCmpOp::Ne, libc::AF_INET6 as u64)?,
+            ])?];
+            for kind in 0..16u64 {
+                if kind != libc::SOCK_STREAM as u64 {
+                    refused.push(rule(vec![cond(1, SeccompCmpOp::MaskedEq(0xf), kind)?])?);
+                }
+            }
+            rules.insert(libc::SYS_socket, refused);
+            rules.insert(libc::SYS_bind, Vec::new());
+            rules.insert(libc::SYS_listen, Vec::new());
+            let fast_open = libc::MSG_FASTOPEN as u64;
+            for (call, flags_arg) in [
+                (libc::SYS_sendto, 3u8),
+                (libc::SYS_sendmsg, 2),
+                (libc::SYS_sendmmsg, 3),
+            ] {
+                rules.insert(
+                    call,
+                    vec![rule(vec![cond(
+                        flags_arg,
+                        SeccompCmpOp::MaskedEq(fast_open),
+                        fast_open,
+                    )?])?],
+                );
+            }
+        }
+    }
+    rules.insert(libc::SYS_io_uring_setup, Vec::new());
+    compile(rules, SeccompAction::Errno(libc::EACCES as u32)).map(Some)
+}
+
+/// The filter that sends every `connect` to the parent.
+fn notify_filter() -> Result<BpfProgram, String> {
+    let rules = [(libc::SYS_connect, Vec::new())].into_iter().collect();
+    let mut program = compile(rules, SeccompAction::Trace(NOTIFY_MARK))?;
+    let marked = libc::SECCOMP_RET_TRACE | NOTIFY_MARK;
+    for insn in &mut program {
+        if insn.code == (libc::BPF_RET | libc::BPF_K) as u16 && insn.k == marked {
+            insn.k = libc::SECCOMP_RET_USER_NOTIF;
+        }
+    }
+    Ok(program)
+}
+
+/// The channel a [`Network::Proxied`] child hands its notify
+/// descriptor over: a Unix socket pair made before the spawn, the
+/// child's end closed on exec.
+pub struct NotifyChannel {
+    parent: OwnedFd,
+    child: Option<OwnedFd>,
+}
+
+impl NotifyChannel {
+    pub fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: socketpair writes two descriptors into `fds`.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just made and are owned here.
+        let (parent, child) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Ok(Self {
+            parent,
+            child: Some(child),
+        })
+    }
+
+    fn child_fd(&self) -> RawFd {
+        self.child.as_ref().map_or(-1, |c| c.as_raw_fd())
+    }
+
+    /// The child's notify descriptor, once it is spawned. The child's
+    /// end is closed here first, so a child gone without sending is an
+    /// error rather than a wait.
+    pub fn receive(mut self, timeout: std::time::Duration) -> std::io::Result<OwnedFd> {
+        drop(self.child.take());
+        let fd = self.parent.as_raw_fd();
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one pollfd for a descriptor owned here.
+        if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+            return Err(std::io::Error::other(
+                "the confined child sent no descriptor",
+            ));
+        }
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut control = [0u64; 4];
+        // SAFETY: a zeroed msghdr is valid; the fields set point at
+        // buffers that outlive the call.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = std::mem::size_of_val(&control) as _;
+        // SAFETY: recvmsg into the buffers above.
+        if unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) } <= 0 {
+            return Err(std::io::Error::other(
+                "the confined child sent no descriptor",
+            ));
+        }
+        // SAFETY: walking the control buffer recvmsg filled.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        // SAFETY: read only when non-null, inside `control`.
+        if cmsg.is_null()
+            || unsafe {
+                (*cmsg).cmsg_level != libc::SOL_SOCKET || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+            }
+        {
+            return Err(std::io::Error::other(
+                "the confined child sent no descriptor",
+            ));
+        }
+        // SAFETY: an SCM_RIGHTS payload holds at least one descriptor.
+        let raw = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()) };
+        // SAFETY: passed to this process and owned by nothing else here.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+/// Answers a [`Network::Proxied`] child's `connect` calls on its own
+/// thread until the child and everything it started are gone: each is
+/// answered with a socket this process connected to `target`, put in
+/// place of the child's at the same descriptor, and the call returns
+/// success. The child's address is never read, so nothing it writes
+/// after the call can change where the connection goes.
+pub struct ConnectSupervisor {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConnectSupervisor {
+    /// Serve `notify`. Each socket connected is named to `connected`
+    /// by its local address before the child is given it, so whoever
+    /// accepts at `target` can tell its connections from others.
+    pub fn start(
+        notify: OwnedFd,
+        target: std::net::SocketAddrV4,
+        connected: std::sync::Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
+    ) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            supervise(&notify, target, connected.as_ref(), &stopping);
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ConnectSupervisor {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn supervise(
+    notify: &OwnedFd,
+    target: std::net::SocketAddrV4,
+    connected: &(dyn Fn(std::net::SocketAddr) + Send + Sync),
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let fd = notify.as_raw_fd();
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd for a descriptor this thread holds.
+        let n = unsafe { libc::poll(&mut poll, 1, 200) };
+        if n == 0 {
+            continue;
+        }
+        if n < 0 || poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return;
+        }
+        // SAFETY: a zeroed notification is what NOTIF_RECV expects.
+        let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: NOTIF_RECV fills `notif`.
+        if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut notif) } != 0 {
+            // The caller went away between the poll and the receive.
+            continue;
+        }
+        let error = if notif.data.nr == libc::SYS_connect as i32 {
+            match replace_connect(fd, &notif, target, connected) {
+                Ok(()) => 0,
+                Err(e) => -e.raw_os_error().unwrap_or(libc::ECONNREFUSED),
+            }
+        } else {
+            -libc::EACCES
+        };
+        let mut resp = libc::seccomp_notif_resp {
+            id: notif.id,
+            val: 0,
+            error,
+            flags: 0,
+        };
+        // SAFETY: answering the notification received above; one that
+        // is no longer valid fails, which leaves nothing to undo.
+        unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+    }
+}
+
+/// Connect a socket of this process to `target` and put it in place of
+/// the descriptor the child's `connect` named, matching its blocking
+/// mode.
+fn replace_connect(
+    notify: RawFd,
+    notif: &libc::seccomp_notif,
+    target: std::net::SocketAddrV4,
+    connected: &(dyn Fn(std::net::SocketAddr) + Send + Sync),
+) -> std::io::Result<()> {
+    let child_fd = notif.data.args[0] as i32;
+    let nonblocking = descriptor_flags(notif.pid, child_fd)? & libc::O_NONBLOCK as u32 != 0;
+    // SAFETY: a socket made, bound and connected here, owned below.
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: owned from here on.
+    let sock = unsafe { OwnedFd::from_raw_fd(sock) };
+    let mut local: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    local.sin_family = libc::AF_INET as libc::sa_family_t;
+    local.sin_addr.s_addr = u32::from(*target.ip()).to_be();
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: bind to an ephemeral port on the target's address.
+    if unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&local as *const libc::sockaddr_in).cast(),
+            len,
         )
-        .map_err(|e| format!("seccomp: {e}"))?,
-    ])
-    .map_err(|e| format!("seccomp: {e}"))?;
-    let rules = [
-        (libc::SYS_socket, vec![not_unix]),
-        (libc::SYS_io_uring_setup, Vec::new()),
-    ]
-    .into_iter()
-    .collect();
-    SeccompFilter::new(
-        rules,
-        SeccompAction::Allow,
-        SeccompAction::Errno(libc::EACCES as u32),
-        arch,
-    )
-    .map_err(|e| format!("seccomp: {e}"))?
-    .try_into()
-    .map_err(|e: seccompiler::BackendError| format!("seccomp: {e}"))
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut bound_len = len;
+    // SAFETY: getsockname into a sockaddr_in.
+    if unsafe {
+        libc::getsockname(
+            sock.as_raw_fd(),
+            (&mut bound as *mut libc::sockaddr_in).cast(),
+            &mut bound_len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    connected(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        *target.ip(),
+        u16::from_be(bound.sin_port),
+    )));
+    let mut remote: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    remote.sin_family = libc::AF_INET as libc::sa_family_t;
+    remote.sin_port = target.port().to_be();
+    remote.sin_addr.s_addr = u32::from(*target.ip()).to_be();
+    // SAFETY: a blocking connect to the loopback target.
+    if unsafe {
+        libc::connect(
+            sock.as_raw_fd(),
+            (&remote as *const libc::sockaddr_in).cast(),
+            len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if nonblocking {
+        // SAFETY: fcntl on a descriptor owned here.
+        unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    }
+    let mut id = notif.id;
+    // SAFETY: the notification is still waiting, or this fails.
+    if unsafe { libc::ioctl(notify, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut addfd = libc::seccomp_notif_addfd {
+        id: notif.id,
+        flags: libc::SECCOMP_ADDFD_FLAG_SETFD as u32,
+        srcfd: sock.as_raw_fd() as u32,
+        newfd: child_fd as u32,
+        newfd_flags: 0,
+    };
+    // SAFETY: install the socket at the child's descriptor number.
+    if unsafe { libc::ioctl(notify, libc::SECCOMP_IOCTL_NOTIF_ADDFD, &mut addfd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The status flags of descriptor `fd` of task `pid`, from its
+/// `fdinfo`.
+fn descriptor_flags(pid: u32, fd: i32) -> std::io::Result<u32> {
+    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("flags:"))
+        .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))
 }
 
 /// A confinement built in the parent, applied in a child before exec.
 pub struct Prepared {
     ruleset: OwnedFd,
     filter: Option<BpfProgram>,
+    /// Under [`Network::Proxied`], the filter that sends `connect` to
+    /// the parent, and where the child hands its descriptor.
+    notify: Option<(BpfProgram, RawFd)>,
     /// `cgroup.procs` of the cgroup the child joins.
     cgroup_procs: Option<CString>,
     /// Try a user and network namespace; a kernel that refuses one
@@ -145,10 +544,24 @@ pub struct Prepared {
 
 impl Prepared {
     /// Build `rules`, the child to join `cgroup` when one is given.
-    pub fn new(rules: &Rules, cgroup: Option<&Path>, namespaces: bool) -> Result<Self, String> {
+    /// Under [`Network::Proxied`], `channel` is where the child hands
+    /// its notify descriptor; it has to outlive the spawn.
+    pub fn new(
+        rules: &Rules,
+        cgroup: Option<&Path>,
+        namespaces: bool,
+        channel: Option<&NotifyChannel>,
+    ) -> Result<Self, String> {
         let ruleset: Option<OwnedFd> = ruleset(rules)?.into();
         let ruleset = ruleset.ok_or("landlock: the ruleset was not created")?;
-        let filter = rules.no_network.then(network_filter).transpose()?;
+        let filter = socket_filter(rules.network)?;
+        let notify = match (rules.network, channel) {
+            (Network::Proxied, Some(channel)) => Some((notify_filter()?, channel.child_fd())),
+            (Network::Proxied, None) => {
+                return Err("a proxied network needs a notify channel".into());
+            }
+            _ => None,
+        };
         let cgroup_procs = cgroup
             .map(|c| CString::new(c.join("cgroup.procs").as_os_str().as_encoded_bytes()))
             .transpose()
@@ -156,6 +569,7 @@ impl Prepared {
         Ok(Self {
             ruleset,
             filter,
+            notify,
             cgroup_procs,
             namespaces,
         })
@@ -209,8 +623,65 @@ impl Prepared {
         if let Some(filter) = &self.filter {
             seccompiler::apply_filter(filter).map_err(std::io::Error::other)?;
         }
+        if let Some((program, channel)) = &self.notify {
+            // SAFETY: installs a filter the parent compiled and sends
+            // the descriptor it returns; system calls only.
+            unsafe { install_notify(program, *channel)? };
+        }
         Ok(())
     }
+}
+
+/// In the child: install the notify filter and send its descriptor on
+/// `channel`, then close both. Installed last, so nothing before it
+/// waits on a parent that is not yet answering.
+///
+/// # Safety
+///
+/// Call only between fork and exec. System calls only, no allocation.
+unsafe fn install_notify(program: &BpfProgram, channel: RawFd) -> std::io::Result<()> {
+    let fail = || Err(std::io::Error::last_os_error());
+    let prog = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    // SAFETY: each call below is a system call on arguments built on
+    // this stack or descriptors made here.
+    unsafe {
+        let notify = libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            &prog as *const libc::sock_fprog,
+        );
+        if notify < 0 {
+            return fail();
+        }
+        let notify = notify as RawFd;
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut control = [0u64; 4];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), notify);
+        let sent = libc::sendmsg(channel, &msg, 0);
+        libc::close(notify);
+        libc::close(channel);
+        if sent < 0 {
+            return fail();
+        }
+    }
+    Ok(())
 }
 
 /// Confine the calling process to `rules`, for good, with
@@ -223,10 +694,34 @@ pub fn confine_self(rules: &Rules) -> Result<(), String> {
     if status.ruleset != landlock::RulesetStatus::FullyEnforced {
         return Err(format!("landlock enforced {:?}", status.ruleset));
     }
-    if rules.no_network {
-        seccompiler::apply_filter(&network_filter()?).map_err(|e| format!("seccomp: {e}"))?;
+    if let Some(filter) = socket_filter(rules.network)? {
+        seccompiler::apply_filter(&filter).map_err(|e| format!("seccomp: {e}"))?;
     }
     Ok(())
+}
+
+/// Whether this kernel can answer a confined child's connects: a child
+/// installs the notify filter and hands its descriptor back, as a
+/// [`Network::Proxied`] child does. Why not, when it cannot.
+pub fn connect_supervision() -> Result<(), String> {
+    let program = notify_filter()?;
+    let channel = NotifyChannel::new().map_err(|e| e.to_string())?;
+    let child_fd = channel.child_fd();
+    let mut cmd = std::process::Command::new("/bin/true");
+    // SAFETY: prctl and install_notify make system calls only, between
+    // fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            install_notify(&program, child_fd)
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("seccomp notify: {e}"))?;
+    let got = channel.receive(std::time::Duration::from_secs(5));
+    let _ = child.wait();
+    got.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Whether this kernel lets an unprivileged process make a user and a
@@ -375,14 +870,21 @@ mod tests {
                 .map(PathBuf::from)
                 .collect(),
             read_write: vec![work.clone(), PathBuf::from("/dev/null")],
-            no_network: true,
+            network: Network::None,
         };
-        let prepared = std::sync::Arc::new(Prepared::new(&rules, None, false).unwrap());
+        let prepared = std::sync::Arc::new(Prepared::new(&rules, None, false, None).unwrap());
+        // A Unix socket it could otherwise connect to.
+        let sock = outside.join("sock");
+        let _listening = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let python = std::path::Path::new("/usr/bin/python3").exists();
         let script = format!(
             "echo ok > {w}/made && cat {o}/secret; echo read=$?; touch {o}/new; echo write=$?; \
-             exec 3<>/dev/tcp/127.0.0.1/9 2>/dev/null; echo net=$?",
+             (exec 3<>/dev/tcp/127.0.0.1/9) 2>/dev/null; echo net=$?; \
+             /usr/bin/python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{s}\")' \
+             2>/dev/null; echo unix=$?",
             w = work.display(),
-            o = outside.display()
+            o = outside.display(),
+            s = sock.display()
         );
         let mut cmd = std::process::Command::new("/bin/bash");
         cmd.arg("-c").arg(script);
@@ -397,7 +899,88 @@ mod tests {
         assert!(text.contains("read=1"), "{text}");
         assert!(text.contains("write=1"), "{text}");
         assert!(text.contains("net=1"), "{text}");
+        if python {
+            assert!(text.contains("unix=1"), "{text}");
+        }
         assert!(!outside.join("new").exists());
+    }
+
+    /// A proxied child's every connect lands on the listener the
+    /// parent names, wherever it dialled; it opens no Unix or datagram
+    /// socket and binds nothing.
+    #[test]
+    fn a_proxied_child_reaches_the_parents_listener_wherever_it_dials() {
+        if abi() < REQUIRED_ABI {
+            eprintln!("skipping: the kernel offers Landlock ABI {}", abi());
+            return;
+        }
+        let rules = Rules {
+            read_exec: ["/usr", "/bin", "/lib", "/lib64", "/etc"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            read_write: vec![PathBuf::from("/dev/null")],
+            network: Network::Proxied,
+        };
+        let channel = NotifyChannel::new().unwrap();
+        let prepared =
+            std::sync::Arc::new(Prepared::new(&rules, None, false, Some(&channel)).unwrap());
+        let python = std::path::Path::new("/usr/bin/python3").exists();
+        let script = "exec 3<>/dev/tcp/1.2.3.4/80 && echo ping >&3 && read reply <&3; \
+                      echo reply=$reply; \
+                      /usr/bin/python3 -c 'import socket; socket.socket(socket.AF_UNIX)' \
+                      2>/dev/null; echo unix=$?; \
+                      /usr/bin/python3 -c 'import socket; socket.socket(type=socket.SOCK_DGRAM)' \
+                      2>/dev/null; echo udp=$?; \
+                      /usr/bin/python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))' \
+                      2>/dev/null; echo bind=$?";
+        let mut cmd = std::process::Command::new("/bin/bash");
+        cmd.arg("-c").arg(script);
+        cmd.stdout(std::process::Stdio::piped());
+        let p = prepared.clone();
+        // SAFETY: Prepared::apply is written for pre_exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || p.apply());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let child = cmd.spawn().unwrap();
+        let notify = channel.receive(std::time::Duration::from_secs(5)).unwrap();
+        let ours = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = ours.clone();
+        let _supervisor = ConnectSupervisor::start(
+            notify,
+            target,
+            std::sync::Arc::new(move |a| seen.lock().unwrap().push(a)),
+        );
+        let served = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (stream, peer) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&stream)
+                .read_line(&mut line)
+                .unwrap();
+            (&stream).write_all(b"pong\n").unwrap();
+            (line, peer)
+        });
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (line, peer) = served.join().unwrap();
+        assert_eq!(line, "ping\n");
+        assert_eq!(
+            *ours.lock().unwrap(),
+            [peer],
+            "the peer is the parent's socket"
+        );
+        assert!(text.contains("reply=pong"), "{text}");
+        if python {
+            assert!(text.contains("unix=1"), "{text}");
+            assert!(text.contains("udp=1"), "{text}");
+            assert!(text.contains("bind=1"), "{text}");
+        }
     }
 
     /// Everything beneath a root is granted but the excluded paths, and

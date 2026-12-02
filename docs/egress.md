@@ -169,7 +169,7 @@ A stdio MCP server runs in its own container with `--network none`, unless its s
 Two kinds of MCP traffic are outside that boundary:
 
 - **HTTP MCP servers.** `wirken-mcp-proxy` connects to the entry's `url` itself, from the host.
-- **`"sandbox": "off"`.** A stdio server whose entry turns the sandbox off runs as a host process at the wirken UID. On Linux it runs under a Landlock and network-socket floor, so it opens no network connection at all ([mcp.md](mcp.md#sandbox-off)); elsewhere it does not start.
+- **`"sandbox": "off"`.** A stdio server whose entry turns the sandbox off runs as a host process at the wirken UID. On Linux it runs under a Landlock and socket floor, so it opens no socket at all, a Unix one included ([mcp.md](mcp.md#sandbox-off)); elsewhere it does not start.
 
 **Mitigation for those two.** Same as the `exec` sink under `mode: off`: OS-level network controls. Install MCP servers only from trusted sources, and pin versions in `mcp.json`.
 
@@ -252,6 +252,18 @@ The sidecar runs the wirken binary itself, bind-mounted read-only, so there is n
 
 The sandbox has no working resolver: DNS is pinned to an address with nothing behind it, and it is handed the sidecar's address directly rather than a name. In every mode but the legacy `network: true` with no channel policy, the container's `/etc/resolv.conf` holds that one loopback nameserver and no search domain, so it does not name the host's resolver or its search domains; with mode `none` this is what the file says even though the container has no network.
 
+Under sandbox mode `landlock` there is no container and no sidecar
+container. The command runs on the host, may open IPv4 and IPv6 stream
+sockets and nothing else, and each `connect` it makes is answered by the
+gateway with a socket the gateway connected to a per-exec listener on its own
+loopback, put in place of the command's. That listener runs the sidecar's
+code in the gateway process and asks the exec's broker over its socket
+exactly as the container sidecar does, so the modes, rows, operator questions
+and properties below hold the same. Wherever the command dials, it reaches
+that listener; one that ignores `HTTP_PROXY` sends a TLS hello there and is
+refused. Egress mode `open` is refused under `landlock`
+([sandbox-properties.md](sandbox-properties.md#landlock-mode-sandboxmodelandlock)).
+
 ### Properties
 
 - **HTTP(S) or nothing.** `CONNECT` on 443 and plain HTTP on 80 are the only shapes proxied. There is no generic TCP forward, so SSH, database protocols, and raw sockets are unreachable from a sandbox whatever the allowlist says. A `CONNECT` to any other port is refused.
@@ -265,7 +277,7 @@ The decision broker listens on a Unix socket, so `allowlist` and `open` are unix
 
 ### Runtime requirement
 
-Verified on rootful Docker, on a host with a default-deny inbound firewall. If the sidecar cannot be started, does not report ready, or is not running when the sandbox is about to start, `exec` is refused rather than run unproxied.
+Verified on rootful Docker, on a host with a default-deny inbound firewall, and under sandbox mode `landlock` on Linux 7.0 with Landlock ABI 8 and unprivileged namespaces restricted by AppArmor, where it needs no namespace. If the sidecar cannot be started, does not report ready, or is not running when the sandbox is about to start, `exec` is refused rather than run unproxied.
 
 ### Known limit
 

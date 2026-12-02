@@ -176,9 +176,9 @@ impl Floor {
             let rules = wirken_sandbox::confine::Rules {
                 read_exec,
                 read_write,
-                no_network: true,
+                network: wirken_sandbox::confine::Network::None,
             };
-            let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false)?;
+            let prepared = wirken_sandbox::confine::Prepared::new(&rules, None, false, None)?;
             Ok((
                 Self {
                     prepared,

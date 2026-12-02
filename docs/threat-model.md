@@ -482,7 +482,7 @@ What each control leaves outside it, stated once. Other pages link here.
 - A signature covers the entry's configuration, not the binary at `command`
   or the contents of an image tag.
 - A stdio server with `"sandbox": "off"` runs as a child of the proxy as the
-  operator, with no container or limit, under a Landlock and network-socket
+  operator, with no container or limit, under a Landlock and socket
   floor on Linux: what the system and its install tree hold is readable to
   it, and each path its entry grants is readable or writable as granted.
   Secrets in its

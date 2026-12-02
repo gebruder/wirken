@@ -468,7 +468,11 @@ fn landlock_words() -> String {
         } else {
             "unprivileged user and network namespaces refused by the kernel"
         };
-        format!("ABI {abi}: {fits}; {namespaces}")
+        let egress = match wirken_sandbox::confine::connect_supervision() {
+            Ok(()) => "allowlist egress served by answering each connect".to_string(),
+            Err(e) => format!("allowlist egress refused: {e}"),
+        };
+        format!("ABI {abi}: {fits}; {namespaces}; {egress}")
     }
     #[cfg(not(target_os = "linux"))]
     {

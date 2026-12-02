@@ -73,7 +73,7 @@ enum ExecSandbox {
     Container(Box<DockerSandbox>),
     /// Nowhere: the runtime the mode names cannot run a container.
     Unavailable(RuntimeStatus),
-    /// On the host, confined by Landlock and a network-socket filter.
+    /// On the host, confined by Landlock and a socket filter.
     Landlock,
 }
 
@@ -793,9 +793,13 @@ impl ToolRegistry {
                 );
             }
             let namespaces = if crate::landlock_exec::namespaces() {
-                "a user and network namespace of its own".to_string()
+                "a user and network namespace of its own; under an allowlist channel, \
+                 egress through the exec's broker on its own loopback"
+                    .to_string()
             } else {
-                "no namespace: the kernel refuses an unprivileged one".to_string()
+                "no namespace: the kernel refuses an unprivileged one, so an allowlist \
+                 channel's exec is refused"
+                    .to_string()
             };
             let cgroup = match &self.sandbox_config.cgroup_parent {
                 None => "no cgroup limits: sandbox.json names no cgroup_parent".to_string(),
@@ -806,7 +810,7 @@ impl ToolRegistry {
             };
             source(
                 true,
-                format!("Landlock ABI {abi}, no network sockets, {namespaces}, {cgroup}"),
+                format!("Landlock ABI {abi}, no socket of any family, {namespaces}, {cgroup}"),
             )
         }
         #[cfg(not(target_os = "linux"))]
@@ -866,10 +870,16 @@ impl ToolRegistry {
                 ),
             },
             match self.sandbox_config.mode {
-                SandboxMode::Off | SandboxMode::Landlock => source(
+                SandboxMode::Off => source(
                     "egress_unasked",
                     false,
                     "exec runs with no egress sidecar under this sandbox mode",
+                ),
+                SandboxMode::Landlock => source(
+                    "egress_unasked",
+                    true,
+                    "refusals the gateway's sidecar for a landlock exec makes before asking \
+                     are counted into one sandbox_egress_unasked row when the exec ends",
                 ),
                 _ => source(
                     "egress_unasked",
@@ -1114,18 +1124,30 @@ impl ToolRegistry {
             }
             ExecSandbox::Host => {}
             ExecSandbox::Landlock => {
-                // No egress proxy here: a channel that reaches a host
-                // cannot be served.
+                // An allowlist is served on the command's own loopback;
+                // open egress is not.
                 let egress = self.sandbox_egress.read().ok().and_then(|g| g.clone());
-                if egress.is_some_and(|ctx| ctx.policy.mode.needs_proxy()) {
+                if egress.as_ref().is_some_and(|ctx| {
+                    ctx.policy.mode == crate::sandbox_egress::SandboxEgressMode::Open
+                }) {
                     return Err(AgentError::Sandbox(
-                        "exec refused: sandbox mode landlock has no egress proxy, and this \
-                         channel's egress mode reaches hosts; set it to none"
+                        "exec refused: sandbox mode landlock serves egress mode allowlist, and \
+                         this channel's egress mode is open; set it to allowlist or none"
                             .into(),
                     ));
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let landlock_egress = match self.sandbox().await {
+            ExecSandbox::Landlock => self
+                .sandbox_egress
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|ctx| ctx.policy.mode.needs_proxy()),
+            _ => None,
+        };
         #[cfg(target_os = "linux")]
         let landlock = matches!(self.sandbox().await, ExecSandbox::Landlock);
         #[cfg(not(target_os = "linux"))]
@@ -1171,13 +1193,29 @@ impl ToolRegistry {
         // as home, and the confinement applied in the child before it
         // execs. Held until the command ends.
         #[cfg(target_os = "linux")]
-        let _confined = if landlock {
-            let held = crate::landlock_exec::Confined::new(&self.workspace, &self.sandbox_config)
-                .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
+        let mut confined = if landlock {
+            let held = crate::landlock_exec::Confined::new(
+                &self.workspace,
+                &self.sandbox_config,
+                landlock_egress.is_some(),
+            )
+            .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
             held.prepare(&mut cmd);
             Some(held)
         } else {
             None
+        };
+        // Under an allowlist channel, this exec's broker, bound before
+        // the command starts: the same decider, rows and operator
+        // questions an exec container's sidecar asks through.
+        #[cfg(target_os = "linux")]
+        let mut broker = match &landlock_egress {
+            Some(ctx) => Some(
+                crate::landlock_exec::EgressHold::bind(std::sync::Arc::new(ctx.clone()))
+                    .await
+                    .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?,
+            ),
+            None => None,
         };
         #[cfg(not(target_os = "linux"))]
         let _ = landlock;
@@ -1191,6 +1229,19 @@ impl ToolRegistry {
             .map_err(|e| AgentError::Tool(format!("exec failed: {e}")))?;
         #[cfg(unix)]
         let _group = HostGroup(child.id());
+        // The child's connects, answered from here until the command
+        // ends.
+        #[cfg(target_os = "linux")]
+        if let (Some(held), Some(hold)) = (confined.as_mut(), broker.as_mut())
+            && let Some(notify) = held.take_notify()
+        {
+            let notify = notify.map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
+            hold.serve(notify)
+                .await
+                .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
+        }
+        #[cfg(target_os = "linux")]
+        let _held = (confined, broker);
 
         // The same knob the container path reads, so a host exec
         // and a sandboxed one are cut at the same configured limit
