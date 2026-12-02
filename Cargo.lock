@@ -6127,11 +6127,11 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-core"
-version = "3.6.5"
+version = "3.6.6"
 
 [[package]]
 name = "wirken-adapter-discord"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "serde",
@@ -6148,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-google-chat"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "base64 0.23.1",
  "capnp",
@@ -6167,7 +6167,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-imessage"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "hmac 0.13.0",
@@ -6186,7 +6186,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-matrix"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "reqwest 0.13.5",
@@ -6202,7 +6202,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-signal"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "libc",
@@ -6219,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-slack"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "serde",
@@ -6236,7 +6236,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-teams"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "base64 0.23.1",
  "capnp",
@@ -6255,7 +6255,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-telegram"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "serde",
@@ -6272,7 +6272,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-adapter-whatsapp"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "capnp",
  "hmac 0.13.0",
@@ -6291,7 +6291,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-agent"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -6333,7 +6333,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-audit"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "ed25519-dalek 3.0.0",
@@ -6354,7 +6354,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-cli"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6423,7 +6423,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-gateway"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -6457,7 +6457,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-ipc"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "capnp",
@@ -6474,7 +6474,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-mcp-proxy"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6511,7 +6511,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-sandbox"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "bollard",
@@ -6530,7 +6530,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-skill-store"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -6541,7 +6541,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-time"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "jiff",
  "serde",
@@ -6550,7 +6550,7 @@ dependencies = [
 
 [[package]]
 name = "wirken-vault"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -6572,11 +6572,11 @@ dependencies = [
 
 [[package]]
 name = "wirken-webchat"
-version = "3.6.5"
+version = "3.6.6"
 
 [[package]]
 name = "wirken-zirkel"
-version = "3.6.5"
+version = "3.6.6"
 dependencies = [
  "async-trait",
  "ed25519-dalek 3.0.0",

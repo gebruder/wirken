@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.6] - 2026-12-02
+
 ### Operator notes
 
 - Approvals on a Slack session now post a card in Slack. Its buttons reach
@@ -108,6 +110,13 @@ tagged.
   direct messages in and replies out, confirmed delivered; an approval card
   pressed in Slack, recorded with the presser's member id; and a CLI answer to
   a request the card was waiting on.
+
+### Deferred
+
+- Dependabot alerts #26, #27 and #28, all against rustls 0.22.4 under
+  serenity 0.12.5 in the Discord adapter, stay open as in 3.6.5. The fix for
+  all three is serenity on rustls 0.23, held until the migrated adapter passes
+  a live Discord round-trip.
 
 ## [3.6.5] - 2026-12-02
 
