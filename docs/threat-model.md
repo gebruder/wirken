@@ -355,9 +355,32 @@ What each control leaves outside it, stated once. Other pages link here.
   an `mcp.json` grants a server run with the sandbox off, a grant that
   reaches those files being refused at load. Nothing else of the home
   directory is readable to it or to the servers it starts
-  (`an_off_server_reads_no_vault_or_key_file_under_a_home_data_dir`). Neither has a network
-  rule or a seccomp filter, and Landlock does not hold a connect to a Unix
-  socket, so both reach every socket at the Wirken UID. The rules are fixed
+  (`an_off_server_reads_no_vault_or_key_file_under_a_home_data_dir`). Landlock below ABI 9
+  does not hold a connect to a Unix socket, so each `connect` either makes
+  goes to the gateway as a seccomp notification
+  (`ConnectPolicy::Admit`, `crates/sandbox/src/confine.rs`). The gateway
+  takes a copy of the process's socket and reads its family from it, not
+  from the address: an IPv4 or IPv6 socket it connects to the address
+  named, so both reach the network; a Unix one it connects only to an
+  admitted path, compared resolved, and refuses every other, an abstract
+  name included. An adapter is admitted to the gateway's socket and, for
+  Signal, signal-cli's; the MCP proxy to the gateway's refresh socket and,
+  only when an `mcp.json` entry runs a server in a container, the
+  container runtime's; each to systemd-resolved's where the host has it.
+  Neither reaches the container runtime's socket otherwise, the session
+  bus, a secret store or an agent socket
+  (`adapters_and_the_mcp_proxy_reach_no_host_socket`). The socket connected
+  is the one checked, so swapping the descriptor or rewriting the address
+  after the check gains nothing. A connection made this way has the
+  gateway as its peer, which the refresh socket admits once for each it
+  made for the proxy.
+- The container runtime's socket is a way to the vault: a container started
+  through it can mount the data directory and read every file in it,
+  whatever Landlock holds the MCP proxy to. The proxy is admitted to that
+  socket when an `mcp.json` entry runs a server in a container, because it
+  starts the container through it; a compromised proxy holding it reaches
+  what the operator's user can. With no such entry it is not admitted.
+- The confinement rules are fixed
   at spawn: an entry the proxy's rules name one by one, as the data
   directory's are, does not cover a file created later in its place. On a
   kernel without the ABI each runs unconfined and the gateway logs a warning.

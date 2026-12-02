@@ -122,6 +122,27 @@ pub fn off_servers(data_dir: &Path) -> Vec<OffServer> {
         .collect()
 }
 
+/// Whether any stdio server in the shared `mcp.json` or an agent's own
+/// runs in a container, which the MCP proxy starts through the
+/// container runtime's socket.
+pub fn any_container_server(data_dir: &Path) -> bool {
+    let mut files = vec![data_dir.join("mcp.json")];
+    if let Ok(agents) = std::fs::read_dir(data_dir.join("agents")) {
+        files.extend(agents.flatten().map(|a| a.path().join("mcp.json")));
+    }
+    files
+        .iter()
+        .filter_map(|f| McpConfig::load(f).ok())
+        .flat_map(|config| config.servers.into_values())
+        .any(|server| {
+            matches!(
+                server,
+                McpServerConfig::Stdio { sandbox: Some(sandbox), .. }
+                    if matches!(*sandbox, StdioSandbox::Container(_))
+            )
+        })
+}
+
 /// The tree a server run with the sandbox off reads and executes as
 /// its install: the directory above the `bin/` its `command` resolves
 /// to on `path_var`, so a runtime finds its libraries. Where that would

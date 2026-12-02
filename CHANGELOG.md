@@ -158,7 +158,12 @@ tagged.
   (`the_mcp_proxy_reaches_the_data_dir_but_the_vault_and_keys`); nothing else
   of home. Its data
   directory entries are fixed at start. A kernel without Landlock ABI 3 runs
-  them unconfined with a warning.
+  them unconfined with a warning. Each `connect` either makes is answered by
+  the gateway: an IPv4 or IPv6 one to wherever it names, a Unix one only to
+  the sockets it needs (the gateway's, signal-cli's for Signal, the container
+  runtime's for the MCP proxy when a server runs in a container), so neither
+  reaches the session bus, an agent socket or, otherwise, the container
+  runtime (`adapters_and_the_mcp_proxy_reach_no_host_socket`).
 - `wirken proxy archive redact --session` rewrites `user_message` and
   `assistant_message` content as well.
 - A command under sandbox mode `landlock` and an MCP server with

@@ -30,7 +30,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wirken_sandbox::confine::{Prepared, Rules, beneath_except, resolver_files, system};
+use wirken_sandbox::confine::{
+    ConnectPolicy, ConnectSupervisor, Network, NotifyChannel, Prepared, Rules, beneath_except,
+    resolver_files, system,
+};
 
 use wirken_mcp_proxy::host_paths::key_files;
 
@@ -82,7 +85,7 @@ pub(crate) fn adapter_rules(adapter_id: &str, data_dir: &Path, exe: &Path) -> Ru
     Rules {
         read_exec: granted(base(exe), &excluded),
         read_write,
-        network: wirken_sandbox::confine::Network::Host,
+        network: Network::Admitted,
     }
 }
 
@@ -137,20 +140,112 @@ pub(crate) fn mcp_proxy_rules(data_dir: &Path, exe: &Path) -> Rules {
     Rules {
         read_exec: granted(read_exec, &keys),
         read_write: granted(read_write, &keys),
-        network: wirken_sandbox::confine::Network::Host,
+        network: Network::Admitted,
     }
 }
 
-/// Have `cmd`'s child confined to `rules` before its program runs. The
-/// Landlock ABI in use when it is, or why it cannot be.
-pub(crate) fn confine(cmd: &mut tokio::process::Command, rules: &Rules) -> Result<i32, String> {
-    let prepared = Arc::new(Prepared::new(rules, None, false, None)?);
+/// systemd-resolved's socket, which a name lookup through glibc may
+/// connect to.
+const NAME_LOOKUP: &str = "/run/systemd/resolve/io.systemd.Resolve";
+
+/// `path` resolved as the supervisor resolves what a child names: the
+/// socket itself where it exists, else its directory resolved.
+fn resolved_socket(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => canonical(dir).join(name),
+            _ => path.to_path_buf(),
+        })
+}
+
+/// The name lookup's socket, where the host has one.
+fn lookup_socket() -> Option<PathBuf> {
+    Some(PathBuf::from(NAME_LOOKUP))
+        .filter(|p| p.exists())
+        .map(|p| resolved_socket(&p))
+}
+
+/// The Unix sockets an adapter may connect to: the gateway's at
+/// `gateway`, signal-cli's at `signal` for Signal, and the name
+/// lookup's. Nothing else: not the container runtime's, not the session
+/// bus, not an agent socket.
+pub(crate) fn adapter_sockets(gateway: &Path, signal: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![resolved_socket(gateway)];
+    out.extend(signal.map(resolved_socket));
+    out.extend(lookup_socket());
+    out
+}
+
+/// The container runtime's socket, as the runtime client finds it.
+fn container_runtime_socket() -> Option<PathBuf> {
+    match std::env::var("DOCKER_HOST") {
+        Ok(host) => host.strip_prefix("unix://").map(PathBuf::from),
+        Err(_) => Some(PathBuf::from("/var/run/docker.sock")),
+    }
+}
+
+/// The Unix sockets the MCP proxy may connect to: the gateway's refresh
+/// socket at `refresh`, the name lookup's, and the container runtime's
+/// only when an `mcp.json` entry runs a server in a container.
+pub(crate) fn mcp_proxy_sockets(data_dir: &Path, refresh: &Path) -> Vec<PathBuf> {
+    let mut out = vec![resolved_socket(refresh)];
+    if wirken_mcp_proxy::host_paths::any_container_server(data_dir) {
+        out.extend(container_runtime_socket().map(|p| resolved_socket(&p)));
+    }
+    out.extend(lookup_socket());
+    out
+}
+
+/// A child confined before its program runs, whose connects the gateway
+/// answers once it is spawned.
+pub(crate) struct Supervision {
+    channel: NotifyChannel,
+    unix: Vec<PathBuf>,
+    admitted: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+impl Supervision {
+    /// Answer the spawned child's connects, until it and what it started
+    /// are gone. A child whose connects cannot be answered would wait on
+    /// its first: the caller ends it on an error.
+    pub(crate) fn start(self) -> Result<(), String> {
+        let notify = self
+            .channel
+            .receive(std::time::Duration::from_secs(10))
+            .map_err(|e| format!("the child's connect supervision: {e}"))?;
+        ConnectSupervisor::start(
+            notify,
+            ConnectPolicy::Admit {
+                unix: self.unix,
+                admitted: self.admitted,
+            },
+        )
+        .detach();
+        Ok(())
+    }
+}
+
+/// Have `cmd`'s child confined to `rules` before its program runs, its
+/// Unix connects admitted to `unix` alone, each told to `admitted`.
+/// Start the returned supervision once the child is spawned.
+pub(crate) fn confine(
+    cmd: &mut tokio::process::Command,
+    rules: &Rules,
+    unix: Vec<PathBuf>,
+    admitted: Arc<dyn Fn(&Path) + Send + Sync>,
+) -> Result<Supervision, String> {
+    let channel = NotifyChannel::new().map_err(|e| format!("notify channel: {e}"))?;
+    let prepared = Arc::new(Prepared::new(rules, None, false, Some(&channel))?);
     // SAFETY: Prepared::apply makes system calls only and is written for
     // the window between fork and exec.
     unsafe {
         cmd.pre_exec(move || prepared.apply());
     }
-    Ok(wirken_sandbox::confine::abi())
+    Ok(Supervision {
+        channel,
+        unix,
+        admitted,
+    })
 }
 
 #[cfg(test)]
@@ -183,10 +278,23 @@ mod tests {
 
     /// Run `script` under `rules` and return what it printed.
     async fn run(rules: &Rules, script: &str) -> String {
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg(script);
-        confine(&mut cmd, rules).unwrap();
-        let out = cmd.output().await.unwrap();
+        spawn_confined("/bin/sh", &["-c", script], rules, Vec::new()).await
+    }
+
+    /// Run `program` with `args` under `rules`, its Unix connects
+    /// admitted to `unix`, and return what it printed.
+    async fn spawn_confined(
+        program: &str,
+        args: &[&str],
+        rules: &Rules,
+        unix: Vec<PathBuf>,
+    ) -> String {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args).stdout(std::process::Stdio::piped());
+        let supervision = confine(&mut cmd, rules, unix, Arc::new(|_: &Path| {})).unwrap();
+        let child = cmd.spawn().unwrap();
+        supervision.start().unwrap();
+        let out = child.wait_with_output().await.unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
@@ -315,5 +423,91 @@ mod tests {
             ]
         );
         assert!(d.join("mcp-scratch").is_dir());
+    }
+
+    /// The host's Unix sockets a confined adapter or MCP proxy could
+    /// otherwise reach at the operator's uid, those that exist here.
+    fn host_sockets() -> Vec<PathBuf> {
+        let mut found = vec![PathBuf::from("/var/run/docker.sock")];
+        if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let run = PathBuf::from(run);
+            found.extend([run.join("bus"), run.join("kwallet5.socket")]);
+        }
+        if let Some(agent) = std::env::var_os("SSH_AUTH_SOCK") {
+            found.push(PathBuf::from(agent));
+        }
+        found.into_iter().filter(|p| p.exists()).collect()
+    }
+
+    /// Whether a child under `rules`, admitted to `unix`, connects to
+    /// each of `sockets`.
+    async fn connects(
+        rules: &Rules,
+        unix: &[PathBuf],
+        sockets: &[PathBuf],
+    ) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
+        for sock in sockets {
+            let script = format!(
+                "import socket; s=socket.socket(socket.AF_UNIX); s.connect({:?}); print('connected')",
+                sock.display().to_string()
+            );
+            let got =
+                spawn_confined("/usr/bin/python3", &["-c", &script], rules, unix.to_vec()).await;
+            out.push((sock.clone(), got.contains("connected")));
+        }
+        out
+    }
+
+    /// A confined adapter and a confined MCP proxy reach none of the
+    /// host's sockets that lead out of the confinement (the container
+    /// runtime's, the session bus, the secret store, the ssh agent), and
+    /// do reach the gateway's socket they are admitted to and the
+    /// network.
+    #[tokio::test]
+    async fn adapters_and_the_mcp_proxy_reach_no_host_socket() {
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI
+            || !Path::new("/usr/bin/python3").exists()
+        {
+            eprintln!("skipping: no Landlock ABI or no python3");
+            return;
+        }
+        let tmp = data_dir();
+        let d = tmp.path().canonicalize().unwrap();
+        let gateway = d.join("sockets/gateway.sock");
+        let refresh = d.join("sockets/refresh.sock");
+        let _g = std::os::unix::net::UnixListener::bind(&gateway).unwrap();
+        let _r = std::os::unix::net::UnixListener::bind(&refresh).unwrap();
+        let python = Path::new("/usr/bin/python3");
+        let adapter = (
+            adapter_rules("slack", &d, python),
+            adapter_sockets(&gateway, None),
+        );
+        let proxy = (mcp_proxy_rules(&d, python), mcp_proxy_sockets(&d, &refresh));
+        let sockets = host_sockets();
+        for (who, (rules, unix), own) in [
+            ("adapter", &adapter, &gateway),
+            ("mcp proxy", &proxy, &refresh),
+        ] {
+            let reached: Vec<_> = connects(rules, unix, &sockets)
+                .await
+                .into_iter()
+                .filter(|(_, c)| *c)
+                .collect();
+            assert!(reached.is_empty(), "{who} reached {reached:?}");
+            let own_reached = connects(rules, unix, std::slice::from_ref(own)).await;
+            assert!(own_reached[0].1, "{who} did not reach its own socket");
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            let script = format!(
+                "import socket; socket.create_connection(('127.0.0.1', {port})); print('tcp')"
+            );
+            let got =
+                spawn_confined("/usr/bin/python3", &["-c", &script], rules, unix.clone()).await;
+            assert!(
+                got.contains("tcp"),
+                "{who} did not reach the network: {got}"
+            );
+        }
     }
 }

@@ -123,6 +123,11 @@ impl Handoff {
         self.credentials.keys().map(String::as_str)
     }
 
+    /// The value of `name`, left in the hand-off.
+    pub(crate) fn peek(&self, name: &str) -> Option<&str> {
+        self.credentials.get(name).map(|v| v.expose())
+    }
+
     /// Take `name` out of the hand-off.
     pub(crate) fn take(&mut self, name: &str) -> Option<VaultSecret> {
         self.credentials.remove(name)

@@ -1696,14 +1696,47 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 };
                 let mut cmd = Command::new(&exe);
                 adapter_handoff::configure_adapter_command(&mut cmd, &adapter_id, &data_dir, &sock);
+                // The adapter's connects are answered here: the gateway's
+                // socket and, for Signal, signal-cli's are the Unix ones
+                // it reaches.
                 #[cfg(target_os = "linux")]
-                if let Err(e) = super::child_confine::confine(
-                    &mut cmd,
-                    &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
-                ) {
-                    tracing::warn!("adapter {adapter_id} runs without its Landlock rules: {e}");
+                let supervision = {
+                    let signal = (channel == "signal").then(|| {
+                        let endpoint = handoff
+                            .peek(&format!("{channel}-endpoint"))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| super::channel::default_signal_endpoint(&data_dir));
+                        std::path::PathBuf::from(
+                            endpoint
+                                .strip_prefix("unix://")
+                                .unwrap_or(&endpoint)
+                                .to_string(),
+                        )
+                    });
+                    match super::child_confine::confine(
+                        &mut cmd,
+                        &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
+                        super::child_confine::adapter_sockets(&sock, signal.as_deref()),
+                        Arc::new(|_: &std::path::Path| {}),
+                    ) {
+                        Ok(supervision) => Some(supervision),
+                        Err(e) => {
+                            tracing::warn!(
+                                "adapter {adapter_id} runs without its Landlock rules: {e}"
+                            );
+                            None
+                        }
+                    }
+                };
+                let mut child = adapter_handoff::spawn_with_handoff(&mut cmd, handoff)?;
+                #[cfg(target_os = "linux")]
+                if let Some(supervision) = supervision
+                    && let Err(e) = supervision.start()
+                {
+                    let _ = child.start_kill();
+                    return Err(std::io::Error::other(format!("adapter not started: {e}")));
                 }
-                adapter_handoff::spawn_with_handoff(&mut cmd, handoff)
+                Ok(child)
             };
             supervise_adapter(
                 &adapter_id,
@@ -1823,6 +1856,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 None
             }
         };
+    let on_behalf = mcp_refresh_service
+        .as_ref()
+        .map(|service| service.on_behalf_of_proxy());
     let mut mcp_proxy_handle = {
         let exe = exe.clone();
         let data_dir = cfg.data_dir.clone();
@@ -1838,14 +1874,46 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 &socket,
                 &refresh_socket,
             );
+            // The proxy's connects are answered here: the refresh
+            // socket, and the container runtime's when a server runs in a
+            // container, are the Unix ones it reaches. A refresh-socket
+            // connection made for it is counted, since its peer is the
+            // gateway.
             #[cfg(target_os = "linux")]
-            if let Err(e) = super::child_confine::confine(
-                &mut cmd,
-                &super::child_confine::mcp_proxy_rules(&data_dir, &exe),
-            ) {
-                tracing::warn!("the MCP proxy runs without its Landlock rules: {e}");
+            let supervision = {
+                let refresh = super::child_confine::mcp_proxy_sockets(&data_dir, &refresh_socket)
+                    .into_iter()
+                    .next();
+                let counted = on_behalf.clone();
+                let admitted = Arc::new(move |path: &std::path::Path| {
+                    if refresh.as_deref() == Some(path)
+                        && let Some(counted) = &counted
+                    {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                });
+                match super::child_confine::confine(
+                    &mut cmd,
+                    &super::child_confine::mcp_proxy_rules(&data_dir, &exe),
+                    super::child_confine::mcp_proxy_sockets(&data_dir, &refresh_socket),
+                    admitted,
+                ) {
+                    Ok(supervision) => Some(supervision),
+                    Err(e) => {
+                        tracing::warn!("the MCP proxy runs without its Landlock rules: {e}");
+                        None
+                    }
+                }
+            };
+            #[allow(unused_mut)]
+            let mut result = adapter_handoff::spawn_with_handoff(&mut cmd, proxy_handoff);
+            #[cfg(target_os = "linux")]
+            if let (Some(supervision), Ok(child)) = (supervision, result.as_mut())
+                && let Err(e) = supervision.start()
+            {
+                let _ = child.start_kill();
+                result = Err(std::io::Error::other(e));
             }
-            let result = adapter_handoff::spawn_with_handoff(&mut cmd, proxy_handoff);
             match result {
                 Ok(mut child) => {
                     pid.store(
