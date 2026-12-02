@@ -896,6 +896,12 @@ async fn read_head(stream: &mut TcpStream) -> Result<Head, SandboxEgressDenyReas
             return Err(SandboxEgressDenyReason::Malformed);
         }
         bytes.extend_from_slice(&chunk[..n]);
+        // A request line starts with a method, an upper-case token. A
+        // client that dialled past the proxy sends a TLS hello or the
+        // like, refused now rather than at the head timeout.
+        if !bytes[0].is_ascii_uppercase() {
+            return Err(SandboxEgressDenyReason::Malformed);
+        }
         if let Some(end) = find_head_end(&bytes) {
             return Ok(Head {
                 bytes,
@@ -1388,6 +1394,53 @@ mod tests {
         assert_eq!(
             recorded[0],
             UnaskedCounts::from([("head_timeout".into(), 1), ("malformed".into(), 3)])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A connection that opens with a TLS hello, as a client that
+    /// dialled past the proxy does, is refused at once and counted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tls_hello_is_refused_at_once_and_counted() {
+        use tokio::io::AsyncReadExt as _;
+        let dir = std::env::temp_dir().join(format!("wirken-tls-hello-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("b.sock");
+        let decider = Arc::new(Counting::default());
+        let mut broker = EgressBroker::bind(socket.clone(), decider.clone(), None, 0o600)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sidecar = tokio::spawn(serve_sidecar_on(socket, listener, Arc::new(|_| true)));
+        broker
+            .await_sidecar(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0x2a, 0x01, 0x00])
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut reply),
+        )
+        .await;
+        assert!(read.is_ok(), "the sidecar waited on a TLS hello");
+        for _ in 0..100 {
+            if broker.unasked.lock().unwrap().values().sum::<u64>() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sidecar.abort();
+        drop(broker);
+        assert_eq!(
+            decider.unasked.lock().unwrap().clone(),
+            [UnaskedCounts::from([("malformed".into(), 1)])]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
