@@ -465,7 +465,10 @@ Registering it: install Kata Containers and add
 `PATH`. Verified with Docker 29.10.1 and Kata Containers 4.4.0, whose shim is
 at `/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`: an `exec` saw guest
 kernel 6.18.62 on a 7.0 host, reached a credential's route through the relay
-and was refused the bound host directly, as under `ExecOnly`. `wirken doctor`
+and was refused the bound host directly, as under `ExecOnly`; a contained MCP
+server started in the guest, read its `vault:` value from its secrets file,
+and was recorded as `mcp_server_sandboxed` with runtime `kata`, its container
+removed when the gateway stopped. `wirken doctor`
 says whether `kata` is registered.
 
 ## What is not enforced
