@@ -324,12 +324,12 @@ impl NotifyChannel {
         }
         // SAFETY: walking the control buffer recvmsg filled.
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        // SAFETY: read only when non-null, inside `control`.
-        if cmsg.is_null()
-            || unsafe {
-                (*cmsg).cmsg_level != libc::SOL_SOCKET || (*cmsg).cmsg_type != libc::SCM_RIGHTS
-            }
-        {
+        let rights = !cmsg.is_null()
+            // SAFETY: a non-null header inside `control`.
+            && unsafe {
+                (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+            };
+        if !rights {
             return Err(std::io::Error::other(
                 "the confined child sent no descriptor",
             ));
@@ -474,6 +474,7 @@ fn replace_connect(
     }
     // SAFETY: owned from here on.
     let sock = unsafe { OwnedFd::from_raw_fd(sock) };
+    // SAFETY: an all-zero sockaddr_in is a valid value.
     let mut local: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     local.sin_family = libc::AF_INET as libc::sa_family_t;
     local.sin_addr.s_addr = u32::from(*target.ip()).to_be();
@@ -489,6 +490,7 @@ fn replace_connect(
     {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: an all-zero sockaddr_in is a valid value.
     let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut bound_len = len;
     // SAFETY: getsockname into a sockaddr_in.
@@ -506,6 +508,7 @@ fn replace_connect(
         *target.ip(),
         u16::from_be(bound.sin_port),
     )));
+    // SAFETY: an all-zero sockaddr_in is a valid value.
     let mut remote: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     remote.sin_family = libc::AF_INET as libc::sa_family_t;
     remote.sin_port = target.port().to_be();
