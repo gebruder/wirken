@@ -6906,6 +6906,7 @@ pub(crate) fn provider_default_base_url(provider: &str) -> Option<&'static str> 
         "ollama" => Some("http://localhost:11434/v1"),
         "tinfoil" => Some("https://inference.tinfoil.sh/v1"),
         "privatemode" => Some("http://localhost:8080/v1"),
+        "hetzner" => Some(super::provider_pick::HETZNER_BASE_URL),
         _ => None,
     }
 }
@@ -7137,6 +7138,14 @@ mod tests {
         assert_eq!(
             provider_default_base_url("privatemode"),
             Some("http://localhost:8080/v1")
+        );
+    }
+
+    #[test]
+    fn provider_default_hetzner() {
+        assert_eq!(
+            provider_default_base_url("hetzner"),
+            Some("https://inference.hetzner.com/v1")
         );
     }
 

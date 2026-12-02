@@ -10,6 +10,11 @@ tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Lyrik's default `base_url` for `hetzner` is
+  `https://inference.hetzner.com/v1` (`provider_default_hetzner`).
+
 ### Changed
 
 - The `hetzner` provider is the Hetzner Inference API. `wirken setup` and
