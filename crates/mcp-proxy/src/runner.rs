@@ -71,7 +71,7 @@ pub async fn run(credentials: ProxyCredentials) -> Result<(), ProxyError> {
     // A `sandbox.json` whose mode names no runtime stops the proxy
     // here, before any server is started under one it did not name.
     let mut sandbox = SandboxHost::new(&data_dir).map_err(ProxyError::Config)?;
-    sandbox.probe().await;
+    probe_for_containers(&mut sandbox, &data_dir).await;
     if let Some(docker) = &sandbox.docker {
         let removed = container::sweep(docker, &sandbox).await;
         if removed > 0 {
@@ -461,9 +461,48 @@ async fn load_for_agent(
     }
 }
 
+/// Ask the container runtime what it is, when an `mcp.json` entry runs a
+/// server in a container. With none, there is nothing to ask it for, and
+/// a confined proxy could not: the gateway admits the runtime's socket
+/// only for such an entry. Returns whether it asked.
+async fn probe_for_containers(sandbox: &mut SandboxHost, data_dir: &std::path::Path) -> bool {
+    let asks = crate::host_paths::any_container_server(data_dir);
+    if asks {
+        sandbox.probe().await;
+    }
+    asks
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{held_stopped, load_agent_pubkey, stopped_at_start};
+    use super::{held_stopped, load_agent_pubkey, probe_for_containers, stopped_at_start};
+
+    /// The runtime is asked what it is only when an `mcp.json` entry, the
+    /// data directory's or an agent's, runs a server in a container: not
+    /// with no `mcp.json`, nor with only a server run with the sandbox off.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
+    #[tokio::test]
+    async fn the_runtime_is_asked_only_for_a_container_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sandbox = crate::container::SandboxHost::unavailable();
+        assert!(!probe_for_containers(&mut sandbox, tmp.path()).await);
+
+        std::fs::write(
+            tmp.path().join("mcp.json"),
+            r#"{"servers":{"fs":{"command":"x","sandbox":"off"}}}"#,
+        )
+        .unwrap();
+        assert!(!probe_for_containers(&mut sandbox, tmp.path()).await);
+
+        let agent = tmp.path().join("agents").join("work");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("mcp.json"),
+            r#"{"servers":{"gh":{"command":"x","sandbox":{"image":"img"}}}}"#,
+        )
+        .unwrap();
+        assert!(probe_for_containers(&mut sandbox, tmp.path()).await);
+    }
 
     #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
     #[test]

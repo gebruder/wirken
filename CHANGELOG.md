@@ -71,6 +71,11 @@ tagged.
 
 ### Changed
 
+- The MCP proxy asks the container runtime what it is only when an `mcp.json`
+  entry runs a server in a container. With none, a confined proxy, which is
+  not admitted to the runtime's socket, starts without the warning `could not
+  ask the container runtime what it is`
+  (`the_runtime_is_asked_only_for_a_container_server`).
 - A decision made from `wirken permissions pending`, `wirken agents stop` or
   WebChat on a request a channel card was also put to is recorded with
   `approved_via` / `denied_via` `cli` or `sse`, the surface that made it; it
