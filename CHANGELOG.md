@@ -68,6 +68,10 @@ tagged.
   (`hetzner_on_the_experiment_base_moves_to_v1_and_custom_stays`). An agent
   on `custom` pointed there is not touched.
 
+### Dependencies
+
+- pin-project-lite 0.2.19 in the lockfile, in place of the yanked 0.2.17.
+
 ## [3.6.5] - 2026-12-02
 
 ### Operator notes
