@@ -165,6 +165,7 @@ mod tests {
 
     /// A grant that holds, or is held by, the vault or a key file is
     /// refused; one beside them is not.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
     #[test]
     fn a_grant_reaching_a_key_file_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -202,6 +203,7 @@ mod tests {
     /// An install tree never takes in `/`, the home directory or the
     /// data directory: it shrinks to the command's directory, or the
     /// command.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
     #[test]
     fn an_install_tree_is_never_home_root_or_the_data_dir() {
         let tmp = tempfile::tempdir().unwrap();

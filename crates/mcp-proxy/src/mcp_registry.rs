@@ -1682,6 +1682,7 @@ mod start_tests {
 
     /// An argument naming a path under home that nothing grants is
     /// named, whole or after an `=`; one the server can reach is not.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
     #[test]
     fn an_argument_under_home_that_is_not_granted_is_named() {
         let home = std::path::Path::new("/home/me");

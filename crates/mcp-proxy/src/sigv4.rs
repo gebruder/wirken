@@ -171,6 +171,7 @@ mod tests {
     const TEST_ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
     const TEST_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
+    #[cfg_attr(miri, ignore = "reads the wall clock; miri isolates it")]
     #[test]
     fn sigv4_produces_valid_structure() {
         let url =
@@ -204,6 +205,7 @@ mod tests {
         assert_eq!(date.1.len(), 16); // YYYYMMDDTHHmmSSZ
     }
 
+    #[cfg_attr(miri, ignore = "reads the wall clock; miri isolates it")]
     #[test]
     fn sigv4_with_session_token() {
         let url =
@@ -230,6 +232,7 @@ mod tests {
         assert!(auth.1.contains("x-amz-security-token"));
     }
 
+    #[cfg_attr(miri, ignore = "reads the wall clock; miri isolates it")]
     #[test]
     fn sigv4_deterministic_for_same_inputs() {
         // Signing should be deterministic within the same second
@@ -259,6 +262,7 @@ mod tests {
 
     /// Extra headers are named in the signature and returned, and a
     /// port the URL spells out is part of the signed host.
+    #[cfg_attr(miri, ignore = "reads the wall clock; miri isolates it")]
     #[test]
     fn extra_headers_and_an_explicit_port_are_signed() {
         let url = url::Url::parse("http://127.0.0.1:9000/bucket/request/abc").unwrap();
