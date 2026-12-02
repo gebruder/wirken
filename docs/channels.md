@@ -228,7 +228,9 @@ Mode** and generate the app-level token with `connections:write`; bot token
 scopes `chat:write`, `app_mentions:read`, `im:history`, `im:read`, `im:write`,
 `channels:history`, `channels:read`, `users:read`; subscribe to bot events
 `message.im`, `message.channels`, `app_mention`; under **App Home** allow
-messages from the messages tab; then **Install to Workspace**.
+messages from the messages tab; under **Interactivity & Shortcuts** turn
+Interactivity on, with no Request URL, so approval card presses reach the
+adapter; then **Install to Workspace**.
 
 Vault entries: `slack-token`, `slack-app-token`, `slack-adapter-key`.
 
@@ -260,12 +262,45 @@ but not yet written is lost instead.
 
 ### Approvals
 
-Tool calls that need approval on a Slack session prompt on the CLI, not in
-Slack. The request appears in `wirken permissions pending list` and is
-decided with `wirken permissions pending approve <id>` or
-`wirken permissions pending deny <id>`. Nothing is posted in the channel, the agent's turn waits, and a request
-nobody decides within the CLI gate's timeout (`WIRKEN_CLI_APPROVAL_TIMEOUT_S`,
-300 seconds by default) resolves to deny.
+Tool calls that need approval on a Slack session post a card with Approve and
+Deny buttons. It names the agent, the tool and its tier, the action key, the
+arguments, and for an `exec` where it runs and under which runtime, with any
+credential granted to it.
+
+```bash
+wirken approvers set-chat slack <channel_id>                # where cards post
+wirken approvers add slack <member_id> --display "Name"     # who may decide
+```
+
+`set-chat` takes a Slack conversation id: a channel's `C…`, or the `D…` of a
+direct message with the bot. With none set, the card is posted in the
+conversation the request came from. `approvers add` takes a member id
+(`U…`, from a profile's **Copy member ID**). With the adapter not connected,
+the call is refused; a request nobody decides within
+`WIRKEN_SLACK_APPROVAL_TIMEOUT_S` (300 seconds by default) is refused.
+
+The request is also in `wirken permissions pending list`, and the first answer
+wins: a press on the card, or `wirken permissions pending approve <id>` or
+`deny <id>`. Whichever answers, the card's buttons give way to a line, "Approved
+by @name." or "Denied by @name." for a press, or "This request is no longer
+open." for an answer elsewhere or a timeout, and the approval row records the
+surface that decided: `approved_via` `channel_adapter` `slack` with the
+presser's member id as `approved_by`, or `cli` with the operator key.
+
+A press from anyone not on the approver list, or from any conversation other
+than the one the card was posted in, is refused and recorded
+([audit-cli.md](audit-cli.md)); the card stays live, the request stays open,
+and the presser alone is told "You are not an approver for this request." or
+"This request cannot be decided from this channel." The accepted press tells
+the presser "Approved" or "Denied". A press on a card already closed is told
+the request is no longer open, and nothing is forwarded. When the gateway does
+not answer a press within 10 seconds, the presser is told and the card stays
+live.
+
+A card posted anywhere but the conversation the request came from carries no
+`in reply to` line and no model's text, and says that its text is not shown
+([permissions-and-identity.md](permissions-and-identity.md#what-an-approval-prompt-shows)).
+The arguments stay on it, visible to everyone in the approval chat.
 
 ## Microsoft Teams
 

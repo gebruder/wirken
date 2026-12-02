@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use slack_morphism::prelude::*;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use wirken_adapter_core::approval::{self, ApprovalPayload, Decision};
 use wirken_adapter_core::approval_card::CardStyle;
@@ -24,16 +25,178 @@ use crate::error::SlackError;
 /// through `message.im` and the agent treats every one as fresh user
 /// input, generating a reply, which Slack delivers back, ad infinitum.
 ///
-/// Also carries the IPC writer and bot token for the
+/// Also carries the IPC writer, bot token and posted cards for the
 /// interaction-event callback. Block-action presses produce
 /// `ApprovalDecision` frames that go directly to the IPC writer
-/// (independent of push-event ordering), and the fire-and-forget
-/// ephemeral toast uses the bot token to open a session on demand.
+/// (independent of push-event ordering); the gateway's answer settles
+/// the card and the reply only the presser sees.
 struct SlackBotContext {
     tx: tokio::sync::mpsc::Sender<convert::SlackInbound>,
     identity: convert::SlackBotIdentity,
     writer: Arc<Mutex<IpcFrameWriter>>,
     bot_token: String,
+    cards: Arc<Mutex<Cards>>,
+}
+
+/// How long a press waits for the gateway's answer before the presser
+/// is told there was none.
+const PRESS_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the gateway made of a press, or of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressOutcome {
+    /// The decision resolved the request.
+    Accepted,
+    /// The presser is not on the approver list; the request stays open.
+    NotApprover,
+    /// The press came from another conversation than the card's; the
+    /// request stays open.
+    Misplaced,
+    /// No pending request has the card's id: it was decided elsewhere,
+    /// timed out or withdrawn.
+    Closed,
+}
+
+/// A card posted in Slack: where it is, the text it shows, and whether
+/// it still offers its buttons.
+#[derive(Debug, Clone)]
+pub(crate) struct PostedCard {
+    channel: String,
+    ts: String,
+    body: String,
+    closed: bool,
+    /// Closed by an answer to a press still waiting, which redraws it
+    /// with who pressed.
+    redraw_for_press: bool,
+}
+
+/// The cards this adapter posted, keyed by request id, and the presses
+/// forwarded to the gateway and waiting for its answer, keyed by press
+/// id. A press the gateway refuses leaves its card live; an accepted or
+/// closed one closes it.
+#[derive(Default)]
+pub(crate) struct Cards {
+    posted: HashMap<String, PostedCard>,
+    waiting: HashMap<String, (String, oneshot::Sender<PressOutcome>)>,
+}
+
+/// Where a press stands before anything is sent.
+pub(crate) enum PressStart {
+    /// The card is closed, or was not posted by this adapter.
+    Closed,
+    /// Forward the press; the gateway's answer arrives here.
+    Forward(oneshot::Receiver<PressOutcome>),
+}
+
+impl Cards {
+    pub(crate) fn posted(&mut self, request_id: &str, channel: &str, ts: &str, body: &str) {
+        self.posted.insert(
+            request_id.to_string(),
+            PostedCard {
+                channel: channel.to_string(),
+                ts: ts.to_string(),
+                body: body.to_string(),
+                closed: false,
+                redraw_for_press: false,
+            },
+        );
+    }
+
+    /// A press on `request_id`'s card; `press_id` is unique to it.
+    pub(crate) fn start(&mut self, request_id: &str, press_id: &str) -> PressStart {
+        match self.posted.get(request_id) {
+            Some(card) if !card.closed => {
+                let (tx, rx) = oneshot::channel();
+                self.waiting
+                    .insert(press_id.to_string(), (request_id.to_string(), tx));
+                PressStart::Forward(rx)
+            }
+            _ => PressStart::Closed,
+        }
+    }
+
+    /// The gateway's answer to `press_id`. An accepted or closed answer
+    /// closes the card as it is read, so a press that starts after it
+    /// finds the card closed. The press waiting on the answer redraws
+    /// the card ([`Self::take_redraw`]); one that stopped waiting
+    /// leaves that to the caller, to whom the card is returned.
+    pub(crate) fn answer(
+        &mut self,
+        press_id: &str,
+        request_id: &str,
+        outcome: PressOutcome,
+    ) -> Option<PostedCard> {
+        let closes = matches!(outcome, PressOutcome::Accepted | PressOutcome::Closed);
+        let waiter = self.waiting.remove(press_id);
+        let card = self
+            .posted
+            .get_mut(request_id)
+            .filter(|card| closes && !card.closed);
+        let redraw = match (card, &waiter) {
+            (Some(card), Some(_)) => {
+                card.closed = true;
+                card.redraw_for_press = true;
+                None
+            }
+            (Some(card), None) => {
+                card.closed = true;
+                Some(card.clone())
+            }
+            (None, _) => None,
+        };
+        if let Some((_, tx)) = waiter {
+            let _ = tx.send(outcome);
+        }
+        redraw
+    }
+
+    /// The card a press's answer closed, once, for that press to redraw.
+    pub(crate) fn take_redraw(&mut self, request_id: &str) -> Option<PostedCard> {
+        let card = self.posted.get_mut(request_id)?;
+        std::mem::take(&mut card.redraw_for_press).then(|| card.clone())
+    }
+
+    /// The gate's word that `request_id` is no longer open. Closes its
+    /// card and returns it to be redrawn, unless a press is waiting on
+    /// it, whose answer settles the card, or the card is closed already.
+    pub(crate) fn request_closed(&mut self, request_id: &str) -> Option<PostedCard> {
+        if self.waiting.values().any(|(r, _)| r == request_id) {
+            return None;
+        }
+        let card = self.posted.get_mut(request_id)?;
+        if card.closed {
+            return None;
+        }
+        card.closed = true;
+        Some(card.clone())
+    }
+
+    /// A press that stopped waiting.
+    pub(crate) fn forget(&mut self, press_id: &str) {
+        self.waiting.remove(press_id);
+    }
+}
+
+/// The reply only the presser sees, once the gateway has answered, or
+/// `None` when it did not.
+pub(crate) fn press_reply(outcome: Option<PressOutcome>, is_allow: bool) -> &'static str {
+    match outcome {
+        Some(PressOutcome::Accepted) if is_allow => "Approved",
+        Some(PressOutcome::Accepted) => "Denied",
+        Some(PressOutcome::NotApprover) => "You are not an approver for this request.",
+        Some(PressOutcome::Misplaced) => "This request cannot be decided from this channel.",
+        Some(PressOutcome::Closed) => "This request is no longer open.",
+        None => "The gateway did not answer. The request is still open.",
+    }
+}
+
+/// The line a closed card shows in place of its buttons.
+pub(crate) fn closed_line(outcome: PressOutcome, is_allow: bool, presser: &str) -> String {
+    match outcome {
+        PressOutcome::Accepted if is_allow => format!("Approved by <@{presser}>."),
+        PressOutcome::Accepted => format!("Denied by <@{presser}>."),
+        _ => "This request is no longer open.".to_string(),
+    }
 }
 
 /// Slack adapter: bridges Slack API <-> Wirken gateway IPC.
@@ -64,12 +227,14 @@ impl SlackAdapter {
         tracing::info!("Handshake complete");
 
         let writer = Arc::new(Mutex::new(writer));
+        let cards: Arc<Mutex<Cards>> = Arc::default();
 
         // Spawn outbound handler (gateway -> Slack)
         let outbound_writer = writer.clone();
         let outbound_bot_token = self.bot_token.clone();
+        let outbound_cards = cards.clone();
         let outbound_handle = tokio::spawn(async move {
-            handle_outbound(reader, outbound_bot_token, outbound_writer).await;
+            handle_outbound(reader, outbound_bot_token, outbound_writer, outbound_cards).await;
         });
 
         // Spawn heartbeat
@@ -140,6 +305,7 @@ impl SlackAdapter {
             },
             writer: writer.clone(),
             bot_token: self.bot_token.clone(),
+            cards,
         };
         let listener_env = Arc::new(
             SlackClientEventsListenerEnvironment::new(Arc::new(client)).with_user_state(ctx),
@@ -162,7 +328,14 @@ impl SlackAdapter {
                 |event: SlackInteractionEvent, client: Arc<SlackHyperClient>, states| async move {
                     let state_lock = states.read().await;
                     if let Some(ctx) = state_lock.get_user_state::<SlackBotContext>() {
-                        process_interaction_event(event, client, &ctx.writer, &ctx.bot_token).await;
+                        // Slack wants the envelope acknowledged within
+                        // three seconds, and it is when this returns;
+                        // the gateway's answer is waited for apart.
+                        let (writer, token, cards) =
+                            (ctx.writer.clone(), ctx.bot_token.clone(), ctx.cards.clone());
+                        tokio::spawn(async move {
+                            process_interaction_event(event, client, writer, token, cards).await;
+                        });
                     } else {
                         tracing::warn!("No SlackBotContext in user state for interaction event");
                     }
@@ -220,26 +393,23 @@ async fn process_push_event(
 }
 
 /// Handle a Socket Mode interaction event (button presses, modal
-/// submissions, etc.). Only `BlockActions` is wired today; other
-/// variants drop silently. For each action in the press payload:
-/// decode the `action_id` under the cross-adapter encoding from
-/// `wirken_adapter_core::approval`, write an `ApprovalDecision` IPC
-/// frame to the gateway, and fire-and-forget an ephemeral toast to
-/// the clicker. The 3-second envelope ACK is sent by slack-morphism
-/// when this function returns; the ephemeral toast runs
-/// independently and does not gate the ack.
+/// submissions, etc.). Only `BlockActions` is wired; other variants
+/// drop. Each action decodes its `action_id` under the cross-adapter
+/// encoding from `wirken_adapter_core::approval` and goes to the
+/// gateway as an `ApprovalDecision` carrying a press id.
 ///
-/// Authorization is gateway-side. The adapter forwards every press;
-/// an unauthorized presser sees the same ephemeral toast as an
-/// authorized one and the gateway silently drops their decision,
-/// matching Telegram and Discord. The uniform UI feedback avoids
-/// leaking approver-allowlist membership through differential
-/// behaviour.
+/// Authorization is gateway-side; the adapter forwards every press on
+/// a card it has not closed. An accepted decision closes the card: its
+/// buttons give way to a line naming who decided. A press the gateway
+/// refuses leaves the card live, and the presser alone is told why,
+/// as on Discord. A press on a closed card is told so and sends
+/// nothing.
 async fn process_interaction_event(
     event: SlackInteractionEvent,
     client: Arc<SlackHyperClient>,
-    writer: &Arc<Mutex<IpcFrameWriter>>,
-    bot_token: &str,
+    writer: Arc<Mutex<IpcFrameWriter>>,
+    bot_token: String,
+    cards: Arc<Mutex<Cards>>,
 ) {
     let SlackInteractionEvent::BlockActions(press) = event else {
         return;
@@ -252,87 +422,132 @@ async fn process_interaction_event(
         tracing::debug!("slack interaction: BlockActions has no actions array; dropping");
         return;
     };
-    let Some(channel) =
-        press
-            .channel
-            .as_ref()
-            .map(|c| c.id.clone())
-            .or_else(|| match &press.container {
-                SlackInteractionActionContainer::Message(m) => m.channel_id.clone(),
-                _ => None,
-            })
-    else {
+    let channel = press
+        .channel
+        .as_ref()
+        .map(|c| c.id.clone())
+        .or_else(|| match &press.container {
+            SlackInteractionActionContainer::Message(m) => m.channel_id.clone(),
+            _ => None,
+        });
+    let Some(channel) = channel else {
+        // A decision is matched to the conversation its card was posted
+        // in; a press that names none could not be.
         tracing::warn!(
             user = %user.id.0,
-            "slack interaction: BlockActions missing channel; ephemeral toast suppressed"
+            "slack interaction: BlockActions missing channel; dropping"
         );
-        // We can still forward the IPC frame without a channel, but
-        // the toast needs one. Process actions, skip the toast.
-        for action in &actions {
-            forward_decision(writer, &action.action_id.0, &user, None, &client, bot_token).await;
-        }
         return;
     };
-
-    for action in &actions {
-        forward_decision(
-            writer,
-            &action.action_id.0,
-            &user,
-            Some(channel.clone()),
-            &client,
-            bot_token,
-        )
-        .await;
+    let session = PressSession {
+        client: &client,
+        bot_token: &bot_token,
+        writer: &writer,
+        cards: &cards,
+    };
+    for (n, action) in actions.iter().enumerate() {
+        let press_id = format!("{}-{n}", press.trigger_id.0);
+        session
+            .press(&action.action_id.0, &user, &channel, &press_id)
+            .await;
     }
 }
 
-async fn forward_decision(
-    writer: &Arc<Mutex<IpcFrameWriter>>,
-    action_id: &str,
-    user: &SlackBasicUserInfo,
-    channel: Option<SlackChannelId>,
-    client: &Arc<SlackHyperClient>,
-    bot_token: &str,
-) {
-    let payload = match approval::decode(action_id) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(
-                user = %user.id.0,
-                action_id = %action_id,
-                error = %e,
-                "slack interaction: unrecognized action_id; dropping"
-            );
+/// What one press needs to reach the gateway and to answer the presser.
+struct PressSession<'a> {
+    client: &'a Arc<SlackHyperClient>,
+    bot_token: &'a str,
+    writer: &'a Arc<Mutex<IpcFrameWriter>>,
+    cards: &'a Arc<Mutex<Cards>>,
+}
+
+impl PressSession<'_> {
+    async fn press(
+        &self,
+        action_id: &str,
+        user: &SlackBasicUserInfo,
+        channel: &SlackChannelId,
+        press_id: &str,
+    ) {
+        let payload = match approval::decode(action_id) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    user = %user.id.0,
+                    action_id = %action_id,
+                    error = %e,
+                    "slack interaction: unrecognized action_id; dropping"
+                );
+                return;
+            }
+        };
+        let is_allow = matches!(payload.decision, Decision::Allow);
+        let answer = match self.cards.lock().await.start(&payload.request_id, press_id) {
+            PressStart::Closed => {
+                self.ephemeral(channel, &user.id, "This request is no longer open.")
+                    .await;
+                return;
+            }
+            PressStart::Forward(answer) => answer,
+        };
+
+        let user_display = user
+            .username
+            .clone()
+            .or_else(|| user.name.clone())
+            .unwrap_or_else(|| user.id.0.clone());
+        let mut capnp_msg = capnp::message::Builder::new_default();
+        convert::build_approval_decision(
+            &mut capnp_msg,
+            &payload.request_id,
+            is_allow,
+            &user.id.0,
+            &user_display,
+            &channel.0,
+            press_id,
+        );
+        let sent = self.writer.lock().await.write_message(&capnp_msg).await;
+        if let Err(e) = sent {
+            tracing::error!("slack interaction: failed to send ApprovalDecision to gateway: {e}");
+            self.cards.lock().await.forget(press_id);
+            self.ephemeral(channel, &user.id, press_reply(None, is_allow))
+                .await;
             return;
         }
-    };
-    let is_allow = matches!(payload.decision, Decision::Allow);
-    let user_display = user
-        .username
-        .clone()
-        .or_else(|| user.name.clone())
-        .unwrap_or_else(|| user.id.0.clone());
 
-    let mut capnp_msg = capnp::message::Builder::new_default();
-    convert::build_approval_decision(
-        &mut capnp_msg,
-        &payload.request_id,
-        is_allow,
-        &user.id.0,
-        &user_display,
-        channel.as_ref().map(|c| c.0.as_str()).unwrap_or(""),
-    );
-    {
-        let mut w = writer.lock().await;
-        if let Err(e) = w.write_message(&capnp_msg).await {
-            tracing::error!("slack interaction: failed to send ApprovalDecision to gateway: {e}");
+        let outcome = match tokio::time::timeout(PRESS_ANSWER_WAIT, answer).await {
+            Ok(Ok(outcome)) => Some(outcome),
+            _ => {
+                self.cards.lock().await.forget(press_id);
+                tracing::warn!(
+                    request_id = %payload.request_id,
+                    "slack interaction: no answer from the gateway; card left live"
+                );
+                None
+            }
+        };
+        // `answer` closed the card as it was read; redraw it here, with
+        // who decided, where this press is the one that closed it.
+        if let Some(outcome) = outcome
+            && matches!(outcome, PressOutcome::Accepted | PressOutcome::Closed)
+            && let Some(card) = self.cards.lock().await.take_redraw(&payload.request_id)
+        {
+            let line = closed_line(outcome, is_allow, &user.id.0);
+            redraw_closed(self.client, self.bot_token, &card, &line).await;
         }
+        self.ephemeral(channel, &user.id, press_reply(outcome, is_allow))
+            .await;
     }
 
-    if let Some(channel) = channel {
-        let ack_text = if is_allow { "Approved" } else { "Denied" };
-        post_ephemeral(client, bot_token, channel, user.id.clone(), ack_text).await;
+    async fn ephemeral(&self, channel: &SlackChannelId, user: &SlackUserId, text: &str) {
+        post_ephemeral(
+            self.client,
+            self.bot_token,
+            channel.clone(),
+            user.clone(),
+            text,
+        )
+        .await;
     }
 }
 
@@ -348,10 +563,27 @@ async fn post_ephemeral(
     let content = SlackMessageContent::new().with_text(text.to_string());
     let req = SlackApiChatPostEphemeralRequest::new(channel, user, content);
     if let Err(e) = session.chat_post_ephemeral(&req).await {
-        // Fire-and-forget. A failed toast does not undo the
-        // forwarded ApprovalDecision and does not block the
-        // envelope ACK; log and continue.
+        // A reply that did not land does not undo the decision.
         tracing::debug!("slack interaction: postEphemeral failed: {e}");
+    }
+}
+
+/// Replace a closed card's buttons with `line`.
+async fn redraw_closed(
+    client: &Arc<SlackHyperClient>,
+    bot_token: &str,
+    card: &PostedCard,
+    line: &str,
+) {
+    let token = make_token(bot_token);
+    let session = client.open_session(&token);
+    if let Err(e) = session.chat_update(&closed_card_update(card, line)).await {
+        tracing::warn!(
+            channel = %card.channel,
+            error = %e,
+            "slack approval: could not close the card; its buttons stay, and a press on them \
+             is told the request is no longer open"
+        );
     }
 }
 
@@ -360,6 +592,7 @@ async fn handle_outbound(
     mut reader: IpcFrameReader,
     bot_token: String,
     writer: Arc<Mutex<IpcFrameWriter>>,
+    cards: Arc<Mutex<Cards>>,
 ) {
     let client = SlackClient::new(SlackClientHyperConnector::new().expect("slack connector"));
     let token = make_token(&bot_token);
@@ -402,6 +635,15 @@ async fn handle_outbound(
                         FrameAction::Skip
                     }
                 },
+                Ok(frame::ApprovalDecisionResult(_)) => {
+                    match convert::parse_decision_result(&msg) {
+                        Ok(fields) => FrameAction::DecisionResult(fields),
+                        Err(e) => {
+                            tracing::error!("Failed to parse approval decision result: {e}");
+                            FrameAction::Skip
+                        }
+                    }
+                }
                 Ok(frame::Heartbeat(_)) => FrameAction::Skip,
                 Ok(_) => FrameAction::Skip,
                 Err(e) => {
@@ -445,7 +687,30 @@ async fn handle_outbound(
                 }
             }
             FrameAction::SendApprovalRequest(fields) => {
-                send_approval_request(&session, &writer, fields).await;
+                send_approval_request(&session, &writer, &cards, fields).await;
+            }
+            FrameAction::DecisionResult(result) => {
+                // An empty press id is the gate saying the request is no
+                // longer open; any other is the answer to one press.
+                let closed = if result.press_id.is_empty() {
+                    cards.lock().await.request_closed(&result.request_id)
+                } else {
+                    cards
+                        .lock()
+                        .await
+                        .answer(&result.press_id, &result.request_id, result.outcome)
+                };
+                if let Some(card) = closed {
+                    let line = closed_line(PressOutcome::Closed, false, "");
+                    if let Err(e) = session.chat_update(&closed_card_update(&card, &line)).await {
+                        tracing::warn!(
+                            channel = %card.channel,
+                            error = %e,
+                            "slack approval: could not close the card; a press on it is told \
+                             the request is no longer open"
+                        );
+                    }
+                }
             }
             FrameAction::Skip => {}
         }
@@ -472,75 +737,137 @@ pub(crate) fn approval_text(fields: &convert::ApprovalRequestFields) -> String {
     fields.card().render(CardStyle::Plain)
 }
 
-async fn send_approval_request<C: SlackClientHttpConnector + Send + Sync>(
-    session: &SlackClientSession<'_, C>,
-    writer: &Arc<Mutex<IpcFrameWriter>>,
-    fields: convert::ApprovalRequestFields,
-) {
-    let allow_id = match approval::encode(&ApprovalPayload {
-        request_id: fields.request_id.clone(),
-        decision: Decision::Allow,
-    }) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(
-                request_id = %fields.request_id,
-                error = %e,
-                "slack approval: encode failed; emitting ApprovalRequestFailed"
-            );
-            emit_approval_failure(writer, &fields.request_id, "encode_failed").await;
-            return;
-        }
-    };
-    let deny_id = match approval::encode(&ApprovalPayload {
-        request_id: fields.request_id.clone(),
-        decision: Decision::Deny,
-    }) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(
-                request_id = %fields.request_id,
-                error = %e,
-                "slack approval: encode failed; emitting ApprovalRequestFailed"
-            );
-            emit_approval_failure(writer, &fields.request_id, "encode_failed").await;
-            return;
-        }
-    };
+/// The most characters Slack takes in one section block's text.
+pub(crate) const SECTION_TEXT_MAX: usize = 3000;
 
-    let prompt = approval_text(&fields);
-
-    let section = SlackSectionBlock::new().with_text(SlackBlockText::Plain(
-        SlackBlockPlainText::new(prompt).with_emoji(false),
-    ));
-    let approve_btn = SlackBlockButtonElement::new(SlackBlockPlainTextOnly::from("Approve"))
+/// The card a request is posted as: its body as plain-text sections,
+/// with emoji shortcodes left as written, and an actions block with
+/// Approve and Deny, whose `action_id`s carry the request id and the
+/// decision. `text` is the notification line Slack shows where blocks
+/// are not drawn. `None` when a button id cannot be encoded.
+pub(crate) fn card_content(fields: &convert::ApprovalRequestFields) -> Option<SlackMessageContent> {
+    let id = |decision| {
+        approval::encode(&ApprovalPayload {
+            request_id: fields.request_id.clone(),
+            decision,
+        })
+        .ok()
+    };
+    let (allow_id, deny_id) = (id(Decision::Allow)?, id(Decision::Deny)?);
+    let approve = SlackBlockButtonElement::new(SlackBlockPlainTextOnly::from("Approve"))
         .with_action_id(SlackActionId(allow_id))
         .with_style(SlackBlockButtonStyle::Primary);
-    let deny_btn = SlackBlockButtonElement::new(SlackBlockPlainTextOnly::from("Deny"))
+    let deny = SlackBlockButtonElement::new(SlackBlockPlainTextOnly::from("Deny"))
         .with_action_id(SlackActionId(deny_id))
         .with_style(SlackBlockButtonStyle::Danger);
     let actions = SlackActionsBlock::new(vec![
-        SlackActionBlockElement::Button(approve_btn),
-        SlackActionBlockElement::Button(deny_btn),
+        SlackActionBlockElement::Button(approve),
+        SlackActionBlockElement::Button(deny),
     ]);
+    Some(
+        SlackMessageContent::new()
+            .with_text(card_notification(fields))
+            .with_blocks(
+                body_sections(&approval_text(fields))
+                    .into_iter()
+                    .chain(std::iter::once(actions.into()))
+                    .collect(),
+            ),
+    )
+}
 
-    let channel = SlackChannelId(fields.target_channel_id.clone());
+/// The line Slack shows for a card where blocks are not drawn, as in a
+/// notification.
+fn card_notification(fields: &convert::ApprovalRequestFields) -> String {
+    format!(
+        "Approval requested for {} ({}).",
+        fields.tool_name, fields.requested_tier
+    )
+}
+
+/// A card body as plain-text sections, split between lines so that no
+/// section is longer than Slack takes. A card's lines each hold at most
+/// [`wirken_adapter_core::approval_card::MAX_VALUE_CHARS`] of value, so
+/// every line fits in one section.
+pub(crate) fn body_sections(body: &str) -> Vec<SlackBlock> {
+    let mut sections: Vec<String> = Vec::new();
+    for line in body.split('\n') {
+        match sections.last_mut() {
+            Some(last) if last.chars().count() + 1 + line.chars().count() <= SECTION_TEXT_MAX => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => sections.push(line.to_string()),
+        }
+    }
+    sections
+        .into_iter()
+        .map(|text| {
+            SlackSectionBlock::new()
+                .with_text(SlackBlockText::Plain(
+                    SlackBlockPlainText::new(text).with_emoji(false),
+                ))
+                .into()
+        })
+        .collect()
+}
+
+/// The update that closes `card`: the same body, and `line` in place of
+/// the buttons, so nothing on it can be pressed.
+pub(crate) fn closed_card_update(card: &PostedCard, line: &str) -> SlackApiChatUpdateRequest {
     let content = SlackMessageContent::new()
-        .with_text(format!(
-            "Approval requested for {} ({}).",
-            fields.tool_name, fields.requested_tier
-        ))
-        .with_blocks(vec![section.into(), actions.into()]);
-    let req = SlackApiChatPostMessageRequest::new(channel, content);
+        .with_text(line.to_string())
+        .with_blocks(
+            body_sections(&card.body)
+                .into_iter()
+                .chain(std::iter::once(
+                    SlackContextBlock::new(vec![SlackContextBlockElement::MarkDown(
+                        SlackBlockMarkDownText::new(line.to_string()),
+                    )])
+                    .into(),
+                ))
+                .collect(),
+        );
+    SlackApiChatUpdateRequest::new(
+        SlackChannelId(card.channel.clone()),
+        content,
+        SlackTs(card.ts.clone()),
+    )
+}
 
-    if let Err(e) = session.chat_post_message(&req).await {
+async fn send_approval_request<C: SlackClientHttpConnector + Send + Sync>(
+    session: &SlackClientSession<'_, C>,
+    writer: &Arc<Mutex<IpcFrameWriter>>,
+    cards: &Arc<Mutex<Cards>>,
+    fields: convert::ApprovalRequestFields,
+) {
+    let Some(content) = card_content(&fields) else {
         tracing::error!(
             request_id = %fields.request_id,
-            channel_id = %fields.target_channel_id,
-            error = %e,
-            "slack approval: send failed; emitting ApprovalRequestFailed"
+            "slack approval: encode failed; emitting ApprovalRequestFailed"
         );
-        emit_approval_failure(writer, &fields.request_id, classify_send_error(&e)).await;
+        emit_approval_failure(writer, &fields.request_id, "encode_failed").await;
+        return;
+    };
+    let channel = SlackChannelId(fields.target_channel_id.clone());
+    let req = SlackApiChatPostMessageRequest::new(channel, content);
+
+    match session.chat_post_message(&req).await {
+        Ok(resp) => cards.lock().await.posted(
+            &fields.request_id,
+            &resp.channel.0,
+            &resp.ts.0,
+            &approval_text(&fields),
+        ),
+        Err(e) => {
+            tracing::error!(
+                request_id = %fields.request_id,
+                channel_id = %fields.target_channel_id,
+                error = %e,
+                "slack approval: send failed; emitting ApprovalRequestFailed"
+            );
+            emit_approval_failure(writer, &fields.request_id, classify_send_error(&e)).await;
+        }
     }
 }
 
@@ -588,6 +915,7 @@ fn make_token(value: &str) -> SlackApiToken {
 enum FrameAction {
     SendMessage(convert::OutboundFields),
     SendApprovalRequest(convert::ApprovalRequestFields),
+    DecisionResult(convert::DecisionResultFields),
     Skip,
 }
 

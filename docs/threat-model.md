@@ -419,15 +419,16 @@ What each control leaves outside it, stated once. Other pages link here.
 - Workspace file reads and writes, and the agent's own memory entries, are
   Tier 1 and do not prompt. The workspace is per agent and shared by all of
   the agent's channels and conversations.
-- Telegram, Signal, Discord, WebChat and the terminal answer approvals in
-  the channel. Approvals on Slack, Teams, WhatsApp, Google Chat, Matrix and
-  iMessage are answered on the operator CLI. Discord approval cards were run
+- Telegram, Signal, Discord, Slack, WebChat and the terminal answer
+  approvals in the channel. Approvals on Teams, WhatsApp, Google Chat, Matrix
+  and iMessage are answered on the operator CLI. The CLI answers any request
+  too; the first answer wins. Discord approval cards were run
   against a live Discord bot on 3.6.2: the sender gate, approve, deny,
   timeout and a press by a non-approver. On 3.6.3 a refused press left the
   card live with the presser's reply, and an approver's press on the same
   card then decided it. The iMessage adapter has not been run against a
   BlueBubbles server.
-- A Telegram, Signal or Discord card for a request raised in another
+- A Telegram, Signal, Discord or Slack card for a request raised in another
   conversation than the approval chat, such as a DM to the bot, carries
   neither the message that triggered the turn nor the model's text; the
   gateway leaves both out of what it sends the adapter. The arguments stay

@@ -2740,6 +2740,15 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
             dispatcher.clone(),
         ),
     ));
+    // Slack sessions post a card in the approval chat, or with none
+    // set in the conversation the request came from.
+    factory.attach_slack_approval_gate(Arc::new(
+        wirken_agent::slack_approval_gate::SlackApprovalGate::new(
+            pending_approval_queue.clone(),
+            approver_registry.clone(),
+            dispatcher.clone(),
+        ),
+    ));
 
     // Terminal sessions (`wirken chat`) route through
     // `TerminalApprovalGate`, which asks on the connection whose
@@ -10492,9 +10501,12 @@ mod approver_removed_mid_run_tests {
             let approvers = Arc::new(
                 wirken_gateway::approver_registry::ApproverRegistry::open(&approvers_db).unwrap(),
             );
-            approvers
-                .set_approval_conversation(channel, approval_chat)
-                .unwrap();
+            // An empty `approval_chat` sets none.
+            if !approval_chat.is_empty() {
+                approvers
+                    .set_approval_conversation(channel, approval_chat)
+                    .unwrap();
+            }
             approvers.register(channel, "U1", "davi").unwrap();
             let queue = Arc::new(wirken_gateway::pending_approvals::PendingApprovalQueue::new());
             let dispatcher = Arc::new(OutboundDispatcher::new());
@@ -10509,6 +10521,14 @@ mod approver_removed_mid_run_tests {
                 )),
                 "discord" => factory.attach_discord_approval_gate(Arc::new(
                     wirken_agent::discord_approval_gate::DiscordApprovalGate::with_timeout(
+                        queue.clone(),
+                        approvers.clone(),
+                        dispatcher.clone(),
+                        GATE_TIMEOUT,
+                    ),
+                )),
+                "slack" => factory.attach_slack_approval_gate(Arc::new(
+                    wirken_agent::slack_approval_gate::SlackApprovalGate::with_timeout(
                         queue.clone(),
                         approvers.clone(),
                         dispatcher.clone(),
@@ -11207,6 +11227,144 @@ mod approver_removed_mid_run_tests {
             assert_eq!(row.session.as_deref(), Some(SESSION));
             assert_eq!(row.detail["caller"], "U2");
         }
+        h.finish().await;
+    }
+
+    const SLACK_APPROVALS: &str = "C0APPROVALS";
+
+    /// A Slack approval records the presser's verified user id, the
+    /// display name beside it, and that it came through Slack.
+    #[tokio::test]
+    async fn a_slack_approval_records_the_presser_and_the_channel() {
+        let mut h = Harness::start_on("slack", SLACK_APPROVALS, exec_then("Done.")).await;
+        let pressed = Answer {
+            user: "U1",
+            display: "davi",
+            allow: true,
+        };
+        assert_eq!(h.turn("m-1", &pressed).await, "Done.");
+        assert_eq!(
+            h.rows(&[
+                "approved_by",
+                "approver_display",
+                "approved_via.kind",
+                "approved_via.channel"
+            ]),
+            vec![vec![
+                s("permission_approved"),
+                s("U1"),
+                s("davi"),
+                s("channel_adapter"),
+                s("slack")
+            ]]
+        );
+        h.finish().await;
+    }
+
+    /// With no Slack approval chat set, the card is posted in the
+    /// conversation the request came from, and a press there decides.
+    #[tokio::test]
+    async fn with_no_slack_approval_chat_the_card_goes_to_the_requesting_conversation() {
+        let mut h = Harness::start_on("slack", "", exec_then("Done.")).await;
+        assert_eq!(h.turn("m-1", &U1_ALLOWS).await, "Done.");
+        assert_eq!(
+            h.rows(&["approved_by", "approved_via.channel"]),
+            vec![vec![s("permission_approved"), s("U1"), s("slack")]]
+        );
+        h.finish().await;
+    }
+
+    /// Someone not on the Slack approver list presses Approve: it is
+    /// refused with a row, and the call does not run.
+    #[tokio::test]
+    async fn a_slack_press_by_a_non_approver_is_refused() {
+        let mut h = Harness::start_on("slack", SLACK_APPROVALS, exec_then("Not run.")).await;
+        let pressed = Answer {
+            user: "U2",
+            display: "Mallory",
+            allow: true,
+        };
+        assert_eq!(h.turn("m-1", &pressed).await, "Not run.");
+        assert_eq!(
+            h.rows(&["caller", "reason"]),
+            vec![
+                vec![
+                    s("permission_approval_refused"),
+                    s("U2"),
+                    s("unauthorized_actor")
+                ],
+                vec![s("permission_denied"), None, None],
+            ]
+        );
+        h.finish().await;
+    }
+
+    /// The CLI answers a request a Slack card is waiting on: the call
+    /// runs, the adapter is told the request closed, and the row says
+    /// the CLI decided.
+    #[tokio::test]
+    async fn a_cli_answer_closes_the_slack_card_and_is_recorded_as_the_cli() {
+        use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+        let mut h = Harness::start_on("slack", "", exec_then("Done.")).await;
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut m = msg.init_root::<frame::Builder<'_>>().init_inbound();
+            m.set_id("m-1");
+            m.set_sender_id("U1");
+            m.set_sender_name("davi");
+            m.set_channel("slack");
+            m.set_conversation_id("dm-1");
+            m.set_text("list the files");
+            m.set_metadata("{}");
+        }
+        h.writer.write_message(&msg).await.unwrap();
+        let (queue, reader) = (h.queue.clone(), &mut h.reader);
+        let (closed, reply) = tokio::time::timeout(TURN_DEADLINE, async {
+            let mut closed = None;
+            loop {
+                let msg = reader.read_message().await.unwrap();
+                match msg
+                    .get_root::<frame::Reader<'_>>()
+                    .unwrap()
+                    .which()
+                    .unwrap()
+                {
+                    frame::ApprovalRequest(r) => {
+                        let id = r.unwrap().get_request_id().unwrap().to_string().unwrap();
+                        queue.resolve(
+                            &id,
+                            wirken_gateway::pending_approvals::PendingDecision::Allow {
+                                actor: Some(
+                                    wirken_gateway::pending_approvals::DecisionActor::new(
+                                        "operator:k1",
+                                    )
+                                    .with_via(wirken_audit::ApprovalSource::Cli),
+                                ),
+                            },
+                        );
+                    }
+                    frame::ApprovalDecisionResult(r) => {
+                        let r = r.unwrap();
+                        closed = Some((
+                            r.get_press_id().unwrap().to_string().unwrap(),
+                            r.get_outcome().unwrap(),
+                        ));
+                    }
+                    frame::Outbound(o) => {
+                        return (closed, o.unwrap().get_text().unwrap().to_string().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn ends");
+        assert_eq!(reply, "Done.");
+        assert_eq!(closed, Some((String::new(), Outcome::Closed)));
+        assert_eq!(
+            h.rows(&["approved_by", "approved_via.kind"]),
+            vec![vec![s("permission_approved"), s("operator:k1"), s("cli")]]
+        );
         h.finish().await;
     }
 

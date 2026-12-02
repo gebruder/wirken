@@ -824,7 +824,15 @@ mod from_push_event {
 #[test]
 fn approval_decision_allow_round_trips() {
     let mut msg = capnp::message::Builder::new_default();
-    convert::build_approval_decision(&mut msg, "req-uuid", true, "UA8RXUSPL", "davi", "conv-1");
+    convert::build_approval_decision(
+        &mut msg,
+        "req-uuid",
+        true,
+        "UA8RXUSPL",
+        "davi",
+        "conv-1",
+        "press-1",
+    );
     let reader = msg.get_root_as_reader::<frame::Reader<'_>>().unwrap();
     match reader.which().unwrap() {
         frame::ApprovalDecision(d) => {
@@ -848,7 +856,7 @@ fn approval_decision_allow_round_trips() {
 #[test]
 fn approval_decision_deny_round_trips() {
     let mut msg = capnp::message::Builder::new_default();
-    convert::build_approval_decision(&mut msg, "r", false, "U0", "", "conv-1");
+    convert::build_approval_decision(&mut msg, "r", false, "U0", "", "conv-1", "");
     let reader = msg.get_root_as_reader::<frame::Reader<'_>>().unwrap();
     match reader.which().unwrap() {
         frame::ApprovalDecision(d) => {
@@ -1011,4 +1019,267 @@ fn the_approval_message_is_the_shared_card() {
     let text = crate::adapter::approval_text(&fields);
     assert!(!text.contains("runs:"), "{text}");
     assert!(!text.contains("runtime:"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// The approval card as slack-morphism serializes it for Slack's Web API,
+// and the update that closes it.
+// ---------------------------------------------------------------------------
+mod approval_card_json {
+    use slack_morphism::prelude::*;
+
+    use crate::adapter::{
+        Cards, PressOutcome, PressStart, card_content, closed_card_update, closed_line, press_reply,
+    };
+    use crate::convert::ApprovalRequestFields;
+
+    const LOCATION: &str = "runs in sandbox container (exec_only, read-only root, workspace \
+                            at /workspace, no network; credential github-token to api.github.com)";
+
+    fn fields() -> ApprovalRequestFields {
+        ApprovalRequestFields {
+            request_id: "0f9d3c52-1234-5678-9abc-deadbeef0001".into(),
+            tool_name: "exec".into(),
+            action_key: "shell:date".into(),
+            requested_tier: "tier2".into(),
+            triggering_agent: "slackbot".into(),
+            trigger_message: "what time is it?".into(),
+            arguments: r#"{"command":"date"}"#.into(),
+            assistant_text: String::new(),
+            context_withheld: false,
+            exec_location: LOCATION.into(),
+            exec_runtime: "docker".into(),
+            target_channel_id: "D0AQ1PPAGEP".into(),
+        }
+    }
+
+    /// The card as Slack's `chat.postMessage` receives it through
+    /// slack-morphism: the body as a plain-text section that leaves
+    /// emoji shortcodes as written, naming the tool, the action key and
+    /// the credential the exec carries, then Approve and Deny buttons
+    /// whose `action_id`s carry the request id and the decision.
+    #[test]
+    fn the_card_is_the_body_and_two_buttons() {
+        let content = card_content(&fields()).unwrap();
+        let req =
+            SlackApiChatPostMessageRequest::new(SlackChannelId("D0AQ1PPAGEP".into()), content);
+        let body = format!(
+            "request: agent slackbot requests exec (tier2)\n\
+             request id: 0f9d3c52-1234-5678-9abc-deadbeef0001\n\
+             action key: shell:date\n\
+             arguments: {{\"command\":\"date\"}}\n\
+             runs: {LOCATION}\n\
+             runtime: Docker default runtime (runc)\n\
+             in reply to: what time is it?"
+        );
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "channel": "D0AQ1PPAGEP",
+                "text": "Approval requested for exec (tier2).",
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {"type": "plain_text", "text": body, "emoji": false}
+                    },
+                    {
+                        "type": "actions",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "action_id": "req:0f9d3c52-1234-5678-9abc-deadbeef0001:allow",
+                                "text": {"type": "plain_text", "text": "Approve"},
+                                "style": "primary"
+                            },
+                            {
+                                "type": "button",
+                                "action_id": "req:0f9d3c52-1234-5678-9abc-deadbeef0001:deny",
+                                "text": {"type": "plain_text", "text": "Deny"},
+                                "style": "danger"
+                            }
+                        ]
+                    }
+                ]
+            })
+        );
+        assert!(body.contains("github-token to api.github.com"));
+    }
+
+    /// A card whose values are each as long as a card line holds is
+    /// split between lines into sections Slack takes, in order, with
+    /// the buttons last.
+    #[test]
+    fn a_long_card_is_split_into_sections_slack_takes() {
+        let long = "x".repeat(wirken_adapter_core::approval_card::MAX_VALUE_CHARS);
+        let mut f = fields();
+        f.arguments = long.clone();
+        f.exec_location = long.clone();
+        f.trigger_message = long.clone();
+        f.assistant_text = long;
+        let body = crate::adapter::approval_text(&f);
+        let json = serde_json::to_value(card_content(&f).unwrap()).unwrap();
+        let blocks = json["blocks"].as_array().unwrap();
+        let (last, sections) = blocks.split_last().unwrap();
+        assert_eq!(last["type"], "actions");
+        assert!(sections.len() > 1);
+        let texts: Vec<&str> = sections
+            .iter()
+            .map(|b| {
+                assert_eq!(b["type"], "section");
+                b["text"]["text"].as_str().unwrap()
+            })
+            .collect();
+        for text in &texts {
+            assert!(text.chars().count() <= crate::adapter::SECTION_TEXT_MAX);
+        }
+        assert_eq!(texts.join("\n"), body);
+    }
+
+    /// The update that closes a card keeps its body and puts the line
+    /// naming who decided where the buttons were, so nothing on it can
+    /// be pressed.
+    #[test]
+    fn a_closed_card_keeps_its_body_and_loses_its_buttons() {
+        let mut cards = Cards::default();
+        cards.posted("r1", "D0AQ1PPAGEP", "1796233705.002139", "request: x");
+        let card = cards.request_closed("r1").unwrap();
+        let line = closed_line(PressOutcome::Accepted, true, "U07P53Y41FF");
+        assert_eq!(line, "Approved by <@U07P53Y41FF>.");
+        assert_eq!(
+            serde_json::to_value(closed_card_update(&card, &line)).unwrap(),
+            serde_json::json!({
+                "channel": "D0AQ1PPAGEP",
+                "ts": "1796233705.002139",
+                "text": "Approved by <@U07P53Y41FF>.",
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {"type": "plain_text", "text": "request: x", "emoji": false}
+                    },
+                    {
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": "Approved by <@U07P53Y41FF>."}]
+                    }
+                ]
+            })
+        );
+        assert_eq!(
+            closed_line(PressOutcome::Accepted, false, "U1"),
+            "Denied by <@U1>."
+        );
+        assert_eq!(
+            closed_line(PressOutcome::Closed, true, "U1"),
+            "This request is no longer open."
+        );
+    }
+
+    fn forwarded(
+        cards: &mut Cards,
+        request: &str,
+        press: &str,
+    ) -> tokio::sync::oneshot::Receiver<PressOutcome> {
+        match cards.start(request, press) {
+            PressStart::Forward(rx) => rx,
+            PressStart::Closed => panic!("the card is open"),
+        }
+    }
+
+    /// A press the gateway refuses leaves the card open for an
+    /// approver; an accepted one closes it, and is redrawn once, by
+    /// that press. A press after it is told the card is closed.
+    #[test]
+    fn only_an_accepted_or_closed_answer_closes_a_card() {
+        let mut cards = Cards::default();
+        cards.posted("r1", "D1", "1.1", "body");
+        let mut rx = forwarded(&mut cards, "r1", "p1");
+        assert!(
+            cards
+                .answer("p1", "r1", PressOutcome::NotApprover)
+                .is_none()
+        );
+        assert_eq!(rx.try_recv().unwrap(), PressOutcome::NotApprover);
+        assert!(cards.take_redraw("r1").is_none());
+
+        let mut rx = forwarded(&mut cards, "r1", "p2");
+        assert!(cards.answer("p2", "r1", PressOutcome::Accepted).is_none());
+        assert_eq!(rx.try_recv().unwrap(), PressOutcome::Accepted);
+        assert!(cards.take_redraw("r1").is_some());
+        assert!(cards.take_redraw("r1").is_none());
+        assert!(matches!(cards.start("r1", "p3"), PressStart::Closed));
+        assert!(cards.request_closed("r1").is_none(), "closed already");
+    }
+
+    /// The gate's word that a request closed closes a card nobody is
+    /// pressing, once. With a press waiting, that press's answer settles
+    /// the card instead. A card this adapter did not post is not open.
+    #[test]
+    fn a_closed_request_closes_its_card_unless_a_press_is_waiting() {
+        let mut cards = Cards::default();
+        cards.posted("r1", "D1", "1.1", "body");
+        assert!(cards.request_closed("r1").is_some());
+        assert!(cards.request_closed("r1").is_none());
+
+        cards.posted("r2", "D1", "1.2", "body");
+        let _rx = forwarded(&mut cards, "r2", "p1");
+        assert!(cards.request_closed("r2").is_none());
+        assert!(cards.answer("p1", "r2", PressOutcome::Closed).is_none());
+        assert!(cards.take_redraw("r2").is_some());
+
+        // An answer whose press stopped waiting is redrawn by the caller.
+        cards.posted("r3", "D1", "1.3", "body");
+        drop(forwarded(&mut cards, "r3", "p2"));
+        cards.forget("p2");
+        assert!(cards.answer("p2", "r3", PressOutcome::Accepted).is_some());
+
+        assert!(matches!(cards.start("unknown", "p9"), PressStart::Closed));
+    }
+
+    #[test]
+    fn the_presser_is_told_what_became_of_the_press() {
+        assert_eq!(press_reply(Some(PressOutcome::Accepted), true), "Approved");
+        assert_eq!(press_reply(Some(PressOutcome::Accepted), false), "Denied");
+        assert_eq!(
+            press_reply(Some(PressOutcome::NotApprover), true),
+            "You are not an approver for this request."
+        );
+        assert_eq!(
+            press_reply(Some(PressOutcome::Closed), true),
+            "This request is no longer open."
+        );
+        assert_eq!(
+            press_reply(None, true),
+            "The gateway did not answer. The request is still open."
+        );
+    }
+
+    /// The gateway's answer to a press, and the gate's word that a
+    /// request closed, parse from their frames.
+    #[test]
+    fn a_decision_result_parses_with_or_without_a_press() {
+        use wirken_ipc::wirken_capnp::{approval_decision_result::Outcome, frame};
+        for (press, outcome, parsed) in [
+            ("p1", Outcome::NotApprover, PressOutcome::NotApprover),
+            ("", Outcome::Closed, PressOutcome::Closed),
+        ] {
+            let mut msg = capnp::message::Builder::new_default();
+            {
+                let mut r = msg
+                    .init_root::<frame::Builder<'_>>()
+                    .init_approval_decision_result();
+                r.set_press_id(press);
+                r.set_request_id("r1");
+                r.set_outcome(outcome);
+            }
+            let reader = super::serialize_and_read(&msg);
+            let fields = crate::convert::parse_decision_result(&reader).unwrap();
+            assert_eq!(
+                (
+                    fields.press_id.as_str(),
+                    fields.request_id.as_str(),
+                    fields.outcome
+                ),
+                (press, "r1", parsed)
+            );
+        }
+    }
 }

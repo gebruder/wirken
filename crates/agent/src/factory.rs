@@ -97,6 +97,22 @@ pub(crate) fn channel_from_session_id(session_id: &str) -> Option<&str> {
 /// level: `{parent}#sub-N#sub-M` gives `{parent}`. Any other id is its
 /// own root. A surface that reaches its client by the session the
 /// client's turn runs on finds a sub-agent's request by this.
+/// The conversation of `channel` a session id built by
+/// [`session_id_for`] names, for the session or the root session a
+/// sub-agent's descends from. `None` for a session of another channel
+/// or one that does not parse, and for one whose conversation would not
+/// build the same id back.
+pub fn conversation_from_session_id(session_id: &str, channel: &str) -> Option<String> {
+    let root = root_session_id(session_id);
+    let mut parts = root.splitn(3, '/');
+    let (agent, session_channel, encoded) = (parts.next()?, parts.next()?, parts.next()?);
+    if session_channel != channel || encoded.is_empty() {
+        return None;
+    }
+    let conversation = encoded.replace("%23sub-", SUBAGENT_SESSION_MARKER);
+    (session_id_for(agent, channel, &conversation) == root).then_some(conversation)
+}
+
 pub fn root_session_id(session_id: &str) -> &str {
     session_id
         .split_once(SUBAGENT_SESSION_MARKER)
@@ -384,6 +400,7 @@ pub struct AgentFactory {
     /// configured; the factory falls back to `approval_gate`.
     signal_approval_gate: std::sync::RwLock<Option<Arc<dyn crate::approval_gate::ApprovalGate>>>,
     discord_approval_gate: std::sync::RwLock<Option<Arc<dyn crate::approval_gate::ApprovalGate>>>,
+    slack_approval_gate: std::sync::RwLock<Option<Arc<dyn crate::approval_gate::ApprovalGate>>>,
     /// Channel-specific approval gate for webchat sessions
     /// (`{agent}/webchat/{conv}` session-id format). Installed by
     /// the `wirken webchat` command when serving locally; webchat
@@ -542,6 +559,7 @@ impl AgentFactory {
             telegram_approval_gate: std::sync::RwLock::new(None),
             signal_approval_gate: std::sync::RwLock::new(None),
             discord_approval_gate: std::sync::RwLock::new(None),
+            slack_approval_gate: std::sync::RwLock::new(None),
             sse_approval_gate: std::sync::RwLock::new(None),
             terminal_approval_gate: std::sync::RwLock::new(None),
             budget_wiring: std::sync::RwLock::new(None),
@@ -584,6 +602,11 @@ impl AgentFactory {
         *self.discord_approval_gate.write().unwrap() = Some(gate);
     }
 
+    /// Install the gate for sessions on channel `"slack"`.
+    pub fn attach_slack_approval_gate(&self, gate: Arc<dyn crate::approval_gate::ApprovalGate>) {
+        *self.slack_approval_gate.write().unwrap() = Some(gate);
+    }
+
     /// Install the SSE webchat approval gate. Sessions whose id
     /// parses with channel `"webchat"` route through this gate.
     /// Installed by the `wirken webchat` command when constructing
@@ -623,6 +646,11 @@ impl AgentFactory {
             }
             Some("discord") => {
                 if let Some(g) = self.discord_approval_gate.read().unwrap().clone() {
+                    return Some(g);
+                }
+            }
+            Some("slack") => {
+                if let Some(g) = self.slack_approval_gate.read().unwrap().clone() {
                     return Some(g);
                 }
             }

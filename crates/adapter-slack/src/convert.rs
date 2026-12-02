@@ -314,6 +314,9 @@ fn parse_slack_ts(ts: &str) -> i64 {
 /// verify directly (layering: adapters do not depend on gateway
 /// state); unauthorized presses are silently dropped on the
 /// gateway side, matching the Telegram and Discord adapters.
+///
+/// `press_id` asks the gateway to answer this press with an
+/// `ApprovalDecisionResult` carrying it.
 pub fn build_approval_decision(
     builder: &mut capnp::message::Builder<capnp::message::HeapAllocator>,
     request_id: &str,
@@ -321,6 +324,7 @@ pub fn build_approval_decision(
     user_id: &str,
     user_display: &str,
     conversation_id: &str,
+    press_id: &str,
 ) {
     let frame_builder = builder.init_root::<frame::Builder<'_>>();
     let mut decision = frame_builder.init_approval_decision();
@@ -328,6 +332,7 @@ pub fn build_approval_decision(
     decision.set_actor_user_id(user_id);
     decision.set_actor_display(user_display);
     decision.set_conversation_id(conversation_id);
+    decision.set_press_id(press_id);
     let mut kind = decision.init_decision();
     if is_allow {
         kind.set_allow(());
@@ -523,4 +528,43 @@ mod ts_tests {
     fn parse_empty() {
         assert_eq!(parse_slack_ts(""), 0);
     }
+}
+
+/// What the gateway made of a press, or of a request: an
+/// `ApprovalDecisionResult` frame's fields. An empty `press_id` is the
+/// gate saying the request is no longer open, however it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionResultFields {
+    pub press_id: String,
+    pub request_id: String,
+    pub outcome: crate::adapter::PressOutcome,
+}
+
+/// Parse an `ApprovalDecisionResult` frame.
+pub fn parse_decision_result(
+    msg: &capnp::message::Reader<capnp::serialize::OwnedSegments>,
+) -> Result<DecisionResultFields, capnp::Error> {
+    use wirken_ipc::wirken_capnp::approval_decision_result::Outcome;
+    let frame_reader = msg.get_root::<frame::Reader<'_>>()?;
+    let frame::ApprovalDecisionResult(r) = frame_reader.which()? else {
+        return Err(capnp::Error::failed(
+            "expected ApprovalDecisionResult frame".to_string(),
+        ));
+    };
+    let r = r?;
+    let text = |t: capnp::text::Reader<'_>| {
+        t.to_string()
+            .map_err(|e| capnp::Error::failed(format!("not utf8: {e}")))
+    };
+    let outcome = match r.get_outcome()? {
+        Outcome::Accepted => crate::adapter::PressOutcome::Accepted,
+        Outcome::NotApprover => crate::adapter::PressOutcome::NotApprover,
+        Outcome::Misplaced => crate::adapter::PressOutcome::Misplaced,
+        Outcome::Closed => crate::adapter::PressOutcome::Closed,
+    };
+    Ok(DecisionResultFields {
+        press_id: text(r.get_press_id()?)?,
+        request_id: text(r.get_request_id()?)?,
+        outcome,
+    })
 }

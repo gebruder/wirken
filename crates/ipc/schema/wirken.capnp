@@ -399,7 +399,11 @@ struct ApprovalDecision {
 
 struct ApprovalDecisionResult {
   # Gateway -> adapter. The answer to an `ApprovalDecision` that
-  # carried a `pressId`, sent after any row the decision wrote.
+  # carried a `pressId`, sent after any row the decision wrote. A gate
+  # whose card can close also sends one with an empty `pressId` and the
+  # outcome `closed` when the request ends, however it ended, so a
+  # card nobody pressed stops offering its buttons; the Slack gate
+  # does. An adapter that does not read it is unaffected.
   pressId @0 :Text;
   requestId @1 :Text;
   outcome @2 :Outcome;

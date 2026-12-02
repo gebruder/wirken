@@ -12,6 +12,11 @@ tagged.
 
 ### Operator notes
 
+- Approvals on a Slack session now post a card in Slack. Its buttons reach
+  the adapter only with **Interactivity** turned on in the Slack app
+  (**Interactivity & Shortcuts**, no Request URL under Socket Mode); without
+  it, answer from `wirken permissions pending` as before
+  ([channels.md](docs/channels.md#slack)).
 - Hetzner refuses a token made for its inference experiment. A `hetzner`
   configuration needs an Inference Token from Hetzner Console:
   `wirken credentials rotate hetzner-api-key`. Its base URL moves to
@@ -29,6 +34,23 @@ tagged.
 
 ### Added
 
+- Approvals on a Slack session post a Block Kit card with Approve and Deny
+  buttons in the chat `wirken approvers set-chat slack` names or, with none
+  set, the conversation the request came from; only a member added with
+  `wirken approvers add slack` decides. The card names the tool, the action
+  key, the arguments, and for an `exec` where it runs and any credential it
+  carries; posted in another conversation than the request's, it leaves out
+  the requester's message and the model's text. `wirken permissions pending`
+  answers the same request and the first answer wins; either way the card's
+  buttons give way to a line saying who decided, or that the request is no
+  longer open
+  (`a_slack_approval_records_the_presser_and_the_channel`,
+  `with_no_slack_approval_chat_the_card_goes_to_the_requesting_conversation`,
+  `a_slack_press_by_a_non_approver_is_refused`,
+  `a_cli_answer_closes_the_slack_card_and_is_recorded_as_the_cli`,
+  `the_card_is_the_body_and_two_buttons`,
+  `a_long_card_is_split_into_sections_slack_takes`,
+  `only_an_accepted_or_closed_answer_closes_a_card`).
 - Hetzner calls are priced at Hetzner's published EUR prices, excluding VAT,
   for GLM 5.3, GLM 5.3 Flash and Kolibri 1, under each name the API takes
   (`hetzner_models_are_priced_in_eur`). A price table row can be in a currency
