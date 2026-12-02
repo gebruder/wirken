@@ -100,34 +100,9 @@ pub struct RefreshService {
     pins: HashMap<String, BTreeSet<ServerPin>>,
     /// Credentials changed in the vault, for the proxy's watch.
     changes: tokio::sync::broadcast::Sender<WatchNotice>,
-    /// Connections the gateway made to this socket on the confined MCP
-    /// proxy's behalf, not yet accepted. Such a connection's peer is the
-    /// gateway, which made it, not the proxy.
-    on_behalf: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RefreshService {
-    /// Take one of the connections made on the proxy's behalf.
-    fn take_on_behalf(&self) -> bool {
-        let mut n = self.on_behalf.load(Ordering::Acquire);
-        while n > 0 {
-            match self
-                .on_behalf
-                .compare_exchange(n, n - 1, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return true,
-                Err(now) => n = now,
-            }
-        }
-        false
-    }
-
-    /// Counted once for each connection the gateway makes to the refresh
-    /// socket for the confined MCP proxy, whose connects it answers.
-    pub fn on_behalf_of_proxy(&self) -> Arc<std::sync::atomic::AtomicUsize> {
-        self.on_behalf.clone()
-    }
-
     pub fn new(
         store: Option<Arc<std::sync::Mutex<CredentialStore>>>,
         handed: BTreeSet<String>,
@@ -148,7 +123,6 @@ impl RefreshService {
             locks: Default::default(),
             pins: HashMap::new(),
             changes: tokio::sync::broadcast::channel(64).0,
-            on_behalf: Arc::default(),
         }
     }
 
@@ -298,9 +272,7 @@ impl RefreshService {
             return Err("the MCP proxy is not running".to_string());
         }
         // Windows named pipes report no peer pid; the token admits.
-        let peer_pid = peer.and_then(|p| u32::try_from(p).ok());
-        let for_proxy = peer_pid == Some(std::process::id()) && self.take_on_behalf();
-        if cfg!(unix) && peer_pid != Some(expected) && !for_proxy {
+        if cfg!(unix) && peer.and_then(|p| u32::try_from(p).ok()) != Some(expected) {
             return Err(format!("the peer {peer:?} is not the MCP proxy"));
         }
         let request: RefreshRequest = serde_json::from_str(line.trim_end())
@@ -746,35 +718,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("is not the MCP proxy"), "{err}");
-    }
-
-    /// A connection whose peer is the gateway itself, as one the gateway
-    /// connects for the confined proxy is, is admitted once for each the
-    /// gateway counted, and refused otherwise.
-    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
-    #[tokio::test]
-    async fn a_connection_made_for_the_proxy_is_admitted_once_for_each_counted() {
-        // This process plays the gateway; the proxy is another.
-        let gateway = gateway("t0k3n", std::process::id() + 1);
-        let me = Some(std::process::id() as i32);
-        let watch = r#"{"token":"t0k3n","credential":"","kind":"watch"}"#;
-        let refused = gateway.service.admit(me, watch).unwrap_err();
-        assert!(refused.contains("is not the MCP proxy"), "{refused}");
-        gateway
-            .service
-            .on_behalf_of_proxy()
-            .fetch_add(1, Ordering::AcqRel);
-        assert!(gateway.service.admit(me, watch).is_ok());
-        let again = gateway.service.admit(me, watch).unwrap_err();
-        assert!(again.contains("is not the MCP proxy"), "{again}");
-        // Counted connections are the gateway's own: another peer is not
-        // admitted by them.
-        gateway
-            .service
-            .on_behalf_of_proxy()
-            .fetch_add(1, Ordering::AcqRel);
-        let other = Some(std::process::id() as i32 + 2);
-        assert!(gateway.service.admit(other, watch).is_err());
     }
 
     /// The proxy's watch is held while the gateway lives and ends when

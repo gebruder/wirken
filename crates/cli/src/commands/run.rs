@@ -1863,10 +1863,6 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 None
             }
         };
-    #[cfg(target_os = "linux")]
-    let on_behalf = mcp_refresh_service
-        .as_ref()
-        .map(|service| service.on_behalf_of_proxy());
     let mut mcp_proxy_handle = {
         let exe = exe.clone();
         let data_dir = cfg.data_dir.clone();
@@ -1882,46 +1878,14 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 &socket,
                 &refresh_socket,
             );
-            // The proxy's connects are answered here: the refresh
-            // socket, and the container runtime's when a server runs in a
-            // container, are the Unix ones it reaches. A refresh-socket
-            // connection made for it is counted, since its peer is the
-            // gateway.
+            // On Linux the proxy is started by a supervising process of
+            // its own, which confines it and answers its connects, and
+            // outlives this one so a proxy whose gateway was killed can
+            // still remove its containers. Its pid is the one the
+            // refresh socket admits: it makes the proxy's connections.
             #[cfg(target_os = "linux")]
-            let supervision = {
-                let refresh = super::child_confine::mcp_proxy_sockets(&data_dir, &refresh_socket)
-                    .into_iter()
-                    .next();
-                let counted = on_behalf.clone();
-                let admitted = Arc::new(move |path: &std::path::Path| {
-                    if refresh.as_deref() == Some(path)
-                        && let Some(counted) = &counted
-                    {
-                        counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    }
-                });
-                match super::child_confine::confine(
-                    &mut cmd,
-                    &super::child_confine::mcp_proxy_rules(&data_dir, &exe),
-                    super::child_confine::mcp_proxy_sockets(&data_dir, &refresh_socket),
-                    admitted,
-                ) {
-                    Ok(supervision) => Some(supervision),
-                    Err(e) => {
-                        tracing::warn!("the MCP proxy runs without its Landlock rules: {e}");
-                        None
-                    }
-                }
-            };
-            #[allow(unused_mut)]
-            let mut result = adapter_handoff::spawn_with_handoff(&mut cmd, proxy_handoff);
-            #[cfg(target_os = "linux")]
-            if let (Some(supervision), Ok(child)) = (supervision, result.as_mut())
-                && let Err(e) = supervision.start()
-            {
-                let _ = child.start_kill();
-                result = Err(std::io::Error::other(e));
-            }
+            cmd.arg("--supervise");
+            let result = adapter_handoff::spawn_with_handoff(&mut cmd, proxy_handoff);
             match result {
                 Ok(mut child) => {
                     pid.store(

@@ -62,7 +62,12 @@ enum Commands {
 
     /// Run the MCP proxy (called by wirken)
     #[command(name = "mcp-proxy", hide = true)]
-    McpProxy,
+    McpProxy {
+        /// Start the proxy confined as this process's child and answer
+        /// its connects, outliving the gateway until the proxy is gone.
+        #[arg(long, hide = true)]
+        supervise: bool,
+    },
 
     /// Run the sandbox egress proxy inside a sidecar container
     /// (called by wirken). Holds no policy: every decision comes
@@ -2221,7 +2226,13 @@ async fn main() -> Result<()> {
             commands::run::run(port, over).await
         }
         Commands::Adapter { channel } => commands::adapter::run(&channel).await,
-        Commands::McpProxy => commands::mcp_proxy::run().await,
+        Commands::McpProxy { supervise } => {
+            if supervise {
+                commands::mcp_proxy::supervise().await
+            } else {
+                commands::mcp_proxy::run().await
+            }
+        }
         Commands::EgressSidecar {
             socket,
             listen,

@@ -357,9 +357,12 @@ What each control leaves outside it, stated once. Other pages link here.
   directory is readable to it or to the servers it starts
   (`an_off_server_reads_no_vault_or_key_file_under_a_home_data_dir`). Landlock below ABI 9
   does not hold a connect to a Unix socket, so each `connect` either makes
-  goes to the gateway as a seccomp notification
-  (`ConnectPolicy::Admit`, `crates/sandbox/src/confine.rs`). The gateway
-  takes a copy of the process's socket and reads its family from it, not
+  goes as a seccomp notification to the process that started it
+  (`ConnectPolicy::Admit`, `crates/sandbox/src/confine.rs`): the gateway for
+  an adapter, and for the MCP proxy a supervising process of its own
+  (`wirken mcp-proxy --supervise`), which the gateway starts and which
+  outlives a killed gateway, so the proxy can still reach the container
+  runtime to remove its containers. That process takes a copy of the process's socket and reads its family from it, not
   from the address: an IPv4 or IPv6 socket it connects to the address
   named, so both reach the network; a Unix one it connects only to an
   admitted path, compared resolved, and refuses every other, an abstract
@@ -372,8 +375,8 @@ What each control leaves outside it, stated once. Other pages link here.
   (`adapters_and_the_mcp_proxy_reach_no_host_socket`). The socket connected
   is the one checked, so swapping the descriptor or rewriting the address
   after the check gains nothing. A connection made this way has the
-  gateway as its peer, which the refresh socket admits once for each it
-  made for the proxy.
+  process that made it as its peer: the refresh socket admits the
+  supervising process's pid, the one the gateway started.
 - The container runtime's socket is a way to the vault: a container started
   through it can mount the data directory and read every file in it,
   whatever Landlock holds the MCP proxy to. The proxy is admitted to that
