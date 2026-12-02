@@ -352,19 +352,31 @@ pub struct ConnectSupervisor {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Where a [`ConnectSupervisor`] connects for the child.
+#[derive(Debug, Clone)]
+pub struct ConnectTargets {
+    /// Where every connect goes, unless it names one of `direct`.
+    pub sidecar: std::net::SocketAddrV4,
+    /// Addresses a connect may name to be connected there itself. The
+    /// child's address is read for this choice alone: whatever it
+    /// writes there after the read, it gets one of these or the
+    /// sidecar, all of which the parent allows.
+    pub direct: Vec<std::net::SocketAddrV4>,
+}
+
 impl ConnectSupervisor {
-    /// Serve `notify`. Each socket connected is named to `connected`
-    /// by its local address before the child is given it, so whoever
-    /// accepts at `target` can tell its connections from others.
+    /// Serve `notify`. Each socket connected to the sidecar is named to
+    /// `connected` by its local address before the child is given it,
+    /// so whoever accepts there can tell its connections from others.
     pub fn start(
         notify: OwnedFd,
-        target: std::net::SocketAddrV4,
+        targets: ConnectTargets,
         connected: std::sync::Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::spawn(move || {
-            supervise(&notify, target, connected.as_ref(), &stopping);
+            supervise(&notify, &targets, connected.as_ref(), &stopping);
         });
         Self {
             stop,
@@ -384,7 +396,7 @@ impl Drop for ConnectSupervisor {
 
 fn supervise(
     notify: &OwnedFd,
-    target: std::net::SocketAddrV4,
+    targets: &ConnectTargets,
     connected: &(dyn Fn(std::net::SocketAddr) + Send + Sync),
     stop: &std::sync::atomic::AtomicBool,
 ) {
@@ -411,7 +423,21 @@ fn supervise(
             continue;
         }
         let error = if notif.data.nr == libc::SYS_connect as i32 {
-            match replace_connect(fd, &notif, target, connected) {
+            let named = if targets.direct.is_empty() {
+                None
+            } else {
+                dialled(&notif)
+            };
+            let (target, sidecar) = match named {
+                Some(addr) if targets.direct.contains(&addr) => (addr, false),
+                _ => (targets.sidecar, true),
+            };
+            let tell = |local: std::net::SocketAddr| {
+                if sidecar {
+                    connected(local);
+                }
+            };
+            match replace_connect(fd, &notif, target, &tell) {
                 Ok(()) => 0,
                 Err(e) => -e.raw_os_error().unwrap_or(libc::ECONNREFUSED),
             }
@@ -437,7 +463,7 @@ fn replace_connect(
     notify: RawFd,
     notif: &libc::seccomp_notif,
     target: std::net::SocketAddrV4,
-    connected: &(dyn Fn(std::net::SocketAddr) + Send + Sync),
+    connected: &dyn Fn(std::net::SocketAddr),
 ) -> std::io::Result<()> {
     let child_fd = notif.data.args[0] as i32;
     let nonblocking = descriptor_flags(notif.pid, child_fd)? & libc::O_NONBLOCK as u32 != 0;
@@ -516,6 +542,44 @@ fn replace_connect(
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The IPv4 address a `connect` names, read from the child's memory;
+/// an IPv4-mapped IPv6 address is taken as its IPv4 one. `None` for
+/// anything else or a read that fails.
+fn dialled(notif: &libc::seccomp_notif) -> Option<std::net::SocketAddrV4> {
+    let mut buf = [0u8; 28];
+    let len = usize::try_from(notif.data.args[2]).ok()?.min(buf.len());
+    let local = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: len,
+    };
+    let remote = libc::iovec {
+        iov_base: notif.data.args[1] as *mut libc::c_void,
+        iov_len: len,
+    };
+    // SAFETY: reads `len` bytes of the child's memory into `buf`.
+    let read =
+        unsafe { libc::process_vm_readv(notif.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    if read < 8 {
+        return None;
+    }
+    let family = u16::from_ne_bytes([buf[0], buf[1]]) as i32;
+    let port = u16::from_be_bytes([buf[2], buf[3]]);
+    match family {
+        libc::AF_INET => Some(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]),
+            port,
+        )),
+        libc::AF_INET6 if read >= 24 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[8..24]);
+            std::net::Ipv6Addr::from(octets)
+                .to_ipv4_mapped()
+                .map(|v4| std::net::SocketAddrV4::new(v4, port))
+        }
+        _ => None,
+    }
 }
 
 /// The status flags of descriptor `fd` of task `pid`, from its
@@ -953,7 +1017,10 @@ mod tests {
         let seen = ours.clone();
         let _supervisor = ConnectSupervisor::start(
             notify,
-            target,
+            ConnectTargets {
+                sidecar: target,
+                direct: Vec::new(),
+            },
             std::sync::Arc::new(move |a| seen.lock().unwrap().push(a)),
         );
         let served = std::thread::spawn(move || {

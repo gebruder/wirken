@@ -20,7 +20,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use wirken_sandbox::confine::{ConnectSupervisor, Network, NotifyChannel, Prepared, Rules};
+use wirken_sandbox::confine::{
+    ConnectSupervisor, ConnectTargets, Network, NotifyChannel, Prepared, Rules,
+};
 
 /// The address the proxy variables name. Every connect is answered by
 /// the gateway, so it is a name, not where the bytes go.
@@ -200,8 +202,14 @@ impl EgressHold {
     }
 
     /// Serve the sidecar, wait until it has told the broker it is up,
-    /// and answer the command's connects from `notify`.
-    pub async fn serve(&mut self, notify: std::os::fd::OwnedFd) -> Result<(), String> {
+    /// and answer the command's connects from `notify`: one naming an
+    /// address in `direct` is connected there, every other to the
+    /// sidecar.
+    pub async fn serve(
+        &mut self,
+        notify: std::os::fd::OwnedFd,
+        direct: Vec<std::net::SocketAddrV4>,
+    ) -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("the exec's sidecar listener: {e}"))?;
@@ -235,7 +243,14 @@ impl EgressHold {
                 set.insert(local);
             }
         });
-        self.supervisor = Some(ConnectSupervisor::start(notify, target, connected));
+        self.supervisor = Some(ConnectSupervisor::start(
+            notify,
+            ConnectTargets {
+                sidecar: target,
+                direct,
+            },
+            connected,
+        ));
         Ok(())
     }
 }

@@ -1236,7 +1236,7 @@ impl ToolRegistry {
             && let Some(notify) = held.take_notify()
         {
             let notify = notify.map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
-            hold.serve(notify)
+            hold.serve(notify, Vec::new())
                 .await
                 .map_err(|e| AgentError::Sandbox(format!("exec refused: {e}")))?;
         }
