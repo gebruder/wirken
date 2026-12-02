@@ -211,7 +211,7 @@ and `complete: false`.
 | `shape_not_spoken` | None of the token's upstreams takes the request's shape. | 400 |
 | `model_not_allowed` | The model is not on the token's list. | 403 |
 | `provider_tool` | The request asks the provider to act for the client: a tool the provider runs, a tool type not known to run on the client, `mcp_servers`, `web_search_options` or `plugins` ([what is forwarded](#what-is-forwarded)). | 403 |
-| `budget_exceeded` | A ceiling is reached, the ledger cannot be read, or the token has a spend ceiling and the model has no price. | 429 |
+| `budget_exceeded` | A ceiling is reached, the ledger cannot be read, or the token has a spend ceiling and the model has no price, or one in a currency with no USD rate set. | 429 |
 | `leak_refused` | The body carries a stored secret. | 400 |
 | `credential_refused` | The upstream's key is gone, or may not be sent to it. | 502 |
 | `archive_failed` | The request body could not be archived. | 502 |
@@ -230,7 +230,9 @@ The model list is checked against the `model` in the request body.
 
 A call ceiling counts forwarded calls. A spend ceiling counts what each call
 cost at the pricing table's rates ([cost-monitoring.md](cost-monitoring.md)),
-kept in `budget.db` under `proxy-token:<token id>`. A model the table has no price for
+kept in `budget.db` under `proxy-token:<token id>`. A model the table has no price for,
+or prices in a currency with no USD rate in `budget.json`
+([cost-monitoring.md](cost-monitoring.md#prices-in-another-currency)),
 cannot be counted, so a token with a spend ceiling is refused such a call; a
 token for a local model takes a call ceiling. Both are fixed windows. A
 ceiling is checked before a call and charged after it, so calls in flight at

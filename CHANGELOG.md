@@ -10,8 +10,30 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- Under a budget with a USD ceiling, in alert or block mode, a model call to
+  a provider with a price list (`openai`, `anthropic`, `gemini`, `bedrock`,
+  `hetzner`) is refused when its model has no price entry, or has one in a
+  currency with no USD rate set; it used to run uncounted. A Lyrik run on a
+  key with `run_ceiling_usd` set is refused on the same terms. An agent on
+  Hetzner under a USD ceiling needs `usd_per_unit.EUR` in `budget.json`
+  ([cost-monitoring.md](docs/cost-monitoring.md#prices-in-another-currency)).
+
 ### Added
 
+- Hetzner calls are priced at Hetzner's published EUR prices, excluding VAT,
+  for GLM 5.3, GLM 5.3 Flash and Kolibri 1, under each name the API takes
+  (`hetzner_models_are_priced_in_eur`). A price table row can be in a currency
+  other than USD (`a_row_keeps_to_the_keys_of_its_currency`). Its cost is
+  recorded as `billed` on `llm_response` and `proxy_response`, in micros of
+  that currency, and converted to USD for the cost fields, budgets and proxy
+  token ceilings at the rate `usd_per_unit` in `budget.json` sets, which
+  `billed` records; with no rate it has no USD cost
+  (`a_row_in_another_currency_is_billed_in_it_and_converted_at_the_rate`,
+  `a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling`,
+  `usd_rates_are_read_in_micros_and_bad_ones_refused`,
+  `a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it`).
 - Lyrik's default `base_url` for `hetzner` is
   `https://inference.hetzner.com/v1` (`provider_default_hetzner`).
 

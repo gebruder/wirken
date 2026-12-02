@@ -2298,6 +2298,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     // operator must not be able to typo a block ceiling into silence.
     let budget_config = wirken_gateway::budget::load_budget_config(&cfg.budget_config_path())
         .context("load budget.json")?;
+    // The rates a cost in another currency is counted at, for every
+    // call this process prices, a budget's or not.
+    wirken_audit::pricing::set_usd_rates(budget_config.usd_rates());
     match wirken_gateway::budget::BudgetStore::open(&cfg.budget_db_path()) {
         Ok(store) => {
             factory.attach_budget(Arc::new(std::sync::Mutex::new(store)), budget_config);

@@ -1172,6 +1172,7 @@ mod session {
                     step: None,
                     reported: None,
                     estimated_cost_usd_micros: None,
+                    billed: None,
                 },
             ),
             (
@@ -1565,6 +1566,7 @@ mod session {
                 step: None,
                 reported: None,
                 estimated_cost_usd_micros: None,
+                billed: None,
             },
         )
         .unwrap();
@@ -1638,6 +1640,7 @@ mod session {
                 step: None,
                 reported: None,
                 estimated_cost_usd_micros: None,
+                billed: None,
             },
         )
         .unwrap();
@@ -1706,6 +1709,7 @@ mod session {
             step: None,
             reported: None,
             estimated_cost_usd_micros: None,
+            billed: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(
@@ -1763,6 +1767,7 @@ mod session {
                 step: None,
                 reported: None,
                 estimated_cost_usd_micros: None,
+                billed: None,
             },
         )
         .unwrap();
@@ -1798,6 +1803,7 @@ mod session {
             step: None,
             reported: None,
             estimated_cost_usd_micros: None,
+            billed: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert!(
@@ -3759,6 +3765,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             step: None,
             reported: None,
             estimated_cost_usd_micros: None,
+            billed: None,
         },
         SessionEvent::BudgetExceeded {
             agent_id: String::new(),
@@ -4268,6 +4275,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             total_cost_usd_micros: None,
+            billed: None,
             response_sha256: HashHex(String::new()),
             response_bytes: 0,
             complete: false,

@@ -68,6 +68,12 @@ fn seal_session(log: &Arc<wirken_audit::SqliteSessionLog>, session_id: &str) {
 
 pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     let cfg = config();
+    // The rates a cost in another currency is recorded at. `ask` runs
+    // no budget; a budget.json that does not load leaves the cost in
+    // the provider's currency only, as `wirken run` would refuse it.
+    if let Ok(budget) = wirken_gateway::budget::load_budget_config(&cfg.budget_config_path()) {
+        wirken_audit::pricing::set_usd_rates(budget.usd_rates());
+    }
 
     // Try to load agent config from the multi-agent store first
     let agent_config_path = cfg.agent_config_db_path();

@@ -9553,6 +9553,7 @@ mod tests {
                     step: None,
                     reported: None,
                     estimated_cost_usd_micros: None,
+                    billed: None,
                 },
             ),
             (
@@ -14042,6 +14043,7 @@ mod tests {
                     step: None,
                     reported: None,
                     estimated_cost_usd_micros: None,
+                    billed: None,
                 },
             ]
         };

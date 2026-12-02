@@ -22,7 +22,7 @@ Fields on each `llm_response` row (`crates/audit/src/session_log.rs:857-904`):
 | `total_cost_usd_micros` | `input_cost_usd_micros + output_cost_usd_micros`, computed once at emit time. |
 | `estimated_cost_usd_micros` | On a plan call only, where the pricing table has the model: what the call's tokens would have cost at the table's API rates. An estimate. Nothing was billed, and the three cost fields stay null. |
 
-Prefer `total_cost_usd_micros` over summing the two operands yourself. It is computed once from the same pricing table, so a query that reads it does no arithmetic and cannot double-round. The three cost fields are absent when the (provider, model) pair is missing from the pricing table; `total_cost_usd_micros` is absent exactly when either operand is absent, so summing input and output would only ever match the total or propagate a null. A call whose model is not in the pricing table records tokens and latency but no cost, so it is invisible to spend queries; the gateway logs a warning at emit time so a stale binary against a new model is visible.
+Prefer `total_cost_usd_micros` over summing the two operands yourself. It is computed once from the same pricing table, so a query that reads it does no arithmetic and cannot double-round. The three cost fields are absent when the (provider, model) pair is missing from the pricing table, or is priced in a currency with no USD rate set ([below](#prices-in-another-currency)); `total_cost_usd_micros` is absent exactly when either operand is absent, so summing input and output would only ever match the total or propagate a null. A call whose model is not in the pricing table records tokens and latency but no cost, so it is invisible to spend queries; the gateway logs a warning at emit time so a stale binary against a new model is visible.
 
 Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a specific agent or a specific credential. The pricing table is `crates/audit/src/pricing.toml`, compiled into the binary at build time; cost reflects that table's rates, not an invoice.
 
@@ -182,7 +182,7 @@ Spend is read from `total_cost_usd_micros` (the same precomputed field the meter
 
 ### Configuration
 
-Budgets live in `budget.json` in the data directory: a global `default` applied to every agent, plus per-agent overrides keyed by agent id.
+Budgets live in `budget.json` in the data directory: a global `default` applied to every agent, plus per-agent overrides keyed by agent id, and the USD rates of [other currencies](#prices-in-another-currency).
 
 ```json
 {
@@ -203,7 +203,26 @@ In block mode, a ledger error (the spend ledger cannot be read) fails closed: th
 
 At gateway start the posture is the same. If `budget.db` cannot be opened while any block-mode budget is configured, the gateway refuses to start, so a wedged ledger file cannot silently convert block into off. If only alert-mode budgets are configured, startup continues but emits a `budget.control_offline` audit event (on the audit chain, so a SIEM or dashboard sees the control is down), not just a stderr warning. A present-but-malformed `budget.json` is a hard startup error for the same reason.
 
-A call whose (provider, model) pair is absent from the pricing table records no cost, so it does not advance the USD ledger. The USD ceiling is blind to it: a USD block plus a costless provider is no protection. Set `ceiling_model_seconds` for such an agent; that ceiling does not depend on a price. The first uncosted call in a session whose budget sets a USD ceiling logs a warning that the USD ceiling is pass-through for that provider, and says whether a model-time ceiling still applies or names the key to set. Keep the pricing table current for the models you meter in USD.
+A provider with a price list in the pricing table never runs uncounted against a USD ceiling. Under a budget that sets one, in alert or block mode, a model call whose model the table does not list, or whose price is in a currency with no USD rate set, is refused before its request row. The refusal writes a `budget_exceeded` row with action `blocked` and the window's spend, and returns an error that names the budget and why the call could not be counted. A budget that sets only `ceiling_model_seconds` does not refuse it.
+
+A provider with no price list (`ollama`, `custom`, `tinfoil`, `infomaniak`, Privatemode) records no cost, so its calls do not advance the USD ledger. The USD ceiling is blind to them: a USD block plus a costless provider is no protection. Set `ceiling_model_seconds` for such an agent; that ceiling does not depend on a price. The first uncosted call in a session whose budget sets a USD ceiling logs a warning that the USD ceiling is pass-through for that provider, and says whether a model-time ceiling still applies or names the key to set. An agent on `custom` pointed at a priced provider's endpoint is costless in this sense.
+
+### Prices in another currency
+
+A provider that publishes its prices in another currency is listed in it: Hetzner in EUR, excluding VAT. Its calls are priced in that currency and converted to USD, the unit of every cost field and ceiling, at the rate the operator sets in `budget.json`:
+
+```json
+{
+    "usd_per_unit": { "EUR": 1.08 },
+    "default": { "mode": "alert", "ceiling_usd_micros": 5000000, "window": "day" }
+}
+```
+
+`usd_per_unit` maps an ISO 4217 code to the USD one unit of it buys, kept to the nearest millionth. Wirken does not look rates up: the operator sets one and changes it, and `wirken run` reads it at start. The rate is read by every call the process prices, a budget's or not, and by the [inference proxy](inference-proxy.md)'s token ceilings. `wirken ask` reads it too.
+
+An `llm_response` or `proxy_response` row priced in another currency carries `billed`: `currency`, `input_micros`, `output_micros` and `total_micros` in micros of that currency, and `usd_micros_per_unit`, the rate its `*_cost_usd_micros` fields were converted at. With no rate set, `billed` carries the cost without `usd_micros_per_unit` and the USD fields are absent, so the metering queries above do not count the call; under a USD ceiling it is refused, as above. A row's cost is what the call cost before the provider's own rounding: Hetzner rounds each invoice line up to EUR 0.01 a month.
+
+Hetzner's cached input is cheaper than fresh input. An agent's calls go over the OpenAI path, which records no cached-token count, so their cached input is priced as fresh input; the proxy reads the count and prices it as cached.
 
 An agent in plan mode (`"auth": "plan"`, see [configuration.md](configuration.md#providerjson)) is never billed by the token: its `llm_response` rows carry token counts and null cost fields. Where the pricing table lists the model, the row also carries `estimated_cost_usd_micros`, what the same tokens would have cost at the API, which no `budget.json` budget reads. A block-mode budget with a USD ceiling therefore refuses each of its calls before the request row, writes a `budget_exceeded` row with action `blocked`, and returns an error that names the budget (`budget.json` `agents.<id>` or the default) and says plan requests cannot be priced. An alert-mode budget does not refuse it, and neither does a block-mode budget that sets only `ceiling_model_seconds`. The plan's own usage limits are set and shown at https://chatgpt.com/settings/usage.
 

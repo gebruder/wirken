@@ -2391,6 +2391,37 @@ impl Agent {
                 );
             }
         };
+        // A provider with a known price list never runs uncounted
+        // against a USD ceiling: a model call whose model has no price,
+        // or is priced in a currency with no USD rate set, is refused
+        // before the request row, in either mode. A provider with no
+        // price list is left to the model-time ceiling, as before.
+        let config = self.llm.config();
+        if tool.is_none()
+            && let Some(ceiling_usd_micros) = budget.ceiling_usd_micros
+            && !config.auth.is_plan()
+            && wirken_audit::pricing::has_price_list(&config.provider)
+            && let Some(reason) =
+                wirken_audit::pricing::unpriced_reason(&config.provider, &config.model)
+        {
+            drop(guard);
+            self.emit_budget_exceeded(
+                spend,
+                ceiling_usd_micros,
+                window.label(),
+                BudgetAction::Blocked,
+                tool,
+                None,
+            )?;
+            let name = self
+                .budget_name
+                .clone()
+                .unwrap_or_else(|| format!("the budget for agent '{}'", self.budget_key()));
+            return Err(AgentError::Llm(format!(
+                "refused: {name} sets a USD ceiling, and {reason}, so the call could not be \
+                 counted against it."
+            )));
+        }
         // Model time is read only where a ceiling on it is set and the
         // call is a model call.
         let model_time = match budget.ceiling_model_seconds.filter(|_| tool.is_none()) {
@@ -3908,6 +3939,7 @@ impl Agent {
                 output_cost_usd_micros,
                 total_cost_usd_micros,
                 estimated_cost_usd_micros,
+                billed,
             } = attribute_call_usage(self.llm.config(), usage);
             self.log_event(
                 TrustLevel::System,
@@ -3930,6 +3962,7 @@ impl Agent {
                     step: self.call_step.clone(),
                     reported: None,
                     estimated_cost_usd_micros,
+                    billed,
                 },
             )?;
             self.charge_budget(total_cost_usd_micros);
@@ -4351,6 +4384,7 @@ impl Agent {
                 output_cost_usd_micros,
                 total_cost_usd_micros,
                 estimated_cost_usd_micros,
+                billed,
             } = attribute_call_usage(self.llm.config(), usage);
             self.log_event(
                 TrustLevel::System,
@@ -4373,6 +4407,7 @@ impl Agent {
                     step: self.call_step.clone(),
                     reported: None,
                     estimated_cost_usd_micros,
+                    billed,
                 },
             )?;
             self.charge_budget(total_cost_usd_micros);
@@ -7477,6 +7512,7 @@ pub fn side_call_response(
         output_cost_usd_micros,
         total_cost_usd_micros,
         estimated_cost_usd_micros,
+        billed,
     } = attribute_call_usage(config, usage);
     (
         SessionEvent::LlmResponse {
@@ -7498,6 +7534,7 @@ pub fn side_call_response(
             step,
             reported: None,
             estimated_cost_usd_micros,
+            billed,
         },
         total_cost_usd_micros,
     )
@@ -7614,12 +7651,16 @@ fn finish_reason_for(response: &LlmResponse) -> &'static str {
 /// model is visible in the audit stream. The call itself is not
 /// blocked; the caller writes `None` cost fields onto the
 /// `SessionEvent::LlmResponse`.
+/// `(input, output, total)` USD micros, each `None` where the call has
+/// no USD cost.
+type UsdCost = (Option<u64>, Option<u64>, Option<u64>);
+
 fn resolve_cost_micros(
     provider: &str,
     model: &str,
     usage: &crate::llm::Usage,
-) -> (Option<u64>, Option<u64>, Option<u64>) {
-    let result = wirken_audit::pricing::cost_micros_cached(
+) -> (UsdCost, Option<wirken_audit::BilledCost>) {
+    let price = wirken_audit::pricing::price_call(
         provider,
         model,
         usage.input_tokens,
@@ -7627,7 +7668,22 @@ fn resolve_cost_micros(
         usage.cache_creation_input_tokens,
         usage.cache_read_input_tokens,
     );
-    if result.0.is_none() {
+    let billed = price
+        .and_then(|p| p.billed)
+        .map(|b| wirken_audit::BilledCost::from_price(&b));
+    let result = match price.and_then(|p| p.usd) {
+        Some((input, output, total)) => (Some(input), Some(output), Some(total)),
+        None => (None, None, None),
+    };
+    if let Some(billed) = billed.as_ref().filter(|_| result.0.is_none()) {
+        tracing::warn!(
+            provider = provider,
+            model = model,
+            "{provider}/{model} is priced in {currency}, and no USD rate for {currency} is set \
+             (`usd_per_unit.{currency}` in budget.json); recording its cost in {currency} only",
+            currency = billed.currency,
+        );
+    } else if result.0.is_none() {
         // A local ollama model has no price to look up: a miss there is
         // every turn and says nothing, so it is not a warning.
         if provider == "ollama" {
@@ -7644,7 +7700,7 @@ fn resolve_cost_micros(
             );
         }
     }
-    result
+    (result, billed)
 }
 
 /// Projection of `Option<Usage>` from the LLM call into the
@@ -7664,6 +7720,9 @@ pub(crate) struct LlmResponseAttribution {
     /// What a plan call would have cost at the table's API rates.
     /// `None` on a billed call and where the model has no price entry.
     pub estimated_cost_usd_micros: Option<u64>,
+    /// The cost in the currency the provider prices in, where that is
+    /// not USD, with the rate the USD fields were converted at.
+    pub billed: Option<wirken_audit::BilledCost>,
 }
 
 /// [`attribute_llm_usage`] for a call made under `config`. A plan-mode
@@ -7699,6 +7758,7 @@ pub(crate) fn attribute_call_usage(
         output_cost_usd_micros: None,
         total_cost_usd_micros: None,
         estimated_cost_usd_micros,
+        billed: None,
     }
 }
 
@@ -7731,7 +7791,7 @@ pub(crate) fn attribute_llm_usage(
 ) -> LlmResponseAttribution {
     match usage {
         Some(u) => {
-            let (input_cost_usd_micros, output_cost_usd_micros, total_cost_usd_micros) =
+            let ((input_cost_usd_micros, output_cost_usd_micros, total_cost_usd_micros), billed) =
                 resolve_cost_micros(provider, model, &u);
             LlmResponseAttribution {
                 input_tokens: u.input_tokens,
@@ -7742,6 +7802,7 @@ pub(crate) fn attribute_llm_usage(
                 output_cost_usd_micros,
                 total_cost_usd_micros,
                 estimated_cost_usd_micros: None,
+                billed,
             }
         }
         None => LlmResponseAttribution {
@@ -7753,6 +7814,7 @@ pub(crate) fn attribute_llm_usage(
             output_cost_usd_micros: None,
             total_cost_usd_micros: None,
             estimated_cost_usd_micros: None,
+            billed: None,
         },
     }
 }

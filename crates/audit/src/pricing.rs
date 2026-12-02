@@ -7,48 +7,54 @@
 //! failure mode, version-bump-controlled.
 //!
 //! `cost_micros` is the public entry point. It returns
-//! `(input_cost_micros, output_cost_micros, total_cost_micros)`,
+//! `(input_cost_micros, output_cost_micros, total_cost_micros)` in USD,
 //! each `None` when the `(provider, model)` pair is absent from the
-//! baked table. Callers emit the result onto
-//! `SessionEvent::LlmResponse` and log a `tracing::warn` so a stale
-//! binary against a new model is visible in the audit stream.
+//! baked table, or is priced in another currency with no USD rate set.
+//! Callers emit the result onto `SessionEvent::LlmResponse` and log a
+//! `tracing::warn` so a stale binary against a new model is visible in
+//! the audit stream. [`price_call`] adds the cost in the currency a
+//! provider bills in, for a row that is not in USD.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{OnceLock, RwLock};
 
 use serde::Deserialize;
 
-/// Per-million-token USD prices for one (provider, model) pair.
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// Per-million-token prices for one (provider, model) pair, in
+/// `currency`.
+#[derive(Debug, Clone, Deserialize)]
 pub struct Pricing {
-    pub input_per_million_usd: f64,
-    pub output_per_million_usd: f64,
+    /// ISO 4217 code of the prices below: `USD`, or the currency the
+    /// provider publishes its prices in.
+    pub currency: String,
+    pub input_per_million: f64,
+    pub output_per_million: f64,
     /// What a cache read costs against the input price.
     /// [`CACHE_READ_MULTIPLIER`] when the row does not set it. Used
-    /// when the row has no `cache_read_per_million_usd`.
+    /// when the row has no `cache_read_per_million`.
     #[serde(default = "default_cache_read_multiplier")]
     pub cache_read_multiplier: f64,
     /// The vendor's own price for a cache read. `None` for a row that
     /// lists none; the multiplier above is then the estimate.
     #[serde(default)]
-    pub cache_read_per_million_usd: Option<f64>,
+    pub cache_read_per_million: Option<f64>,
     /// The vendor's own price for a cache write kept five minutes.
     /// `None` for a row that lists none; [`CACHE_WRITE_MULTIPLIER`]
     /// times input is then the estimate.
     #[serde(default)]
-    pub cache_write_5m_per_million_usd: Option<f64>,
+    pub cache_write_5m_per_million: Option<f64>,
     /// The vendor's own price for a cache write kept one hour. `None`
     /// for a row that lists none; [`CACHE_WRITE_1H_MULTIPLIER`] times
     /// input is then the estimate.
     #[serde(default)]
-    pub cache_write_1h_per_million_usd: Option<f64>,
+    pub cache_write_1h_per_million: Option<f64>,
     /// The prices a call pays when its prompt is longer than
     /// `over_prompt_tokens`. `None` for a model with one price at
-    /// every prompt length.
+    /// every prompt length. USD rows only.
     #[serde(default)]
     pub long_prompt: Option<LongPrompt>,
     /// The prices that replace the row's own from a date on. `None`
-    /// for a model with no announced price change.
+    /// for a model with no announced price change. USD rows only.
     #[serde(default)]
     pub scheduled: Option<Scheduled>,
 }
@@ -86,17 +92,31 @@ struct PricingFile {
     entries: Vec<PricingEntry>,
 }
 
+/// One row of `pricing.toml`. A USD row names its prices with the
+/// `_usd` keys. A row in another currency sets `currency` and names
+/// them with the bare keys, and sets no long-prompt tier, scheduled
+/// price or cache-write price.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PricingEntry {
     provider: String,
     model: String,
-    input_per_million_usd: f64,
-    output_per_million_usd: f64,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    input_per_million_usd: Option<f64>,
+    #[serde(default)]
+    output_per_million_usd: Option<f64>,
+    #[serde(default)]
+    input_per_million: Option<f64>,
+    #[serde(default)]
+    output_per_million: Option<f64>,
     #[serde(default = "default_cache_read_multiplier")]
     cache_read_multiplier: f64,
     #[serde(default)]
     cache_read_per_million_usd: Option<f64>,
+    #[serde(default)]
+    cache_read_per_million: Option<f64>,
     #[serde(default)]
     cache_write_5m_per_million_usd: Option<f64>,
     #[serde(default)]
@@ -105,6 +125,79 @@ struct PricingEntry {
     long_prompt: Option<LongPrompt>,
     #[serde(default)]
     scheduled: Option<Scheduled>,
+}
+
+impl PricingEntry {
+    /// The row as a [`Pricing`], or why it is not a valid row.
+    fn into_pricing(self) -> Result<Pricing, String> {
+        let currency = self.currency.unwrap_or_else(|| USD.to_string());
+        if !is_currency_code(&currency) {
+            return Err(format!("currency {currency:?} is not an ISO 4217 code"));
+        }
+        let usd_keys = [
+            self.input_per_million_usd,
+            self.output_per_million_usd,
+            self.cache_read_per_million_usd,
+        ]
+        .iter()
+        .any(Option::is_some);
+        let bare_keys = [
+            self.input_per_million,
+            self.output_per_million,
+            self.cache_read_per_million,
+        ]
+        .iter()
+        .any(Option::is_some);
+        let (input, output, cache_read) = if currency == USD {
+            if bare_keys {
+                return Err("a USD row names its prices with the _usd keys".into());
+            }
+            (
+                self.input_per_million_usd,
+                self.output_per_million_usd,
+                self.cache_read_per_million_usd,
+            )
+        } else {
+            if usd_keys
+                || self.cache_write_5m_per_million_usd.is_some()
+                || self.cache_write_1h_per_million_usd.is_some()
+                || self.long_prompt.is_some()
+                || self.scheduled.is_some()
+            {
+                return Err(format!(
+                    "a {currency} row sets input_per_million, output_per_million and \
+                     cache_read_per_million only"
+                ));
+            }
+            (
+                self.input_per_million,
+                self.output_per_million,
+                self.cache_read_per_million,
+            )
+        };
+        let (Some(input_per_million), Some(output_per_million)) = (input, output) else {
+            return Err("the row sets no input or no output price".into());
+        };
+        Ok(Pricing {
+            currency,
+            input_per_million,
+            output_per_million,
+            cache_read_multiplier: self.cache_read_multiplier,
+            cache_read_per_million: cache_read,
+            cache_write_5m_per_million: self.cache_write_5m_per_million_usd,
+            cache_write_1h_per_million: self.cache_write_1h_per_million_usd,
+            long_prompt: self.long_prompt,
+            scheduled: self.scheduled,
+        })
+    }
+}
+
+/// The code of the currency every cost field named `_usd` is in, and
+/// every ceiling.
+pub const USD: &str = "USD";
+
+fn is_currency_code(code: &str) -> bool {
+    code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 const BAKED_PRICING_TOML: &str = include_str!("pricing.toml");
@@ -122,21 +215,135 @@ fn parse_table(raw: &str) -> HashMap<(String, String), Pricing> {
     let parsed: PricingFile = toml::from_str(raw).expect("baked pricing.toml must parse");
     let mut map = HashMap::with_capacity(parsed.entries.len());
     for e in parsed.entries {
-        map.insert(
-            (e.provider, e.model),
-            Pricing {
-                input_per_million_usd: e.input_per_million_usd,
-                output_per_million_usd: e.output_per_million_usd,
-                cache_read_multiplier: e.cache_read_multiplier,
-                cache_read_per_million_usd: e.cache_read_per_million_usd,
-                cache_write_5m_per_million_usd: e.cache_write_5m_per_million_usd,
-                cache_write_1h_per_million_usd: e.cache_write_1h_per_million_usd,
-                long_prompt: e.long_prompt,
-                scheduled: e.scheduled,
-            },
-        );
+        let key = (e.provider.clone(), e.model.clone());
+        let pricing = e
+            .into_pricing()
+            .unwrap_or_else(|why| panic!("baked pricing.toml row {key:?}: {why}"));
+        map.insert(key, pricing);
     }
     map
+}
+
+/// USD micros per one unit of each currency the operator set a rate
+/// for (`usd_per_unit` in `budget.json`). Empty until set.
+fn usd_rates() -> &'static RwLock<BTreeMap<String, u64>> {
+    static RATES: OnceLock<RwLock<BTreeMap<String, u64>>> = OnceLock::new();
+    RATES.get_or_init(Default::default)
+}
+
+/// Set the rates a cost in another currency is converted to USD at,
+/// as USD micros per one unit of the currency, keyed by ISO 4217
+/// code. Replaces any set before.
+pub fn set_usd_rates(rates: BTreeMap<String, u64>) {
+    *usd_rates().write().unwrap_or_else(|e| e.into_inner()) = rates;
+}
+
+/// The rate set for `currency`, in USD micros per unit. `USD` is
+/// always 1,000,000.
+pub fn usd_rate(currency: &str) -> Option<u64> {
+    if currency == USD {
+        return Some(1_000_000);
+    }
+    usd_rates()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(currency)
+        .copied()
+}
+
+/// `micros` of a currency in USD micros at `usd_micros_per_unit`,
+/// floor-rounded like every cost.
+pub fn to_usd_micros(micros: u64, usd_micros_per_unit: u64) -> u64 {
+    let usd = u128::from(micros) * u128::from(usd_micros_per_unit) / 1_000_000;
+    u64::try_from(usd).unwrap_or(u64::MAX)
+}
+
+/// One call's cost as the provider bills it, where that is not in
+/// USD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Billed<'a> {
+    pub currency: &'a str,
+    pub input_micros: u64,
+    pub output_micros: u64,
+    /// The rate the cost was converted to USD at, in USD micros per
+    /// unit. `None` when no rate is set for the currency.
+    pub usd_micros_per_unit: Option<u64>,
+}
+
+/// One call's cost: in USD where it can be had, and as billed where
+/// the provider bills in another currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallPrice<'a> {
+    /// `(input, output, total)` USD micros. `None` for a row in another
+    /// currency with no rate set.
+    pub usd: Option<(u64, u64, u64)>,
+    /// `None` for a USD row.
+    pub billed: Option<Billed<'a>>,
+}
+
+/// Price one call against the baked table. `None` when the table has
+/// no row for the pair.
+pub fn price_call(
+    provider: &str,
+    model: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cache_creation_input_tokens: u32,
+    cache_read_input_tokens: u32,
+) -> Option<CallPrice<'static>> {
+    let p = table().get(&(provider.to_string(), model.to_string()))?;
+    let (input, output) = cost_at(
+        p,
+        wirken_time::now(),
+        input_tokens,
+        output_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
+    );
+    Some(in_usd(p, input, output, usd_rate(&p.currency)))
+}
+
+/// A cost of `input` and `output` micros in `p`'s currency, with its
+/// USD figures at `rate` (USD micros per unit) where there is one.
+fn in_usd<'a>(p: &'a Pricing, input: u64, output: u64, rate: Option<u64>) -> CallPrice<'a> {
+    if p.currency == USD {
+        return CallPrice {
+            usd: Some((input, output, input.saturating_add(output))),
+            billed: None,
+        };
+    }
+    CallPrice {
+        usd: rate.map(|rate| {
+            let (i, o) = (to_usd_micros(input, rate), to_usd_micros(output, rate));
+            (i, o, i.saturating_add(o))
+        }),
+        billed: Some(Billed {
+            currency: &p.currency,
+            input_micros: input,
+            output_micros: output,
+            usd_micros_per_unit: rate,
+        }),
+    }
+}
+
+/// Whether the table has a row for any model of `provider`: whether
+/// the provider has a known price list.
+pub fn has_price_list(provider: &str) -> bool {
+    table().keys().any(|(p, _)| p == provider)
+}
+
+/// Why a call to `(provider, model)` records no USD cost, or `None`
+/// when it does.
+pub fn unpriced_reason(provider: &str, model: &str) -> Option<String> {
+    match table().get(&(provider.to_string(), model.to_string())) {
+        None => Some(format!("{provider}/{model} has no price entry")),
+        Some(p) if usd_rate(&p.currency).is_none() => Some(format!(
+            "{provider}/{model} is priced in {currency} and no USD rate for {currency} is set \
+             (`usd_per_unit.{currency}` in budget.json)",
+            currency = p.currency
+        )),
+        Some(_) => None,
+    }
 }
 
 /// Compute per-call cost in USD micros for one `(provider, model)`
@@ -215,23 +422,19 @@ pub fn cost_micros_cached(
     cache_creation_input_tokens: u32,
     cache_read_input_tokens: u32,
 ) -> (Option<u64>, Option<u64>, Option<u64>) {
-    let key = (provider.to_string(), model.to_string());
-    let Some(p) = table().get(&key) else {
-        return (None, None, None);
-    };
-    let (input, output) = cost_at(
-        p,
-        wirken_time::now(),
+    match price_call(
+        provider,
+        model,
         input_tokens,
         output_tokens,
         cache_creation_input_tokens,
         cache_read_input_tokens,
-    );
-    (
-        Some(input),
-        Some(output),
-        Some(input.saturating_add(output)),
     )
+    .and_then(|price| price.usd)
+    {
+        Some((input, output, total)) => (Some(input), Some(output), Some(total)),
+        None => (None, None, None),
+    }
 }
 
 /// The cache-write tokens of one call, by the lifetime they were
@@ -242,10 +445,11 @@ pub struct CacheWrites {
     pub one_hour: u32,
 }
 
-/// The total cost in micros of a call whose cache writes are known by
-/// lifetime, as a call some other client made reports them. Wirken's
+/// The total cost in USD micros of a call whose cache writes are known
+/// by lifetime, as a call some other client made reports them. Wirken's
 /// own calls write at one lifetime and use [`cost_micros_cached`].
-/// `None` when the table has no row for the pair.
+/// `None` when the table has no row for the pair, or no USD rate is set
+/// for its currency.
 pub fn cost_micros_by_write_lifetime(
     provider: &str,
     model: &str,
@@ -263,24 +467,28 @@ pub fn cost_micros_by_write_lifetime(
         writes,
         cache_read_input_tokens,
     );
-    Some(input.saturating_add(output))
+    in_usd(p, input, output, usd_rate(&p.currency))
+        .usd
+        .map(|(_, _, total)| total)
 }
 
-/// Whether the table has a row for `(provider, model)`: whether a call
-/// to it records a cost.
+/// Whether a call to `(provider, model)` records a USD cost: the table
+/// has a row for it, in USD or in a currency with a USD rate set.
 pub fn is_priced(provider: &str, model: &str) -> bool {
-    table().contains_key(&(provider.to_string(), model.to_string()))
+    unpriced_reason(provider, model).is_none()
 }
 
-/// What a million input tokens cost more when sent uncached than when
-/// read from the prompt cache, at the row's base prices. `None` when
-/// the model has no row.
+/// What a million input tokens cost more in USD when sent uncached
+/// than when read from the prompt cache, at the row's base prices.
+/// `None` when the model has no row, or no USD rate is set for its
+/// currency.
 pub fn uncached_premium_per_million_usd(provider: &str, model: &str) -> Option<f64> {
     let p = table().get(&(provider.to_string(), model.to_string()))?;
+    let rate = usd_rate(&p.currency)? as f64 / 1_000_000.0;
     let read = p
-        .cache_read_per_million_usd
-        .unwrap_or(p.input_per_million_usd * p.cache_read_multiplier);
-    Some((p.input_per_million_usd - read).max(0.0))
+        .cache_read_per_million
+        .unwrap_or(p.input_per_million * p.cache_read_multiplier);
+    Some((p.input_per_million - read).max(0.0) * rate)
 }
 
 /// Input and output cost in micros of one call made at `now` at the
@@ -339,18 +547,18 @@ fn cost_at_writes(
         ),
         _ => match p.scheduled {
             Some(s) if now >= s.from => (s.input_per_million_usd, s.output_per_million_usd, false),
-            _ => (p.input_per_million_usd, p.output_per_million_usd, true),
+            _ => (p.input_per_million, p.output_per_million, true),
         },
     };
     let write_price = |lifetime: CacheWrite| {
         let (listed, multiplier) = match lifetime {
-            CacheWrite::FiveMinutes => (p.cache_write_5m_per_million_usd, CACHE_WRITE_MULTIPLIER),
-            CacheWrite::OneHour => (p.cache_write_1h_per_million_usd, CACHE_WRITE_1H_MULTIPLIER),
+            CacheWrite::FiveMinutes => (p.cache_write_5m_per_million, CACHE_WRITE_MULTIPLIER),
+            CacheWrite::OneHour => (p.cache_write_1h_per_million, CACHE_WRITE_1H_MULTIPLIER),
         };
         listed.filter(|_| base).unwrap_or(input_price * multiplier)
     };
     let read_price = p
-        .cache_read_per_million_usd
+        .cache_read_per_million
         .filter(|_| base)
         .unwrap_or(input_price * p.cache_read_multiplier);
     let input = compute_one(input_tokens, input_price)
@@ -366,10 +574,10 @@ fn cost_at_writes(
     (input, compute_one(output_tokens, output_price))
 }
 
-/// `tokens * (usd_per_million / 1_000_000)` in micros simplifies to
-/// `tokens * usd_per_million` (the per-million and the micros
-/// multiplier are reciprocal). Floor via `as u64` on the non-negative
-/// product.
+/// `tokens * (per_million / 1_000_000)` in micros of the row's
+/// currency simplifies to `tokens * per_million` (the per-million and
+/// the micros multiplier are reciprocal). Floor via `as u64` on the
+/// non-negative product.
 fn compute_one(tokens: u32, usd_per_million: f64) -> u64 {
     // Guard against negative or non-finite pricing entries in case a
     // future edit lands one; treat as zero rather than panicking in
@@ -419,7 +627,137 @@ mod tests {
 
     fn row(fields: &str) -> Pricing {
         let raw = format!("[[entries]]\nprovider = \"p\"\nmodel = \"m\"\n{fields}");
-        parse_table(&raw)[&("p".to_string(), "m".to_string())]
+        parse_table(&raw)
+            .remove(&("p".to_string(), "m".to_string()))
+            .unwrap()
+    }
+
+    /// A row in another currency is priced in it, and its USD figures
+    /// are that cost at the rate given, floor-rounded; with no rate it
+    /// has none. A USD row is its own USD cost and carries no billed
+    /// cost.
+    #[test]
+    fn a_row_in_another_currency_is_billed_in_it_and_converted_at_the_rate() {
+        let eur = row(
+            "currency = \"EUR\"\ninput_per_million = 0.63\noutput_per_million = 2.52\n\
+             cache_read_per_million = 0.158",
+        );
+        assert_eq!(eur.currency, "EUR");
+        // 10_000 in, 1_000 out, 20_000 read: 6_300 + 3_160 and 2_520.
+        let (input, output) = cost_at(&eur, at("2026-12-02T00:00:00Z"), 10_000, 1_000, 0, 20_000);
+        assert_eq!((input, output), (9_460, 2_520));
+        let price = in_usd(&eur, input, output, Some(1_082_500));
+        assert_eq!(price.usd, Some((10_240, 2_727, 12_967)));
+        assert_eq!(
+            price.billed,
+            Some(Billed {
+                currency: "EUR",
+                input_micros: 9_460,
+                output_micros: 2_520,
+                usd_micros_per_unit: Some(1_082_500),
+            })
+        );
+        let unconverted = in_usd(&eur, input, output, None);
+        assert_eq!(unconverted.usd, None);
+        assert_eq!(unconverted.billed.unwrap().usd_micros_per_unit, None);
+
+        let usd = row("input_per_million_usd = 1.0\noutput_per_million_usd = 2.0");
+        assert_eq!(usd.currency, USD);
+        let price = in_usd(&usd, 5, 7, None);
+        assert_eq!((price.usd, price.billed), (Some((5, 7, 12)), None));
+    }
+
+    /// A row mixing the two key sets, a non-USD row with a USD-only
+    /// key, or a currency that is not a code fails the parse.
+    #[test]
+    fn a_row_keeps_to_the_keys_of_its_currency() {
+        for (fields, why) in [
+            (
+                "input_per_million = 1.0\noutput_per_million = 1.0",
+                "_usd keys",
+            ),
+            (
+                "currency = \"EUR\"\ninput_per_million_usd = 1.0\noutput_per_million_usd = 1.0",
+                "input_per_million, output_per_million",
+            ),
+            (
+                "currency = \"EUR\"\ninput_per_million = 1.0\noutput_per_million = 1.0\n\
+                 cache_write_5m_per_million_usd = 1.0",
+                "input_per_million, output_per_million",
+            ),
+            (
+                "currency = \"euro\"\ninput_per_million = 1.0\noutput_per_million = 1.0",
+                "ISO 4217",
+            ),
+            (
+                "currency = \"EUR\"\ninput_per_million = 1.0",
+                "no output price",
+            ),
+        ] {
+            let raw = format!("[[entries]]\nprovider = \"p\"\nmodel = \"m\"\n{fields}");
+            let entry = toml::from_str::<PricingFile>(&raw)
+                .unwrap()
+                .entries
+                .remove(0);
+            let err = entry.into_pricing().unwrap_err();
+            assert!(err.contains(why), "{fields}: {err}");
+        }
+    }
+
+    /// Hetzner's chat models are listed in EUR under both the names
+    /// the API takes, and the provider has a price list.
+    #[test]
+    fn hetzner_models_are_priced_in_eur() {
+        for (models, input, output, read) in [
+            (
+                ["zai-org/GLM-5.3", "z-ai/glm-5.3"].as_slice(),
+                0.63,
+                2.52,
+                0.158,
+            ),
+            (
+                ["zai-org/GLM-5.3-Flash", "z-ai/glm-5.3-flash"].as_slice(),
+                0.10,
+                0.40,
+                0.025,
+            ),
+            (["Aleph-Alpha/Kolibri-1"].as_slice(), 0.07, 0.28, 0.018),
+        ] {
+            for model in models {
+                let p = &table()[&("hetzner".to_string(), model.to_string())];
+                assert_eq!(p.currency, "EUR", "{model}");
+                assert_eq!(
+                    (
+                        p.input_per_million,
+                        p.output_per_million,
+                        p.cache_read_per_million
+                    ),
+                    (input, output, Some(read)),
+                    "{model}"
+                );
+            }
+        }
+        assert!(has_price_list("hetzner"));
+        assert!(!has_price_list("ollama"));
+    }
+
+    /// The process-wide rates: a currency with no rate set records no
+    /// USD cost and names the key to set; one with a rate converts at
+    /// it. `USD` needs none. Uses the ISO 4217 test code so no other
+    /// test's currency is touched.
+    #[test]
+    fn a_rate_set_for_a_currency_is_the_one_used() {
+        assert_eq!(usd_rate(USD), Some(1_000_000));
+        assert_eq!(usd_rate("XTS"), None);
+        set_usd_rates(BTreeMap::from([("XTS".to_string(), 2_000_000)]));
+        assert_eq!(usd_rate("XTS"), Some(2_000_000));
+        assert_eq!(to_usd_micros(1_500, 2_000_000), 3_000);
+        assert_eq!(to_usd_micros(3, 333_333), 0);
+        assert!(
+            unpriced_reason("nonexistent", "m")
+                .unwrap()
+                .contains("has no price entry")
+        );
     }
 
     fn at(text: &str) -> wirken_time::Timestamp {
@@ -542,11 +880,11 @@ mod tests {
             let p = table()
                 .get(&("anthropic".to_string(), model.to_string()))
                 .unwrap_or_else(|| panic!("{model} has no row"));
-            assert_eq!(p.input_per_million_usd, 8.0, "{model}");
-            assert_eq!(p.output_per_million_usd, 40.0, "{model}");
-            assert_eq!(p.cache_write_5m_per_million_usd, Some(10.0), "{model}");
-            assert_eq!(p.cache_write_1h_per_million_usd, Some(16.0), "{model}");
-            assert_eq!(p.cache_read_per_million_usd, Some(0.2), "{model}");
+            assert_eq!(p.input_per_million, 8.0, "{model}");
+            assert_eq!(p.output_per_million, 40.0, "{model}");
+            assert_eq!(p.cache_write_5m_per_million, Some(10.0), "{model}");
+            assert_eq!(p.cache_write_1h_per_million, Some(16.0), "{model}");
+            assert_eq!(p.cache_read_per_million, Some(0.2), "{model}");
             // 2,168 input, 1,281,647 output, 11,947,033 cache read and
             // 1,749,117 cache write:
             //   17,344 + 17,491,170 + 2,389,406 input-side micros,
@@ -609,22 +947,22 @@ mod tests {
     fn every_row_is_a_usable_price() {
         for ((provider, model), p) in table() {
             let id = format!("{provider}/{model}");
-            for price in [p.input_per_million_usd, p.output_per_million_usd] {
+            for price in [p.input_per_million, p.output_per_million] {
                 assert!(price.is_finite() && price > 0.0, "{id}");
             }
             let listed = [
-                p.cache_read_per_million_usd,
-                p.cache_write_5m_per_million_usd,
-                p.cache_write_1h_per_million_usd,
+                p.cache_read_per_million,
+                p.cache_write_5m_per_million,
+                p.cache_write_1h_per_million,
             ];
             for price in listed.into_iter().flatten() {
                 assert!(price.is_finite() && price > 0.0, "{id}");
             }
-            if let Some(read) = p.cache_read_per_million_usd {
-                assert!(read < p.input_per_million_usd, "{id}");
+            if let Some(read) = p.cache_read_per_million {
+                assert!(read < p.input_per_million, "{id}");
             }
-            if let Some(write) = p.cache_write_5m_per_million_usd {
-                assert!(write >= p.input_per_million_usd, "{id}");
+            if let Some(write) = p.cache_write_5m_per_million {
+                assert!(write >= p.input_per_million, "{id}");
             }
             assert!(
                 p.cache_read_multiplier > 0.0 && p.cache_read_multiplier <= 1.0,
@@ -640,11 +978,8 @@ mod tests {
             }
             if let Some(long) = p.long_prompt {
                 assert!(long.over_prompt_tokens > 0, "{id}");
-                assert!(long.input_per_million_usd > p.input_per_million_usd, "{id}");
-                assert!(
-                    long.output_per_million_usd > p.output_per_million_usd,
-                    "{id}"
-                );
+                assert!(long.input_per_million_usd > p.input_per_million, "{id}");
+                assert!(long.output_per_million_usd > p.output_per_million, "{id}");
             }
         }
     }

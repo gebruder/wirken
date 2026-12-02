@@ -30,6 +30,14 @@
 #                           then on. Not combined with long_prompt.
 # A key the parser does not know fails the build's parse test.
 #
+# A provider that publishes its prices in another currency is listed
+# in it: the row sets currency (an ISO 4217 code) and names its prices
+# input_per_million, output_per_million and cache_read_per_million,
+# with no _usd keys, cache-write prices, long_prompt or scheduled. Its
+# cost is recorded in that currency and converted to USD at the rate
+# the operator sets in budget.json (usd_per_unit); with no rate set it
+# records no USD cost.
+#
 # Prices are USD per million tokens, parsed as f64 and converted to
 # micros at lookup time. Update on model release or vendor price
 # change; bumping these is a version-bump change because the audit
@@ -578,3 +586,49 @@ provider = "bedrock"
 model = "au.anthropic.claude-sonnet-4-5-20250929-v1:0"
 input_per_million_usd = 3.3
 output_per_million_usd = 16.5
+
+# Hetzner Inference API, EUR per million tokens excluding VAT, from
+# https://www.hetzner.com/ai/inference-api/ as of December 2026. Hetzner
+# bills each invoice line rounded up to EUR 0.01 a month; a row is the
+# per-call cost before that rounding. Each model is listed under its
+# Hugging Face id and the alias the API also accepts.
+
+[[entries]]
+provider = "hetzner"
+model = "zai-org/GLM-5.3"
+currency = "EUR"
+input_per_million = 0.63
+output_per_million = 2.52
+cache_read_per_million = 0.158
+
+[[entries]]
+provider = "hetzner"
+model = "z-ai/glm-5.3"
+currency = "EUR"
+input_per_million = 0.63
+output_per_million = 2.52
+cache_read_per_million = 0.158
+
+[[entries]]
+provider = "hetzner"
+model = "zai-org/GLM-5.3-Flash"
+currency = "EUR"
+input_per_million = 0.10
+output_per_million = 0.40
+cache_read_per_million = 0.025
+
+[[entries]]
+provider = "hetzner"
+model = "z-ai/glm-5.3-flash"
+currency = "EUR"
+input_per_million = 0.10
+output_per_million = 0.40
+cache_read_per_million = 0.025
+
+[[entries]]
+provider = "hetzner"
+model = "Aleph-Alpha/Kolibri-1"
+currency = "EUR"
+input_per_million = 0.07
+output_per_million = 0.28
+cache_read_per_million = 0.018

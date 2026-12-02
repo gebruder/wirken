@@ -110,6 +110,7 @@ fuzz_target!(|data: &[u8]| {
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
                 total_cost_usd_micros: None,
+                billed: None,
                 response_sha256: HashHex(sha(response)),
                 response_bytes: response.len() as u64,
                 complete: true,

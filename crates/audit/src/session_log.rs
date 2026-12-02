@@ -629,6 +629,36 @@ pub struct ObservationSource {
     pub detail: String,
 }
 
+/// A call's cost in a currency other than USD, as the provider
+/// publishes its prices, floor-rounded to micros of that currency (one
+/// unit is 1,000,000 micros).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BilledCost {
+    /// ISO 4217 code, such as `EUR`.
+    pub currency: String,
+    pub input_micros: u64,
+    pub output_micros: u64,
+    pub total_micros: u64,
+    /// The rate the USD cost fields were converted at: USD micros per
+    /// one unit of `currency`, as the operator set it. Absent when no
+    /// rate was set, and the USD cost fields are then absent too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_micros_per_unit: Option<u64>,
+}
+
+impl BilledCost {
+    /// The row field for a [`crate::pricing::Billed`] cost.
+    pub fn from_price(billed: &crate::pricing::Billed<'_>) -> Self {
+        Self {
+            currency: billed.currency.to_string(),
+            input_micros: billed.input_micros,
+            output_micros: billed.output_micros,
+            total_micros: billed.input_micros.saturating_add(billed.output_micros),
+            usd_micros_per_unit: billed.usd_micros_per_unit,
+        }
+    }
+}
+
 /// An instruction file a `proxy run` client reads, as the run found it
 /// at start: its path from the workspace root, the SHA-256 of its
 /// content, and, when its signature was checked, the signer's key.
@@ -1070,6 +1100,14 @@ pub enum SessionEvent {
         /// written before the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         estimated_cost_usd_micros: Option<u64>,
+        /// The call's cost in the currency its provider publishes its
+        /// prices in, for a provider that does not price in USD, and
+        /// the rate it was converted to USD at. The three
+        /// `*_cost_usd_micros` fields are that conversion, and `None`
+        /// when no rate was set. Absent for a USD price, and on rows
+        /// written before the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billed: Option<BilledCost>,
         /// See [`Self::LlmRequest::sender_id`]. Populated on emit from
         /// the same inbound identity so a `LlmRequest` and its paired
         /// `LlmResponse` always agree on the human principal.
@@ -2592,6 +2630,11 @@ pub enum SessionEvent {
         cache_creation_input_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_cost_usd_micros: Option<u64>,
+        /// As on [`Self::LlmResponse::billed`]: the cost in the
+        /// currency the provider prices in, where that is not USD, and
+        /// the rate `total_cost_usd_micros` was converted at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billed: Option<BilledCost>,
         response_sha256: HashHex,
         response_bytes: u64,
         /// False when the exchange ended before the provider's answer

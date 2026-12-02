@@ -14,13 +14,17 @@
 //! measured them. That needs nothing from the provider, so it holds
 //! for a provider with no price, where the USD ceiling never moves.
 //!
+//! A provider that prices in another currency is counted at the rate
+//! `usd_per_unit` sets for that currency ([`BudgetConfig::usd_rates`]),
+//! and the rate is recorded on each `LlmResponse` it converted.
+//!
 //! Budgets are configured in `budget.json` (a global default plus
 //! per-agent overrides, [`BudgetConfig`]); the durable ledger lives in
 //! `budget.db` ([`BudgetStore`]). The effective budget for an agent is
 //! [`BudgetConfig::resolve`]-d from its per-agent entry and the global
 //! default.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -156,6 +160,11 @@ pub struct BudgetConfig {
     /// Per-agent overrides, keyed by base agent id.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agents: HashMap<String, AgentBudget>,
+    /// USD for one unit of each currency a provider prices in other
+    /// than USD, keyed by ISO 4217 code: `{"EUR": 1.08}`. A call priced
+    /// in a currency with no rate here records no USD cost.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usd_per_unit: BTreeMap<String, f64>,
 }
 
 impl BudgetConfig {
@@ -176,7 +185,34 @@ impl BudgetConfig {
         for id in ids {
             self.agents[id].check(&format!("the budget agents.{id}"))?;
         }
-        Ok(())
+        self.checked_usd_rates().map(|_| ())
+    }
+
+    /// The `usd_per_unit` rates as USD micros per unit, the form costs
+    /// are converted and recorded at, rounded to the nearest micro.
+    /// Valid once [`Self::validate`] has passed.
+    pub fn usd_rates(&self) -> BTreeMap<String, u64> {
+        self.checked_usd_rates().unwrap_or_default()
+    }
+
+    fn checked_usd_rates(&self) -> Result<BTreeMap<String, u64>, GatewayError> {
+        let mut rates = BTreeMap::new();
+        for (code, rate) in &self.usd_per_unit {
+            let refuse =
+                |why: &str| Err(GatewayError::Config(format!("usd_per_unit.{code} {why}")));
+            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+                return refuse("is not an ISO 4217 code such as EUR");
+            }
+            if code == "USD" {
+                return refuse("is the currency every ceiling is in, and takes no rate");
+            }
+            let micros = (rate * 1_000_000.0).round();
+            if !rate.is_finite() || micros < 1.0 || micros > u64::MAX as f64 {
+                return refuse("is not a positive rate");
+            }
+            rates.insert(code.clone(), micros as u64);
+        }
+        Ok(rates)
     }
 
     /// True if any configured budget (the default or a per-agent
@@ -474,6 +510,44 @@ mod tests {
 
         std::fs::write(&path, r#"{ "agents": { "idle": { "mode": "off" } } }"#).unwrap();
         assert_eq!(load_budget_config(&path).unwrap().resolve("idle"), None);
+    }
+
+    /// `usd_per_unit` is read as USD micros per unit; a key that is not
+    /// a currency code, `USD` itself, or a rate that is not positive is
+    /// refused when the file is loaded, by name.
+    #[test]
+    fn usd_rates_are_read_in_micros_and_bad_ones_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+        std::fs::write(
+            &path,
+            r#"{ "usd_per_unit": { "EUR": 1.0825, "CHF": 1.13 } }"#,
+        )
+        .unwrap();
+        let rates = load_budget_config(&path).unwrap().usd_rates();
+        assert_eq!(
+            rates.into_iter().collect::<Vec<_>>(),
+            [
+                ("CHF".to_string(), 1_130_000),
+                ("EUR".to_string(), 1_082_500)
+            ]
+        );
+        for (body, named) in [
+            (r#"{ "usd_per_unit": { "eur": 1.08 } }"#, "usd_per_unit.eur"),
+            (r#"{ "usd_per_unit": { "USD": 1.0 } }"#, "usd_per_unit.USD"),
+            (r#"{ "usd_per_unit": { "EUR": 0 } }"#, "usd_per_unit.EUR"),
+            (
+                r#"{ "usd_per_unit": { "EUR": -1.08 } }"#,
+                "usd_per_unit.EUR",
+            ),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let err = load_budget_config(&path).unwrap_err().to_string();
+            assert!(err.contains(named), "{body}: {err}");
+        }
+        // A file without the key reads as before.
+        std::fs::write(&path, r#"{ "default": { "mode": "off" } }"#).unwrap();
+        assert!(load_budget_config(&path).unwrap().usd_rates().is_empty());
     }
 
     #[test]

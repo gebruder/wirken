@@ -34,7 +34,7 @@ pub use otel_exporter::{FederatedIdentity, OtelConfig, OtelError, StaticFederate
 pub use otel_projector::{OtelProjector, Span, SpanId, SpanKind, SpanStatus, TraceId};
 pub use session_log::{
     ADAPTER_LIFECYCLE_SESSION, AdapterDisconnectReason, AdapterRestartCause, ApprovalRefusalReason,
-    ApprovalScopeKind, ApprovalSource, BudgetAction, BudgetModelTime, BuildIdentity,
+    ApprovalScopeKind, ApprovalSource, BilledCost, BudgetAction, BudgetModelTime, BuildIdentity,
     CREDENTIALS_SESSION, ChainHeadReason, ChildCheck, ChildCheckStatus, ChildToolServer,
     CrossCheckDisagreement, CrossCheckStatus, DenialSource, EgressDecision, ExecLocation,
     GATEWAY_HEADS_SESSION, GrantExpiryDetection, HashHex, HexBytes, HookDecision, HookKind,

@@ -369,25 +369,41 @@ impl UsageReader {
     }
 }
 
-/// What a call cost, where the pricing table has the model. The two
-/// providers count cached input differently: one inside the prompt
-/// count, one beside it.
-fn cost_micros(provider: &str, model: &str, shape: ProxyShape, counts: Counts) -> Option<u64> {
-    let (input, output) = (counts.input?, counts.output.unwrap_or(0));
+/// What a call cost in USD micros, where the pricing table has the
+/// model and its currency can be had in USD, and as billed where the
+/// provider prices in another currency. The two shapes count cached
+/// input differently: one inside the prompt count, one beside it.
+fn cost_micros(
+    provider: &str,
+    model: &str,
+    shape: ProxyShape,
+    counts: Counts,
+) -> (Option<u64>, Option<wirken_audit::BilledCost>) {
+    let Some(input) = counts.input else {
+        return (None, None);
+    };
+    let output = counts.output.unwrap_or(0);
     let cache_read = counts.cache_read.unwrap_or(0);
     let input = match shape {
         ProxyShape::OpenaiChat => input.saturating_sub(cache_read),
         ProxyShape::AnthropicMessages => input,
     };
-    wirken_audit::pricing::cost_micros_cached(
+    let Some(price) = wirken_audit::pricing::price_call(
         provider,
         model,
         input,
         output,
         counts.cache_creation.unwrap_or(0),
         cache_read,
+    ) else {
+        return (None, None);
+    };
+    (
+        price.usd.map(|(_, _, total)| total),
+        price
+            .billed
+            .map(|b| wirken_audit::BilledCost::from_price(&b)),
     )
-    .2
 }
 
 /// One forwarded call, from the request row to the response row.
@@ -424,7 +440,7 @@ impl Exchange {
     async fn finish(self, complete: bool) {
         let sha256 = hex(&self.hasher.finalize());
         let counts = self.usage.finish();
-        let cost = cost_micros(&self.provider, &self.model, self.shape, counts);
+        let (cost, billed) = cost_micros(&self.provider, &self.model, self.shape, counts);
         let mut archived = false;
         if let (Some(archive), Some(body)) = (&self.state.archive, &self.body) {
             match archive.put(BodyKind::Response, &sha256, body).await {
@@ -462,6 +478,7 @@ impl Exchange {
             cache_read_input_tokens: counts.cache_read,
             cache_creation_input_tokens: counts.cache_creation,
             total_cost_usd_micros: cost,
+            billed,
             response_sha256: HashHex(sha256),
             response_bytes: self.bytes,
             complete,
@@ -661,10 +678,10 @@ impl ProxyState {
             }
         }
         if let Some(ceiling) = token.ceiling_usd_micros {
-            if !wirken_audit::pricing::is_priced(provider, model) {
+            if let Some(reason) = wirken_audit::pricing::unpriced_reason(provider, model) {
                 return Some(format!(
-                    "{} has a spend ceiling and {provider}/{model} has no price, so its \
-                     calls cannot be counted against it",
+                    "{} has a spend ceiling and {reason}, so its calls cannot be counted \
+                     against it",
                     token.held_by()
                 ));
             }

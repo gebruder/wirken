@@ -1088,6 +1088,7 @@ impl Agent {
                 }),
             }),
             estimated_cost_usd_micros: self.step_estimate(step),
+            billed: None,
         }
     }
 

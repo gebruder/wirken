@@ -139,7 +139,9 @@ The chat models are `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
 returns. Wirken assumes a 262,144-token window for every Hetzner model,
 Kolibri 1's; GLM 5.3 and GLM 5.3 Flash take 1,048,576. Wirken sends no
 `reasoning_effort`, so each model reasons at Hetzner's default: `max` for
-the GLM models, `high` for Kolibri 1.
+the GLM models, `high` for Kolibri 1. Calls are priced at Hetzner's EUR
+prices and counted against a USD ceiling at the rate `budget.json` sets
+([cost-monitoring.md](cost-monitoring.md#prices-in-another-currency)).
 
 ## Confidential inference
 
@@ -290,6 +292,12 @@ every call of an agent in plan mode, since plan requests carry no per-token
 price; one that sets only `ceiling_model_seconds` does not. Enforcement
 behaviour, model time, fail-closed handling and the uncosted-provider gap:
 [cost-monitoring.md](cost-monitoring.md#enforcement).
+
+`usd_per_unit` sets the USD one unit of another currency buys, `{"EUR":
+1.08}`, for a provider that prices in it
+([cost-monitoring.md](cost-monitoring.md#prices-in-another-currency)). A key
+that is not an ISO 4217 code, `USD` itself, or a rate that is not positive is
+refused at start.
 
 ## mcp.json
 

@@ -5441,6 +5441,7 @@ mod subagent_bound_at_wake {
             BudgetConfig {
                 default: None,
                 agents,
+                ..Default::default()
             },
         );
     }
@@ -5514,6 +5515,7 @@ mod subagent_bound_at_wake {
                         window: BudgetWindow::Day,
                     },
                 )]),
+                ..Default::default()
             },
         );
         let session = child_session(0);
@@ -8890,6 +8892,7 @@ mod verify {
                 step: None,
                 reported: None,
                 estimated_cost_usd_micros: None,
+                billed: None,
             },
         )
         .unwrap();
@@ -12533,6 +12536,117 @@ mod budget_enforcement {
 
         agent.set_budget(Some(budget(BudgetMode::Alert, 500_000)), Some(store));
         assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+    }
+
+    /// A provider with a known price list never runs uncounted against a
+    /// USD ceiling. A Hetzner model is priced in EUR: with no USD rate
+    /// for EUR its call is refused before the request row, in alert mode
+    /// as in block, naming the budget and the key to set, and so is a
+    /// Hetzner model the table does not list. With a rate the call is
+    /// counted, its row carrying the EUR cost and the rate. A provider
+    /// with no price list is left to the model-time ceiling. This is the
+    /// only test in this binary that sets the process-wide rates.
+    #[tokio::test]
+    async fn a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling() {
+        wirken_audit::pricing::set_usd_rates(Default::default());
+        let hetzner = |model: &str| {
+            let tmp = TempDir::new().unwrap();
+            let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+            let mut agent = Agent::new(
+                "eur".into(),
+                tmp.path().to_path_buf(),
+                LlmConfig::from_provider("hetzner", "http://127.0.0.1:9/v1", model),
+                None,
+                None,
+                log.clone(),
+                crate::tests::test_permissions(),
+            )
+            .unwrap();
+            let store = Arc::new(Mutex::new(BudgetStore::open_in_memory().unwrap()));
+            agent.set_budget(Some(budget(BudgetMode::Alert, 500_000)), Some(store));
+            agent.set_budget_name("the default budget");
+            (agent, log)
+        };
+
+        for (model, reason) in [
+            ("zai-org/GLM-5.3", "`usd_per_unit.EUR` in budget.json"),
+            ("unlisted", "hetzner/unlisted has no price entry"),
+        ] {
+            let (mut agent, log) = hetzner(model);
+            let err = agent
+                .process_message("hi", "in-1".into())
+                .await
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(
+                err.contains("the default budget") && err.contains(reason),
+                "{err}"
+            );
+            let rows = events(&log, "eur");
+            assert!(
+                rows.iter().any(|e| matches!(
+                    e,
+                    SessionEvent::BudgetExceeded {
+                        action: BudgetAction::Blocked,
+                        ..
+                    }
+                )),
+                "the refusal is recorded"
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::LlmRequest { .. })),
+                "no request row for a refused call"
+            );
+        }
+
+        // No price list: the USD ceiling stays pass-through, as before.
+        let store = Arc::new(Mutex::new(BudgetStore::open_in_memory().unwrap()));
+        let (local, _) = agent_with_budget("local", budget(BudgetMode::Block, 500_000), store);
+        assert!(local.test_check_budget_for_tool(None).unwrap().is_none());
+
+        let usage = crate::llm::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        };
+        let unconverted =
+            crate::runtime::attribute_llm_usage("hetzner", "zai-org/GLM-5.3", Some(usage));
+        assert_eq!(unconverted.total_cost_usd_micros, None);
+        let billed = unconverted.billed.expect("the EUR cost is kept");
+        assert_eq!(
+            (
+                billed.currency.as_str(),
+                billed.total_micros,
+                billed.usd_micros_per_unit
+            ),
+            ("EUR", 882_000, None)
+        );
+
+        wirken_audit::pricing::set_usd_rates(std::collections::BTreeMap::from([(
+            "EUR".to_string(),
+            1_080_000,
+        )]));
+        let (agent, _) = hetzner("zai-org/GLM-5.3");
+        assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+        let converted =
+            crate::runtime::attribute_llm_usage("hetzner", "zai-org/GLM-5.3", Some(usage));
+        // EUR 0.63 + 0.252 at 1.08: USD 0.6804 + 0.27216.
+        assert_eq!(
+            (
+                converted.input_cost_usd_micros,
+                converted.output_cost_usd_micros,
+                converted.total_cost_usd_micros
+            ),
+            (Some(680_400), Some(272_160), Some(952_560))
+        );
+        assert_eq!(
+            converted.billed.and_then(|b| b.usd_micros_per_unit),
+            Some(1_080_000)
+        );
+        wirken_audit::pricing::set_usd_rates(Default::default());
     }
 
     // Synthetic non-compliant agent: an over-budget agent must be

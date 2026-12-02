@@ -444,7 +444,7 @@ pub async fn run(
         let pin = resolve_phase_pin(&config)?;
         // Before the operator is asked: a run that would be refused is
         // not put to them.
-        refuse_unbounded_plan_run(&pin, &config, &super::config().data_dir)?;
+        refuse_uncounted_run(&pin, &config, &super::config().data_dir)?;
         let walks_dir = resolve_walks_dir(&config, &super::config().data_dir)?;
         let walks = parse_walks_config(&config, &walks_dir)
             .context("parse walks config")?
@@ -1483,7 +1483,7 @@ async fn dispatch_via_agent_runtime(
     // beats wasting a run.
     let pin = resolve_phase_pin(config)?;
     // Here too, for a run that was not put to the operator.
-    refuse_unbounded_plan_run(&pin, config, &super::config().data_dir)?;
+    refuse_uncounted_run(&pin, config, &super::config().data_dir)?;
     let llm_config = pin_llm_config(&pin);
     // Per-walk model overrides, resolved before the probe so each
     // distinct model is probed. Empty for the one-call slice.
@@ -6838,16 +6838,16 @@ pub async fn tool_bridge(socket: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a run on a plan that no ceiling would stop. `config` is the
-/// target's, read for the models the run's walks are pinned to: the
-/// cost ceiling holds only where every one of them can be estimated.
-fn refuse_unbounded_plan_run(
-    pin: &PhasePin,
-    config: &serde_json::Value,
-    data_dir: &Path,
-) -> Result<()> {
-    if !pin.on_plan() {
-        return Ok(());
+/// Refuse a run that its cost ceiling could not count: a run on a plan
+/// that no ceiling would stop, or a run on a key whose `run_ceiling_usd`
+/// is set while a model of a provider with a price list cannot be
+/// priced in USD. `config` is the target's, read for the models the
+/// run's walks are pinned to: the cost ceiling holds only where every
+/// one of them is priced. Sets the USD rates `budget.json` names first,
+/// so a model priced in another currency is counted at them.
+fn refuse_uncounted_run(pin: &PhasePin, config: &serde_json::Value, data_dir: &Path) -> Result<()> {
+    if let Ok(budget) = wirken_gateway::budget::load_budget_config(&data_dir.join("budget.json")) {
+        wirken_audit::pricing::set_usd_rates(budget.usd_rates());
     }
     let mut models = vec![pin.model.clone()];
     if let Some(phases) = config.get("phases").and_then(|p| p.as_object()) {
@@ -6866,11 +6866,26 @@ fn refuse_unbounded_plan_run(
             }
         }
     }
+    let bounds = super::lyrik_walks::load_operator_settings(data_dir)?.run_bounds();
+    if !pin.on_plan() {
+        if let Some(ceiling) = bounds.usd.filter(|c| *c > 0.0)
+            && wirken_audit::pricing::has_price_list(&pin.provider)
+            && let Some(reason) = models
+                .iter()
+                .find_map(|m| wirken_audit::pricing::unpriced_reason(&pin.provider, m))
+        {
+            anyhow::bail!(
+                "`run_ceiling_usd` (${ceiling:.2}) is set in {}, and {reason}, so the run's \
+                 calls could not be counted against it",
+                super::lyrik_walks::operator_settings_path(data_dir).display()
+            );
+        }
+        return Ok(());
+    }
     let unpriced = models
         .iter()
         .find(|m| !wirken_audit::pricing::is_priced(&pin.provider, m))
         .map(|m| format!("{} {m}", pin.provider));
-    let bounds = super::lyrik_walks::load_operator_settings(data_dir)?.run_bounds();
     match super::lyrik_cost::refuse_unbounded_plan_run(
         &bounds,
         unpriced.as_deref(),
@@ -7411,7 +7426,7 @@ mod tests {
             })
         };
         let refused = |config: &serde_json::Value| {
-            super::refuse_unbounded_plan_run(
+            super::refuse_uncounted_run(
                 &super::resolve_phase_pin(config).unwrap(),
                 config,
                 data.path(),
@@ -7448,6 +7463,53 @@ mod tests {
             std::fs::write(&settings, held).unwrap();
             assert!(refused(&walk_unpriced).is_ok());
         }
+    }
+
+    /// A run on a key whose `run_ceiling_usd` is set is refused when a
+    /// model of a provider with a price list cannot be priced in USD:
+    /// one the table does not list, or a Hetzner model priced in EUR
+    /// with no rate in budget.json. With no cost ceiling it runs, and a
+    /// provider with no price list is left to the other ceilings.
+    #[test]
+    fn a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it() {
+        let data = tempfile::tempdir().unwrap();
+        let config = |provider: &str, model: &str, walk_model: &str| {
+            serde_json::json!({
+                "phases": {
+                    "framing": { "provider": provider, "model": model },
+                    "sink-walk": { "model": walk_model },
+                },
+                "walks": ["sink-walk"],
+            })
+        };
+        let refused = |config: &serde_json::Value| {
+            super::refuse_uncounted_run(
+                &super::resolve_phase_pin(config).unwrap(),
+                config,
+                data.path(),
+            )
+        };
+        let hetzner = config("hetzner", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash");
+        let openai_unlisted = config("openai", "gpt-6.2-astra", "no-such-model");
+        assert!(refused(&hetzner).is_ok());
+        assert!(refused(&openai_unlisted).is_ok());
+
+        std::fs::write(
+            data.path().join("lyrik.json"),
+            r#"{ "run_ceiling_usd": 20.0 }"#,
+        )
+        .unwrap();
+        let err = refused(&hetzner).unwrap_err().to_string();
+        assert!(
+            err.contains("`run_ceiling_usd`") && err.contains("`usd_per_unit.EUR` in budget.json"),
+            "{err}"
+        );
+        let err = refused(&openai_unlisted).unwrap_err().to_string();
+        assert!(
+            err.contains("openai/no-such-model has no price entry"),
+            "{err}"
+        );
+        assert!(refused(&config("ollama", "m", "m")).is_ok());
     }
 
     #[test]
