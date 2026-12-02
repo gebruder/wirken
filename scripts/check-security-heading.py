@@ -35,11 +35,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DENY = ["cargo", "deny", "-f", "json", "--all-features", "check", "advisories"]
 
 
-def advisory_ids(tree):
-    """The advisory ids cargo-deny reports for the tree at `tree`."""
-    run = subprocess.run(DENY, cwd=tree, capture_output=True, text=True)
+def read_deny_output(text):
+    """The advisory ids in cargo-deny's JSON output, and whether the check
+    ran to its summary. A check that reports a yanked crate fails without
+    an advisory id, and still answered."""
     ids = set()
-    for line in (run.stdout + run.stderr).splitlines():
+    answered = False
+    for line in text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -47,12 +49,21 @@ def advisory_ids(tree):
             diag = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if diag.get("type") == "summary":
+            answered = True
         advisory = (diag.get("fields") or {}).get("advisory") or {}
         if "id" in advisory:
             ids.add(advisory["id"])
-    # cargo-deny exits 1 both when it reports advisories and when it could
-    # not run at all; no reported id with a failure is the second case.
-    if run.returncode != 0 and not ids:
+    return ids, answered
+
+
+def advisory_ids(tree):
+    """The advisory ids cargo-deny reports for the tree at `tree`."""
+    run = subprocess.run(DENY, cwd=tree, capture_output=True, text=True)
+    ids, answered = read_deny_output(run.stdout + run.stderr)
+    # cargo-deny exits 1 when it reports anything and when it could not run
+    # at all; only a run that reached its summary answered.
+    if run.returncode != 0 and not answered:
         tail = (run.stderr or run.stdout).strip().splitlines()[-5:]
         sys.exit("cargo deny could not check %s:\n  %s" % (tree, "\n  ".join(tail)))
     return ids

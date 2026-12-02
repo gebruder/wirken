@@ -66,5 +66,25 @@ class ReleaseSection(unittest.TestCase):
         self.assertEqual(module.release_section("# Changelog\n\n## [Unreleased]\n"), (None, ""))
 
 
+class DenyOutput(unittest.TestCase):
+    YANKED = (
+        '{"fields":{"code":"yanked","message":"detected yanked crate"},"type":"diagnostic"}\n'
+        '{"fields":{"advisories":{"errors":1,"helps":0,"notes":0,"warnings":0}},"type":"summary"}\n'
+    )
+
+    def test_a_yanked_crate_is_an_answer_with_no_advisory(self):
+        self.assertEqual(module.read_deny_output(self.YANKED), (set(), True))
+
+    def test_an_advisory_is_read_by_its_id(self):
+        out = (
+            '{"fields":{"code":"vulnerability","advisory":{"id":"RUSTSEC-2026-0001"}},'
+            '"type":"diagnostic"}\n' + self.YANKED
+        )
+        self.assertEqual(module.read_deny_output(out), ({"RUSTSEC-2026-0001"}, True))
+
+    def test_output_with_no_summary_did_not_answer(self):
+        self.assertEqual(module.read_deny_output("error: failed to load Cargo.lock\n"), (set(), False))
+
+
 if __name__ == "__main__":
     unittest.main()
