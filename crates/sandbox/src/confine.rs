@@ -57,15 +57,16 @@ pub struct Rules {
     pub network: Network,
 }
 
-/// The sockets a confined process may open. Under every kind but
-/// [`Network::Host`], `io_uring`, which opens sockets without the
-/// `socket` call, is refused, and so is any x32 system call, which the
-/// per-call rules would not see.
+/// The sockets a confined process may open. `io_uring`, which opens
+/// sockets without the `socket` call, is refused under every kind, and
+/// so is any x32 system call, which the per-call rules would not see.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Network {
-    /// No filter: whatever its user can reach. For the gateway's own
-    /// processes, which speak to the gateway over Unix sockets.
-    Host,
+    /// Sockets of any family, and every `connect` answered by the parent
+    /// under [`ConnectPolicy::Admit`]: an IPv4 or IPv6 one to wherever it
+    /// names, a Unix one only to a path the parent admits. For the
+    /// gateway's own processes, which reach the network and the gateway.
+    Admitted,
     /// No socket of any family, a Unix one included: Landlock below ABI
     /// 9 does not hold a connect to a Unix socket, so the filter is
     /// what keeps it from the container runtime's socket, the session
@@ -191,11 +192,11 @@ fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
     SeccompRule::new(conditions).map_err(|e| format!("seccomp: {e}"))
 }
 
-/// The refusing filter for `network`: `None` for [`Network::Host`].
+/// The refusing filter for `network`.
 fn socket_filter(network: Network) -> Result<Option<BpfProgram>, String> {
     let mut rules = std::collections::BTreeMap::new();
     match network {
-        Network::Host => return Ok(None),
+        Network::Admitted => {}
         // Every call to `socket` matches, whatever its family.
         Network::None => {
             rules.insert(libc::SYS_socket, Vec::new());
@@ -341,18 +342,39 @@ impl NotifyChannel {
     }
 }
 
-/// Answers a [`Network::Proxied`] child's `connect` calls on its own
-/// thread until the child and everything it started are gone: each is
-/// answered with a socket this process connected to `target`, put in
-/// place of the child's at the same descriptor, and the call returns
-/// success. The child's address is never read, so nothing it writes
-/// after the call can change where the connection goes.
+/// What a [`ConnectSupervisor`] does with each `connect`.
+pub enum ConnectPolicy {
+    /// For a [`Network::Proxied`] child: connect a socket of the
+    /// parent's own to `targets`, and put it in place of the child's.
+    /// Each socket connected to the sidecar is named to `connected` by
+    /// its local address before the child is given it.
+    Redirect {
+        targets: ConnectTargets,
+        connected: std::sync::Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
+    },
+    /// For a [`Network::Admitted`] child: connect the child's own
+    /// socket, from the parent. The family is read from the socket, not
+    /// from the address: an IPv4 or IPv6 socket is connected to the
+    /// address it names, a Unix one only to a path in `unix`, compared
+    /// resolved, which is told to `admitted`; any other is refused. The
+    /// socket connected is the one checked, so a descriptor swapped
+    /// after the check gains nothing, and an address rewritten after it
+    /// reaches one the policy admits or nothing.
+    Admit {
+        unix: Vec<PathBuf>,
+        admitted: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
+    },
+}
+
+/// Answers a supervised child's `connect` calls on its own thread until
+/// the child and everything it started are gone, under a
+/// [`ConnectPolicy`]. The call returns what the parent's connect did.
 pub struct ConnectSupervisor {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Where a [`ConnectSupervisor`] connects for the child.
+/// Where a [`ConnectPolicy::Redirect`] connects for the child.
 #[derive(Debug, Clone)]
 pub struct ConnectTargets {
     /// Where every connect goes, unless it names one of `direct`.
@@ -365,39 +387,39 @@ pub struct ConnectTargets {
 }
 
 impl ConnectSupervisor {
-    /// Serve `notify`. Each socket connected to the sidecar is named to
-    /// `connected` by its local address before the child is given it,
-    /// so whoever accepts there can tell its connections from others.
-    pub fn start(
-        notify: OwnedFd,
-        targets: ConnectTargets,
-        connected: std::sync::Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
-    ) -> Self {
+    /// Serve `notify` under `policy`.
+    pub fn start(notify: OwnedFd, policy: ConnectPolicy) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = stop.clone();
+        let policy = std::sync::Arc::new(policy);
         let thread = std::thread::spawn(move || {
-            supervise(&notify, &targets, connected.as_ref(), &stopping);
+            supervise(std::sync::Arc::new(notify), policy, &stopping);
         });
         Self {
             stop,
             thread: Some(thread),
         }
     }
+
+    /// Leave the supervisor serving until the child and what it started
+    /// are gone, without a handle to stop it.
+    pub fn detach(mut self) {
+        drop(self.thread.take());
+    }
 }
 
 impl Drop for ConnectSupervisor {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
             let _ = thread.join();
         }
     }
 }
 
 fn supervise(
-    notify: &OwnedFd,
-    targets: &ConnectTargets,
-    connected: &(dyn Fn(std::net::SocketAddr) + Send + Sync),
+    notify: std::sync::Arc<OwnedFd>,
+    policy: std::sync::Arc<ConnectPolicy>,
     stop: &std::sync::atomic::AtomicBool,
 ) {
     let fd = notify.as_raw_fd();
@@ -422,38 +444,210 @@ fn supervise(
             // The caller went away between the poll and the receive.
             continue;
         }
-        let error = if notif.data.nr == libc::SYS_connect as i32 {
-            let named = if targets.direct.is_empty() {
-                None
-            } else {
-                dialled(&notif)
-            };
-            let (target, sidecar) = match named {
-                Some(addr) if targets.direct.contains(&addr) => (addr, false),
-                _ => (targets.sidecar, true),
-            };
-            let tell = |local: std::net::SocketAddr| {
-                if sidecar {
-                    connected(local);
-                }
-            };
-            match replace_connect(fd, &notif, target, &tell) {
-                Ok(()) => 0,
-                Err(e) => -e.raw_os_error().unwrap_or(libc::ECONNREFUSED),
+        if notif.data.nr != libc::SYS_connect as i32 {
+            answer(fd, notif.id, -libc::EACCES);
+            continue;
+        }
+        match policy.as_ref() {
+            ConnectPolicy::Redirect { targets, connected } => {
+                let named = if targets.direct.is_empty() {
+                    None
+                } else {
+                    dialled(&notif)
+                };
+                let (target, sidecar) = match named {
+                    Some(addr) if targets.direct.contains(&addr) => (addr, false),
+                    _ => (targets.sidecar, true),
+                };
+                let tell = |local: std::net::SocketAddr| {
+                    if sidecar {
+                        connected(local);
+                    }
+                };
+                let error = match replace_connect(fd, &notif, target, &tell) {
+                    Ok(()) => 0,
+                    Err(e) => -e.raw_os_error().unwrap_or(libc::ECONNREFUSED),
+                };
+                answer(fd, notif.id, error);
             }
-        } else {
-            -libc::EACCES
-        };
-        let mut resp = libc::seccomp_notif_resp {
-            id: notif.id,
-            val: 0,
-            error,
-            flags: 0,
-        };
-        // SAFETY: answering the notification received above; one that
-        // is no longer valid fails, which leaves nothing to undo.
-        unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+            // A connect to a remote host can take a while: each on a
+            // thread of its own, holding the descriptor it answers on.
+            ConnectPolicy::Admit { .. } => {
+                let (notify, policy) = (notify.clone(), policy.clone());
+                std::thread::spawn(move || {
+                    let ConnectPolicy::Admit { unix, admitted } = policy.as_ref() else {
+                        return;
+                    };
+                    let error =
+                        match admit_connect(notify.as_raw_fd(), &notif, unix, admitted.as_ref()) {
+                            Ok(()) => 0,
+                            Err(e) => -e.raw_os_error().unwrap_or(libc::EACCES),
+                        };
+                    answer(notify.as_raw_fd(), notif.id, error);
+                });
+            }
+        }
     }
+}
+
+/// Answer notification `id` with `error`, a negative errno or 0.
+fn answer(notify: RawFd, id: u64, error: i32) {
+    let mut resp = libc::seccomp_notif_resp {
+        id,
+        val: 0,
+        error,
+        flags: 0,
+    };
+    // SAFETY: answering a notification received on `notify`; one that is
+    // no longer valid fails, which leaves nothing to undo.
+    unsafe { libc::ioctl(notify, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+}
+
+/// The thread group `tid` belongs to, whose descriptor table it shares.
+fn thread_group(tid: u32) -> std::io::Result<u32> {
+    std::fs::read_to_string(format!("/proc/{tid}/status"))?
+        .lines()
+        .find_map(|l| l.strip_prefix("Tgid:"))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ESRCH))
+}
+
+/// Connect the child's own socket from here, under the admit policy.
+fn admit_connect(
+    notify: RawFd,
+    notif: &libc::seccomp_notif,
+    unix: &[PathBuf],
+    admitted: &(dyn Fn(&Path) + Send + Sync),
+) -> std::io::Result<()> {
+    let last = || std::io::Error::last_os_error();
+    let tgid = thread_group(notif.pid)?;
+    // SAFETY: pidfd_open on a thread group id; the result is owned below.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, tgid as libc::pid_t, 0) };
+    if pidfd < 0 {
+        return Err(last());
+    }
+    // SAFETY: a descriptor just made, owned from here.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
+    // The pid is the caller's still, not a reused one, once this holds.
+    let mut id = notif.id;
+    // SAFETY: NOTIF_ID_VALID on the listener the notification came on.
+    if unsafe { libc::ioctl(notify, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) } != 0 {
+        return Err(last());
+    }
+    // SAFETY: pidfd_getfd copies the child's descriptor into this
+    // process; the result is owned below.
+    let sock = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_getfd,
+            pidfd.as_raw_fd(),
+            notif.data.args[0] as i32,
+            0,
+        )
+    };
+    if sock < 0 {
+        return Err(last());
+    }
+    // SAFETY: a descriptor just made, owned from here.
+    let sock = unsafe { OwnedFd::from_raw_fd(sock as RawFd) };
+    let mut domain: libc::c_int = 0;
+    let mut domain_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt into an int.
+    if unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut domain as *mut libc::c_int).cast(),
+            &mut domain_len,
+        )
+    } != 0
+    {
+        return Err(last());
+    }
+    let mut buf = [0u8; 128];
+    let len = usize::try_from(notif.data.args[2])
+        .unwrap_or(0)
+        .min(buf.len());
+    let local = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: len,
+    };
+    let remote = libc::iovec {
+        iov_base: notif.data.args[1] as *mut libc::c_void,
+        iov_len: len,
+    };
+    // SAFETY: reads `len` bytes of the child's memory into `buf`.
+    let read = unsafe { libc::process_vm_readv(tgid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    if read < 2 {
+        return Err(std::io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    let read = read as usize;
+    let mut admitted_path = None;
+    let (addr, addr_len): (Vec<u8>, usize) = match domain {
+        libc::AF_UNIX => {
+            let path = &buf[2..read];
+            // An abstract name, or none, is not a path that can be
+            // admitted.
+            if path.first().is_none_or(|b| *b == 0) {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+            let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+            let named = PathBuf::from(
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path[..end]),
+            );
+            let named = if named.is_absolute() {
+                named
+            } else {
+                std::fs::read_link(format!("/proc/{tgid}/cwd"))?.join(named)
+            };
+            let resolved = named
+                .canonicalize()
+                .map_err(|_| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+            if !unix.contains(&resolved) {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+            let bytes = resolved.as_os_str().as_encoded_bytes();
+            // SAFETY: a zeroed sockaddr_un is a valid value.
+            let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            if bytes.len() >= sun.sun_path.len() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+            }
+            sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in sun.sun_path.iter_mut().zip(bytes) {
+                *to = *from as libc::c_char;
+            }
+            let size = std::mem::size_of::<libc::sockaddr_un>();
+            // SAFETY: viewing the sockaddr_un's bytes to pass them on.
+            let raw = unsafe {
+                std::slice::from_raw_parts((&sun as *const libc::sockaddr_un).cast::<u8>(), size)
+            };
+            let raw = raw.to_vec();
+            admitted_path = Some(resolved);
+            (raw, size)
+        }
+        // The socket's own family: whatever the address says, it reaches
+        // an address of that family.
+        libc::AF_INET | libc::AF_INET6 => (buf[..read].to_vec(), read),
+        _ => return Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+    };
+    // SAFETY: connect the copied socket to an address this function
+    // built or checked the family of.
+    let rc = unsafe {
+        libc::connect(
+            sock.as_raw_fd(),
+            addr.as_ptr().cast(),
+            addr_len as libc::socklen_t,
+        )
+    };
+    let outcome = if rc == 0 { Ok(()) } else { Err(last()) };
+    let connecting = match &outcome {
+        Ok(()) => true,
+        Err(e) => e.raw_os_error() == Some(libc::EINPROGRESS),
+    };
+    if connecting && let Some(path) = &admitted_path {
+        admitted(path);
+    }
+    outcome
 }
 
 /// Connect a socket of this process to `target` and put it in place of
@@ -623,9 +817,11 @@ impl Prepared {
         let ruleset = ruleset.ok_or("landlock: the ruleset was not created")?;
         let filter = socket_filter(rules.network)?;
         let notify = match (rules.network, channel) {
-            (Network::Proxied, Some(channel)) => Some((notify_filter()?, channel.child_fd())),
-            (Network::Proxied, None) => {
-                return Err("a proxied network needs a notify channel".into());
+            (Network::Proxied | Network::Admitted, Some(channel)) => {
+                Some((notify_filter()?, channel.child_fd()))
+            }
+            (Network::Proxied | Network::Admitted, None) => {
+                return Err("a supervised network needs a notify channel".into());
             }
             _ => None,
         };
@@ -1020,11 +1216,13 @@ mod tests {
         let seen = ours.clone();
         let _supervisor = ConnectSupervisor::start(
             notify,
-            ConnectTargets {
-                sidecar: target,
-                direct: Vec::new(),
+            ConnectPolicy::Redirect {
+                targets: ConnectTargets {
+                    sidecar: target,
+                    direct: Vec::new(),
+                },
+                connected: std::sync::Arc::new(move |a| seen.lock().unwrap().push(a)),
             },
-            std::sync::Arc::new(move |a| seen.lock().unwrap().push(a)),
         );
         let served = std::thread::spawn(move || {
             use std::io::{BufRead, Write};

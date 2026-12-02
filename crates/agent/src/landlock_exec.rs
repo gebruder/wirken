@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use wirken_sandbox::confine::{
-    ConnectSupervisor, ConnectTargets, Network, NotifyChannel, Prepared, Rules,
+    ConnectPolicy, ConnectSupervisor, ConnectTargets, Network, NotifyChannel, Prepared, Rules,
 };
 
 /// The address the proxy variables name. Every connect is answered by
@@ -245,11 +245,13 @@ impl EgressHold {
         });
         self.supervisor = Some(ConnectSupervisor::start(
             notify,
-            ConnectTargets {
-                sidecar: target,
-                direct,
+            ConnectPolicy::Redirect {
+                targets: ConnectTargets {
+                    sidecar: target,
+                    direct,
+                },
+                connected,
             },
-            connected,
         ));
         Ok(())
     }
