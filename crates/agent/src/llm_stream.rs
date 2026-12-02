@@ -78,6 +78,10 @@ impl LlmClient {
         if self.config().auth.is_plan() {
             return self.complete_plan(messages, tools, Some(&tx)).await;
         }
+        // No request goes out without the key its provider needs.
+        if let Some(refusal) = self.config().missing_key(api_key) {
+            return Err(AgentError::Llm(refusal));
+        }
         match self.config().provider.as_str() {
             // Ollama streams on its own `/api/chat`, which honors the
             // context window asked for; its OpenAI bridge drops it and

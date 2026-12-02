@@ -172,7 +172,7 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     };
 
     if api_key.is_none() && provider != "ollama" {
-        anyhow::bail!("No API key available for '{provider}'. Run `wirken setup` to configure.");
+        anyhow::bail!("{}", wirken_agent::llm::no_api_key(provider));
     }
 
     let workspace = cfg.data_dir.join("workspace");
@@ -262,6 +262,9 @@ async fn send_with_agent_config(
     cfg: &wirken_gateway::config::GatewayConfig,
 ) -> Result<()> {
     let llm_config = super::llm_config_for_agent(agent_cfg);
+    if let Some(refusal) = super::agent_without_key(agent_cfg, &llm_config) {
+        anyhow::bail!("{refusal}");
+    }
 
     // A plan agent's entry is a sign-in, not a key: it is read per call
     // through a token source, never handed to the agent as a key.
@@ -314,6 +317,12 @@ async fn send_with_agent_config(
 
     let session_log_concrete = open_signed_session_log(cfg)?;
     let session_log: std::sync::Arc<dyn wirken_audit::SessionLog> = session_log_concrete.clone();
+
+    // The entry named could not be read for this endpoint: refused as an
+    // agent with none attached is, before any request.
+    if let Some(refusal) = llm_config.missing_key(api_key.as_deref()) {
+        anyhow::bail!("agent '{}': {refusal}", agent_cfg.id);
+    }
 
     let perms = open_permission_store(cfg)?;
     let mut agent = Agent::new_with_sandbox(

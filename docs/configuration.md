@@ -124,7 +124,14 @@ bind the channel to it. The plan's models have no documented context window,
 so Wirken assumes a fixed 128,000 tokens for all of them. Sign-in, refresh and
 sign-out: [credentials.md](credentials.md#plan-sign-in-openai).
 
-The API key is resolved from the vault entry `<provider>-api-key`. The model
+The API key is resolved from the vault entry `<provider>-api-key`. No
+request goes out without a key to a provider that authenticates by one:
+`openai` (except on this host, where Privatemode's proxy holds its own),
+`anthropic`, `gemini`, `bedrock`, `tinfoil`, `infomaniak` and `hetzner`.
+`wirken ask` refuses such a call with "No API key available for
+'<provider>'", and an agent on one of them saved with no key attached is
+refused that way by `wirken ask` and stops `wirken run` at start, naming
+`wirken agents set <id> --api-key`. `ollama` and `custom` take none. The model
 an agent runs is operator configuration, not a chat setting: there is no
 user-facing model selector and no chat command switches it. A per-agent
 override in `agent_config.db` takes precedence over this file, so pinning a

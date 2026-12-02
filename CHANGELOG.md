@@ -49,6 +49,14 @@ tagged.
 
 ### Changed
 
+- No request goes out without a key to a provider that authenticates by one
+  (`no_request_goes_out_without_the_key_its_provider_needs`,
+  `the_providers_that_authenticate_by_a_key_need_one`). An agent on such a
+  provider saved with no key attached is refused by `wirken ask`, and stops
+  `wirken run` at start, with the reason the `provider.json` path gives, "No
+  API key available", and the command that attaches one
+  (`an_agent_saved_without_the_key_its_provider_needs_is_refused`). It used to
+  send its requests with no key.
 - The `hetzner` provider is the Hetzner Inference API. `wirken setup` and
   `wirken agents add` write `https://inference.hetzner.com/v1`, where they
   wrote the experiment's `https://inference.hetzner.com/api/v1`, and setup

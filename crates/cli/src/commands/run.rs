@@ -1224,6 +1224,13 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
             // SIEM correlation. `None` when the agent config doesn't
             // name a slot (the api_key was supplied some other way or
             // is absent).
+            // An agent on a provider that needs a key, saved with none
+            // attached, stops the start: no request of it could go out.
+            if let Some(refusal) =
+                super::agent_without_key(&agent_cfg, &super::llm_config_for_agent(&agent_cfg))
+            {
+                anyhow::bail!("{refusal}");
+            }
             let agent_api_key_credential = if agent_cfg.api_key_credential.is_empty() {
                 None
             } else {

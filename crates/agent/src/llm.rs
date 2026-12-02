@@ -77,7 +77,45 @@ fn default_context_window() -> usize {
     32_000
 }
 
+/// Why a call that needs a key and has none is refused, the same
+/// wherever it is refused.
+pub fn no_api_key_reason(provider: &str) -> String {
+    format!("No API key available for '{provider}'.")
+}
+
+/// [`no_api_key_reason`] with the fix for a provider configured by
+/// `wirken setup`.
+pub fn no_api_key(provider: &str) -> String {
+    format!(
+        "{} Run `wirken setup` to configure.",
+        no_api_key_reason(provider)
+    )
+}
+
 impl LlmConfig {
+    /// Whether a request to this provider has to carry a key: the
+    /// hosted providers that authenticate by one, `openai` included
+    /// except on this host, where Privatemode's proxy holds its own.
+    /// `ollama`, `custom` and `privatemode` take none, and a plan
+    /// sign-in brings its bearer through a token source.
+    pub fn needs_api_key(&self) -> bool {
+        if self.auth.is_plan() {
+            return false;
+        }
+        match self.provider.as_str() {
+            "anthropic" | "gemini" | "bedrock" | "tinfoil" | "infomaniak" | "hetzner" => true,
+            "openai" => !plain_http_to_loopback(&self.base_url),
+            _ => false,
+        }
+    }
+
+    /// The refusal for a call this config would send with no key, or
+    /// `None` when it has one or needs none.
+    pub fn missing_key(&self, api_key: Option<&str>) -> Option<String> {
+        (self.needs_api_key() && api_key.is_none_or(str::is_empty))
+            .then(|| no_api_key(&self.provider))
+    }
+
     /// OpenAI defaults
     pub fn openai(model: &str) -> Self {
         Self {
@@ -760,6 +798,10 @@ impl LlmClient {
         self.set_stop_reason(None);
         if self.config.auth.is_plan() {
             return self.complete_plan(messages, tools, None).await;
+        }
+        // No request goes out without the key its provider needs.
+        if let Some(refusal) = self.config.missing_key(api_key) {
+            return Err(AgentError::Llm(refusal));
         }
         match self.config.provider.as_str() {
             "anthropic" => self.complete_anthropic(messages, tools, api_key).await,
@@ -2356,6 +2398,82 @@ pub(crate) fn plain_http_to_loopback(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "http" && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
     })
+}
+
+#[cfg(test)]
+mod missing_key_tests {
+    use super::*;
+
+    /// The hosted providers that authenticate by a key need one;
+    /// `ollama`, `custom`, `privatemode`, `openai` on this host and a
+    /// plan sign-in do not.
+    #[test]
+    fn the_providers_that_authenticate_by_a_key_need_one() {
+        for (provider, base_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("anthropic", "https://api.anthropic.com/v1"),
+            ("gemini", "https://generativelanguage.googleapis.com/v1beta"),
+            (
+                "bedrock",
+                "https://bedrock-runtime.eu-central-1.amazonaws.com",
+            ),
+            ("tinfoil", "https://inference.tinfoil.sh/v1"),
+            ("infomaniak", "https://api.infomaniak.com/1/ai/1/openai"),
+            ("hetzner", "https://inference.hetzner.com/v1"),
+        ] {
+            assert!(
+                LlmConfig::from_provider(provider, base_url, "m").needs_api_key(),
+                "{provider}"
+            );
+        }
+        for (provider, base_url) in [
+            ("ollama", "http://localhost:11434/v1"),
+            ("custom", "https://llm.example.com/v1"),
+            ("privatemode", "http://localhost:8080/v1"),
+            ("openai", "http://localhost:8080/v1"),
+        ] {
+            assert!(
+                !LlmConfig::from_provider(provider, base_url, "m").needs_api_key(),
+                "{provider}"
+            );
+        }
+        assert!(!LlmConfig::plan("m").needs_api_key());
+    }
+
+    /// A call that needs a key and has none, or an empty one, is refused
+    /// before any request, streamed or not, with the same reason the
+    /// `provider.json` path gives. The endpoint is one nothing listens
+    /// on, so a request that went out would fail on the connection.
+    #[tokio::test]
+    async fn no_request_goes_out_without_the_key_its_provider_needs() {
+        let client = LlmClient::new(LlmConfig::from_provider(
+            "hetzner",
+            "http://127.0.0.1:9/v1",
+            "zai-org/GLM-5.3",
+        ))
+        .unwrap();
+        let messages = [Message {
+            role: Role::User,
+            content: "hi".into(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: None,
+            trimmed: false,
+        }];
+        for key in [None, Some("")] {
+            let err = client.complete(&messages, &[], key).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("llm error: {}", no_api_key("hetzner"))
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let err = client
+                .complete_stream(&messages, &[], key, tx)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(&no_api_key("hetzner")), "{err}");
+        }
+    }
 }
 
 #[cfg(test)]

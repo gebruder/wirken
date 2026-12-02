@@ -146,6 +146,22 @@ pub(crate) fn unknown_sandbox_keys(val: &serde_json::Value) -> Vec<String> {
     unknown
 }
 
+/// The refusal for an agent row on a provider that needs a key, saved
+/// with none attached: `wirken ask` and `wirken run` give it before any
+/// request, with the reason the `provider.json` path gives.
+pub fn agent_without_key(
+    agent_cfg: &wirken_gateway::agent_config::AgentConfig,
+    llm: &wirken_agent::llm::LlmConfig,
+) -> Option<String> {
+    (agent_cfg.api_key_credential.is_empty() && llm.needs_api_key()).then(|| {
+        format!(
+            "agent '{id}': {reason} Attach one with `wirken agents set {id} --api-key`.",
+            id = agent_cfg.id,
+            reason = wirken_agent::llm::no_api_key_reason(&agent_cfg.provider)
+        )
+    })
+}
+
 /// The LLM config an agent row describes: its provider, endpoint and
 /// model, the Bedrock region its URL carries, and its tool-calling
 /// override. `wirken run` and `wirken ask` each built this from the row
@@ -1946,5 +1962,60 @@ mod model_listing_tests {
                 .await
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_key_tests {
+    use super::{agent_without_key, llm_config_for_agent};
+    use wirken_gateway::agent_config::AgentConfig;
+
+    fn row(provider: &str, base_url: &str, key: &str) -> AgentConfig {
+        AgentConfig {
+            id: "bot".into(),
+            name: "bot".into(),
+            provider: provider.into(),
+            model: "m".into(),
+            base_url: base_url.into(),
+            api_key_credential: key.into(),
+            channels: vec![],
+            allowed_subagents: Default::default(),
+            tools_enabled: None,
+            preset: None,
+            channel_egress: Default::default(),
+            auth: Default::default(),
+        }
+    }
+
+    /// An agent row on a provider that needs a key, saved with none
+    /// attached, is refused with the `provider.json` path's reason and
+    /// names the command that attaches one. A row with a key, or on a
+    /// provider that takes none, is not.
+    #[test]
+    fn an_agent_saved_without_the_key_its_provider_needs_is_refused() {
+        let keyless = row("hetzner", "https://inference.hetzner.com/v1", "");
+        let refusal = agent_without_key(&keyless, &llm_config_for_agent(&keyless)).unwrap();
+        assert_eq!(
+            refusal,
+            "agent 'bot': No API key available for 'hetzner'. Attach one with \
+             `wirken agents set bot --api-key`."
+        );
+        for ok in [
+            row(
+                "hetzner",
+                "https://inference.hetzner.com/v1",
+                "hetzner-api-key",
+            ),
+            row("custom", "https://llm.example.com/v1", ""),
+            row("ollama", "http://localhost:11434/v1", ""),
+            row("openai", "http://localhost:8080/v1", ""),
+        ] {
+            assert_eq!(
+                agent_without_key(&ok, &llm_config_for_agent(&ok)),
+                None,
+                "{}",
+                ok.provider
+            );
+        }
     }
 }
