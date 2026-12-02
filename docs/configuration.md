@@ -133,7 +133,11 @@ model version means editing one of the two and restarting.
 `hetzner` is the Hetzner Inference API at `https://inference.hetzner.com/v1`,
 run in Hetzner's own data centers in Europe. Its key is an Inference Token
 created in Hetzner Console under the project's Inference tab, stored as
-`hetzner-api-key`. Requests take the OpenAI chat path, streaming included.
+`hetzner-api-key`; a token made for Hetzner's inference experiment is
+refused. Requests take the OpenAI chat path, streaming included. A `hetzner`
+agent or `provider.json` entry on the experiment's base,
+`https://inference.hetzner.com/api/v1`, which answers 404, is moved to `/v1`
+when Wirken next reads it; an agent on `custom` pointed there is not.
 The chat models are `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
 `Aleph-Alpha/Kolibri-1`; `wirken setup` lists what the token's `/models`
 returns. Wirken assumes a 262,144-token window for every Hetzner model,

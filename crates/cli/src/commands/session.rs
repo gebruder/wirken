@@ -468,6 +468,9 @@ pub async fn verify(
         )
     } else {
         // Fall back to provider.json (the default agent's config).
+        if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir) {
+            tracing::warn!("{e}");
+        }
         let provider_path = cfg.data_dir.join("provider.json");
         if !provider_path.exists() {
             eprintln!("  No agent '{agent_id}' configured. Run `wirken setup` first.");

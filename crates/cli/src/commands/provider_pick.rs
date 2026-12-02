@@ -58,7 +58,7 @@ pub(crate) fn endpoint_check(url: &str) -> Result<(), String> {
 }
 
 /// The Hetzner Inference API's OpenAI-compatible base.
-pub const HETZNER_BASE_URL: &str = "https://inference.hetzner.com/v1";
+pub const HETZNER_BASE_URL: &str = wirken_gateway::agent_config::HETZNER_BASE_URL;
 
 pub fn default_base_url(provider: &str) -> Option<&'static str> {
     match provider {

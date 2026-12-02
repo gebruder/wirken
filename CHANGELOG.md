@@ -12,6 +12,10 @@ tagged.
 
 ### Operator notes
 
+- Hetzner refuses a token made for its inference experiment. A `hetzner`
+  configuration needs an Inference Token from Hetzner Console:
+  `wirken credentials rotate hetzner-api-key`. Its base URL moves to
+  `https://inference.hetzner.com/v1` by itself.
 - Under a budget with a USD ceiling, in alert or block mode, a model call to
   a provider with a price list (`openai`, `anthropic`, `gemini`, `bedrock`,
   `hetzner`) is refused when its model has no price entry, or has one in a
@@ -44,10 +48,11 @@ tagged.
   wrote the experiment's `https://inference.hetzner.com/api/v1`, and setup
   points at an Inference Token in Hetzner Console
   (`every_flag_provider_has_an_endpoint_or_needs_one`,
-  `hetzner_streams_with_bearer_to_v1_url`). An agent or `provider.json`
-  written before keeps `/api/v1`, which Hetzner's documentation no longer
-  names; `wirken agents set <id> --base-url https://inference.hetzner.com/v1`
-  moves an agent, and `wirken setup` rewrites `provider.json`.
+  `hetzner_streams_with_bearer_to_v1_url`). `/api/v1` answers 404: a
+  `hetzner` agent, `provider.json` or channel override on it is moved to
+  `/v1` when the agent store opens and before `provider.json` is read
+  (`hetzner_on_the_experiment_base_moves_to_v1_and_custom_stays`). An agent
+  on `custom` pointed there is not touched.
 
 ## [3.6.5] - 2026-12-02
 

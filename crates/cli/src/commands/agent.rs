@@ -94,6 +94,10 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
         );
     }
 
+    // A hetzner entry on the experiment's base answers 404: moved first.
+    if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir) {
+        tracing::warn!("{e}");
+    }
     let provider_path = cfg.data_dir.join("provider.json");
     if !provider_path.exists() {
         anyhow::bail!("No AI provider configured. Run `wirken setup` first.");

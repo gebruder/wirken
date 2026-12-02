@@ -165,6 +165,75 @@ pub struct AgentConfig {
     pub auth: ProviderAuth,
 }
 
+/// The Hetzner Inference API's OpenAI-compatible base.
+pub const HETZNER_BASE_URL: &str = "https://inference.hetzner.com/v1";
+
+/// The base the Hetzner inference experiment was reached at, which
+/// earlier releases' setup wrote. The Inference API answers it with
+/// 404.
+pub const HETZNER_EXPERIMENT_BASE_URL: &str = "https://inference.hetzner.com/api/v1";
+
+fn is_hetzner_experiment_base(url: &str) -> bool {
+    url.trim_end_matches('/') == HETZNER_EXPERIMENT_BASE_URL
+}
+
+/// What [`move_hetzner_provider_json`] and the store's open tell an
+/// operator whose Hetzner configuration they moved.
+const HETZNER_TOKEN_NOTE: &str = "a token made for the inference experiment is refused; \
+     store an Inference Token from Hetzner Console with `wirken credentials rotate \
+     hetzner-api-key`, or `wirken agents set <id> --api-key` for an agent with its own key";
+
+/// Move `provider.json` in `data_dir`, and each of its
+/// `channel_overrides`, from the Hetzner experiment's base to
+/// [`HETZNER_BASE_URL`] where its provider is `hetzner`. Any other
+/// provider, a `custom` one pointed at Hetzner included, is left as it
+/// is. The file is replaced whole, owner-only, so a reader sees the old
+/// file or the new one. Returns how many entries moved; an absent or
+/// unreadable file moves none.
+pub fn move_hetzner_provider_json(data_dir: &Path) -> Result<usize, GatewayError> {
+    let path = data_dir.join("provider.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(0);
+    };
+    let mut moved = 0;
+    let mut move_entry = |entry: &mut serde_json::Value| {
+        if entry.get("provider").and_then(|p| p.as_str()) == Some("hetzner")
+            && entry
+                .get("base_url")
+                .and_then(|u| u.as_str())
+                .is_some_and(is_hetzner_experiment_base)
+        {
+            entry["base_url"] = HETZNER_BASE_URL.into();
+            moved += 1;
+        }
+    };
+    move_entry(&mut json);
+    if let Some(overrides) = json
+        .get_mut("channel_overrides")
+        .and_then(|o| o.as_object_mut())
+    {
+        overrides.values_mut().for_each(&mut move_entry);
+    }
+    if moved == 0 {
+        return Ok(0);
+    }
+    let body = serde_json::to_string_pretty(&json)
+        .map_err(|e| GatewayError::Config(format!("serialize provider.json: {e}")))?;
+    let staged = data_dir.join(".provider.json.moving");
+    crate::org::write_with_secret_perms(&staged, body.as_bytes())
+        .and_then(|()| std::fs::rename(&staged, &path))
+        .map_err(|e| GatewayError::Config(format!("rewrite {}: {e}", path.display())))?;
+    tracing::warn!(
+        "provider.json: moved {moved} hetzner entr{} from {HETZNER_EXPERIMENT_BASE_URL}, which \
+         answers 404, to {HETZNER_BASE_URL}; {HETZNER_TOKEN_NOTE}",
+        if moved == 1 { "y" } else { "ies" }
+    );
+    Ok(moved)
+}
+
 /// Persistent registry of agent configurations.
 pub struct AgentConfigStore {
     conn: Connection,
@@ -286,6 +355,44 @@ impl AgentConfigStore {
             && !e.to_string().contains("duplicate column")
         {
             return Err(e.into());
+        }
+
+        // Hetzner agents an earlier setup pointed at the experiment's
+        // base, which the Inference API answers with 404. A `custom`
+        // agent pointed there is the operator's own endpoint and stays.
+        let moved: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, base_url FROM agents WHERE provider = 'hetzner' ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut moved = Vec::new();
+            for row in rows {
+                let (id, base_url) = row?;
+                if is_hetzner_experiment_base(&base_url) {
+                    moved.push(id);
+                }
+            }
+            moved
+        };
+        for id in &moved {
+            conn.execute(
+                "UPDATE agents SET base_url = ?1 WHERE id = ?2",
+                params![HETZNER_BASE_URL, id],
+            )?;
+        }
+        if !moved.is_empty() {
+            tracing::warn!(
+                "agents {}: moved from {HETZNER_EXPERIMENT_BASE_URL}, which answers 404, to \
+                 {HETZNER_BASE_URL}; {HETZNER_TOKEN_NOTE}",
+                moved.join(", ")
+            );
+        }
+        if let Some(data_dir) = db_path.parent()
+            && let Err(e) = move_hetzner_provider_json(data_dir)
+        {
+            tracing::warn!("{e}");
         }
 
         Ok(Self { conn })
@@ -887,6 +994,94 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
+
+    fn agent(id: &str, provider: &str, base_url: &str) -> AgentConfig {
+        AgentConfig {
+            id: id.into(),
+            name: id.into(),
+            provider: provider.into(),
+            model: "m".into(),
+            base_url: base_url.into(),
+            api_key_credential: String::new(),
+            channels: vec![],
+            allowed_subagents: Default::default(),
+            tools_enabled: None,
+            preset: None,
+            channel_egress: Default::default(),
+            auth: Default::default(),
+        }
+    }
+
+    /// A hetzner agent or provider.json entry on the experiment's base,
+    /// which answers 404, is moved to the Inference API's `/v1` when the
+    /// store opens, a trailing slash included and a channel override's
+    /// too. A `custom` entry pointed at the same base is the operator's
+    /// own and is not touched, nor is any other provider. The rewritten
+    /// file keeps its other keys and is owner-only.
+    #[test]
+    fn hetzner_on_the_experiment_base_moves_to_v1_and_custom_stays() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("agent_config.db");
+        let store = AgentConfigStore::open(&db).unwrap();
+        for config in [
+            agent("old", "hetzner", HETZNER_EXPERIMENT_BASE_URL),
+            agent("slash", "hetzner", "https://inference.hetzner.com/api/v1/"),
+            agent("new", "hetzner", HETZNER_BASE_URL),
+            agent("mine", "custom", HETZNER_EXPERIMENT_BASE_URL),
+        ] {
+            store.register(&config).unwrap();
+        }
+        drop(store);
+        let provider = tmp.path().join("provider.json");
+        std::fs::write(
+            &provider,
+            serde_json::json!({
+                "provider": "hetzner",
+                "model": "zai-org/GLM-5.3",
+                "base_url": HETZNER_EXPERIMENT_BASE_URL,
+                "channel_overrides": {
+                    "signal": { "provider": "hetzner", "base_url": HETZNER_EXPERIMENT_BASE_URL },
+                    "slack": { "provider": "custom", "base_url": HETZNER_EXPERIMENT_BASE_URL },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = AgentConfigStore::open(&db).unwrap();
+        for (id, base_url) in [
+            ("old", HETZNER_BASE_URL),
+            ("slash", HETZNER_BASE_URL),
+            ("new", HETZNER_BASE_URL),
+            ("mine", HETZNER_EXPERIMENT_BASE_URL),
+        ] {
+            assert_eq!(store.get(id).unwrap().base_url, base_url, "{id}");
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&provider).unwrap()).unwrap();
+        assert_eq!(json["base_url"], HETZNER_BASE_URL);
+        assert_eq!(json["model"], "zai-org/GLM-5.3");
+        assert_eq!(
+            json["channel_overrides"]["signal"]["base_url"],
+            HETZNER_BASE_URL
+        );
+        assert_eq!(
+            json["channel_overrides"]["slack"]["base_url"],
+            HETZNER_EXPERIMENT_BASE_URL
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&provider).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Nothing left to move: the file is not rewritten again.
+        assert_eq!(move_hetzner_provider_json(tmp.path()).unwrap(), 0);
+        let other =
+            serde_json::json!({ "provider": "openai", "base_url": HETZNER_EXPERIMENT_BASE_URL });
+        std::fs::write(&provider, other.to_string()).unwrap();
+        assert_eq!(move_hetzner_provider_json(tmp.path()).unwrap(), 0);
+    }
 
     #[test]
     fn register_and_get_agent() {
