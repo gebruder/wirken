@@ -81,7 +81,7 @@ rand = "0.10"
 
 # Keychain
 security-framework = "3.7"
-secret-service = "5.1"
+secret-service = "6.0"
 
 # IPC
 capnp = "0.28"
