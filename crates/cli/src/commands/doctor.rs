@@ -459,7 +459,10 @@ fn landlock_words() -> String {
             return format!("not offered by this kernel; sandbox mode landlock needs ABI {need}");
         }
         let fits = if abi >= need {
-            format!("sandbox mode landlock runs with it (needs ABI {need})")
+            format!(
+                "sandbox mode landlock runs exec and proxy run clients with it (needs ABI \
+                 {need})"
+            )
         } else {
             format!("sandbox mode landlock needs ABI {need} and refuses exec")
         };
