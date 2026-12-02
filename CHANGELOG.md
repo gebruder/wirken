@@ -137,6 +137,13 @@ tagged.
   instruction files are held read-only by Landlock
   (`signed_instruction_files_are_held_read_only_on_the_host`). `--image` is
   optional, and refused under `landlock`.
+- Sandbox mode `kata` runs `exec`, and each contained MCP server, in a
+  virtual machine with its own kernel on Kata Containers, registered with
+  Docker as `kata`, with the container settings, networks, sidecar and relay
+  of `exec-only` (`kata_runs_under_the_kata_runtime_or_is_refused`). Kata
+  does not apply the seccomp profile inside the guest by default, and the
+  `observation_sources` row says so. `wirken doctor` says whether `kata` is
+  registered.
 - Under sandbox mode `landlock`, a credential granted to an agent's `exec` is
   carried by the gateway answering the command's connects: a connect to the
   relay port reaches the credential routes, with the rows, refusals and

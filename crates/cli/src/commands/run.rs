@@ -574,9 +574,15 @@ fn prompt_vault_passphrase(cache: &mut Option<String>) -> String {
 /// The lines the gateway prints at start about where `exec` runs.
 fn exec_runtime_lines(status: &wirken_agent::sandbox::RuntimeStatus) -> Vec<String> {
     let mut lines = vec![format!("Sandbox: {status}")];
-    if status.mode == wirken_agent::sandbox::SandboxMode::GVisor {
+    let isolated = match status.mode {
+        wirken_agent::sandbox::SandboxMode::GVisor => Some("gVisor"),
+        wirken_agent::sandbox::SandboxMode::Kata => Some("Kata"),
+        _ => None,
+    };
+    if let Some(isolated) = isolated {
         lines.push(format!(
-            "Sandbox: egress sidecars run under the container runtime's default ({}), not gVisor",
+            "Sandbox: egress sidecars run under the container runtime's default ({}), not \
+             {isolated}",
             status.sidecar_runtime.as_deref().unwrap_or("unknown")
         ));
     }

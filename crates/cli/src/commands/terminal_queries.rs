@@ -48,6 +48,7 @@ fn mode_word(mode: wirken_audit::SandboxModeLabel) -> &'static str {
         wirken_audit::SandboxModeLabel::Gvisor => "gvisor",
         wirken_audit::SandboxModeLabel::Off => "off",
         wirken_audit::SandboxModeLabel::Landlock => "landlock",
+        wirken_audit::SandboxModeLabel::Kata => "kata",
     }
 }
 

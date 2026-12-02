@@ -119,7 +119,7 @@ pub struct StdioTransport {
 }
 
 /// The confinement an MCP server run with the sandbox off gets on the
-/// host: Landlock and the network-socket filter, built, the scratch
+/// host: Landlock and the socket filter, built, the scratch
 /// directory it may write, and what to name when it is refused a path.
 pub struct Floor {
     #[cfg(target_os = "linux")]

@@ -596,6 +596,9 @@ pub enum SandboxModeLabel {
     /// `exec` runs on the host under Landlock and a seccomp filter that
     /// refuses network sockets, with no container runtime.
     Landlock,
+    /// `exec` runs in a container in a virtual machine of its own, on
+    /// Kata Containers.
+    Kata,
 }
 
 /// What actually ran an `exec`, reported by the code that dispatched
@@ -609,6 +612,8 @@ pub enum SandboxRuntimeLabel {
     Gvisor,
     /// The gateway's own process tree. No container.
     Host,
+    /// A container in a virtual machine, on Docker's `kata` runtime.
+    Kata,
 }
 
 /// One recorder a lane is watched by, and whether it is live for it:
@@ -2804,7 +2809,7 @@ pub enum SessionEvent {
         server_name: String,
         agent_id: String,
         /// The confinement it runs under on the host: the Landlock ABI
-        /// and the network-socket filter. Absent where there is none.
+        /// and the socket filter. Absent where there is none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         floor: Option<String>,
     },

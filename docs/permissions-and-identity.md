@@ -182,8 +182,9 @@ model's claim (unverified): Just checking the build script so the summary is acc
   and no channel policy applies.
 - `runtime`: for an `exec`, the container runtime the gateway's sandbox
   settings give it, in words: `gVisor (runsc)` under `"mode": "gvisor"`,
-  `Docker default runtime (runc)` under `exec-only`, `this host, no
-  container` under `off`. There is no fallback between them: a `gvisor`
+  `Kata Containers (kata), a virtual machine` under `kata`, `Docker default
+  runtime (runc)` under `exec-only`, `this host under Landlock` under
+  `landlock`, `this host, no container` under `off`. There is no fallback between them: a `gvisor`
   mode whose `runsc` runtime is missing refuses `exec`. The gateway
   sends the value; a value the surface does not know is shown as sent.
 - `in reply to`: the message that triggered the turn.

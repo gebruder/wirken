@@ -851,11 +851,20 @@ impl ToolRegistry {
             } else {
                 source("exec_sandbox", true, self.sandbox_config.mode.config_name())
             },
-            source(
-                "container_syscalls",
-                false,
-                "a syscall the exec seccomp profile refuses is not recorded",
-            ),
+            if self.sandbox_config.mode == SandboxMode::Kata {
+                source(
+                    "container_syscalls",
+                    false,
+                    "the exec seccomp profile is not applied inside the virtual machine, whose \
+                     own kernel is the boundary; no syscall is recorded",
+                )
+            } else {
+                source(
+                    "container_syscalls",
+                    false,
+                    "a syscall the exec seccomp profile refuses is not recorded",
+                )
+            },
             self.landlock_source(),
             match crate::exec_credentials::card_words(&self.exec_grants()) {
                 Some(words) => source(

@@ -68,6 +68,11 @@ pub enum SandboxMode {
     /// the Landlock ABI the rules need refuses `exec`; it never runs
     /// unconfined.
     Landlock,
+    /// Only the `exec` tool runs in a container in a virtual machine of
+    /// its own, on Kata Containers (the `kata` runtime): the guest has
+    /// its own kernel, so a kernel exploit reaches the guest, not the
+    /// host. Requires `kata` registered as a Docker runtime.
+    Kata,
 }
 
 impl SandboxMode {
@@ -80,9 +85,10 @@ impl SandboxMode {
             "exec-only" => Ok(Self::ExecOnly),
             "gvisor" => Ok(Self::GVisor),
             "landlock" => Ok(Self::Landlock),
+            "kata" => Ok(Self::Kata),
             "off" => Ok(Self::Off),
             other => Err(format!(
-                "unknown sandbox mode {other:?}: the modes are \"exec-only\", \"gvisor\", \"landlock\" and \"off\""
+                "unknown sandbox mode {other:?}: the modes are \"exec-only\", \"gvisor\", \"kata\", \"landlock\" and \"off\""
             )),
         }
     }
@@ -95,7 +101,7 @@ impl SandboxMode {
             None => Ok(Self::default()),
             Some(serde_json::Value::String(mode)) => Self::parse(mode),
             Some(other) => Err(format!(
-                "unknown sandbox mode {other}: the modes are \"exec-only\", \"gvisor\", \"landlock\" and \"off\""
+                "unknown sandbox mode {other}: the modes are \"exec-only\", \"gvisor\", \"kata\", \"landlock\" and \"off\""
             )),
         }
     }
@@ -116,6 +122,7 @@ impl SandboxMode {
             Self::ExecOnly => "exec-only",
             Self::GVisor => "gvisor",
             Self::Landlock => "landlock",
+            Self::Kata => "kata",
         }
     }
 
@@ -126,6 +133,7 @@ impl SandboxMode {
             Self::ExecOnly => wirken_audit::SandboxModeLabel::ExecOnly,
             Self::GVisor => wirken_audit::SandboxModeLabel::Gvisor,
             Self::Landlock => wirken_audit::SandboxModeLabel::Landlock,
+            Self::Kata => wirken_audit::SandboxModeLabel::Kata,
         }
     }
 
@@ -133,6 +141,7 @@ impl SandboxMode {
     pub fn runtime_name(self) -> Option<String> {
         match self {
             Self::GVisor => Some("runsc".to_string()),
+            Self::Kata => Some("kata".to_string()),
             _ => None,
         }
     }
@@ -237,7 +246,7 @@ impl RuntimeStatus {
             (SandboxMode::ExecOnly, None) => {
                 unavailable(None, "the container runtime is not reachable")
             }
-            (SandboxMode::GVisor, None) => unavailable(
+            (SandboxMode::GVisor | SandboxMode::Kata, None) => unavailable(
                 mode.runtime_name(),
                 "the container runtime is not reachable",
             ),
@@ -248,7 +257,7 @@ impl RuntimeStatus {
                 reason: None,
                 sidecar_runtime,
             },
-            (SandboxMode::GVisor, Some(d)) => {
+            (SandboxMode::GVisor | SandboxMode::Kata, Some(d)) => {
                 let runtime = mode.runtime_name();
                 if d.registered.iter().any(|r| Some(r) == runtime.as_ref()) {
                     Self {
@@ -259,9 +268,10 @@ impl RuntimeStatus {
                         sidecar_runtime,
                     }
                 } else {
+                    let name = runtime.clone().unwrap_or_default();
                     unavailable(
                         runtime,
-                        "runsc is not registered with the container runtime",
+                        &format!("{name} is not registered with the container runtime"),
                     )
                 }
             }
@@ -273,11 +283,12 @@ impl RuntimeStatus {
         match (self.mode, self.runtime.as_deref()) {
             (SandboxMode::Off, _) => "this host, no container".to_string(),
             (SandboxMode::GVisor, _) => "gVisor (runsc)".to_string(),
+            (SandboxMode::Kata, _) => "Kata Containers (kata), a virtual machine".to_string(),
             (SandboxMode::Landlock, Some(abi)) => {
-                format!("this host under Landlock ({abi}) and a network-socket filter")
+                format!("this host under Landlock ({abi}) and a socket filter")
             }
             (SandboxMode::Landlock, None) => {
-                "this host under Landlock and a network-socket filter".to_string()
+                "this host under Landlock and a socket filter".to_string()
             }
             (SandboxMode::ExecOnly, Some(name)) => format!("Docker default runtime ({name})"),
             (SandboxMode::ExecOnly, None) => "Docker default runtime".to_string(),
@@ -336,6 +347,7 @@ pub fn read_sandbox_json(data_dir: &std::path::Path) -> Result<Option<serde_json
 pub fn runtime_label(runtime: Option<&str>) -> wirken_audit::SandboxRuntimeLabel {
     match runtime {
         Some("runsc") => wirken_audit::SandboxRuntimeLabel::Gvisor,
+        Some("kata") => wirken_audit::SandboxRuntimeLabel::Kata,
         _ => wirken_audit::SandboxRuntimeLabel::Docker,
     }
 }
@@ -474,6 +486,9 @@ pub struct RuntimeFacts {
     /// `runsc` is registered with the daemon, so a container can be
     /// started under gVisor.
     pub runsc: bool,
+    /// `kata` is registered with the daemon, so a container can be
+    /// started in a virtual machine.
+    pub kata: bool,
 }
 
 impl RuntimeFacts {
@@ -508,15 +523,13 @@ impl RuntimeFacts {
             .flatten()
             .any(|o| o.split(',').any(|kv| kv == "name=rootless"));
         let windows = cfg!(not(unix)) || info.os_type.as_deref() == Some("windows");
-        let runsc = info
-            .runtimes
-            .as_ref()
-            .is_some_and(|r| r.contains_key("runsc"));
+        let registered = |name: &str| info.runtimes.as_ref().is_some_and(|r| r.contains_key(name));
         Self {
             podman,
             rootless,
             windows,
-            runsc,
+            runsc: registered("runsc"),
+            kata: registered("kata"),
         }
     }
 
@@ -651,6 +664,36 @@ mod tests {
     /// `gvisor` without runsc, and any container mode without a daemon,
     /// is unavailable with the reason. It is never the default runtime
     /// in place of the one named.
+    /// `kata` is its own mode: the `kata` runtime where the daemon has it
+    /// registered, a refusal naming it where not.
+    #[test]
+    fn kata_runs_under_the_kata_runtime_or_is_refused() {
+        assert_eq!(SandboxMode::parse("kata"), Ok(SandboxMode::Kata));
+        assert_eq!(SandboxMode::Kata.config_name(), "kata");
+        assert_eq!(SandboxMode::Kata.runtime_name().as_deref(), Some("kata"));
+        assert_eq!(
+            runtime_label(Some("kata")),
+            wirken_audit::SandboxRuntimeLabel::Kata
+        );
+        let with =
+            RuntimeStatus::resolve(SandboxMode::Kata, Some(&daemon("runc", &["runc", "kata"])));
+        assert!(with.available);
+        assert_eq!(with.sidecar_runtime.as_deref(), Some("runc"));
+        assert_eq!(
+            with.statement(),
+            "exec runs under Kata Containers (kata), a virtual machine (sandbox mode kata)"
+        );
+        let without = RuntimeStatus::resolve(SandboxMode::Kata, Some(&daemon("runc", &["runc"])));
+        assert!(!without.available);
+        assert!(
+            without
+                .statement()
+                .contains("kata is not registered with the container runtime"),
+            "{}",
+            without.statement()
+        );
+    }
+
     #[test]
     fn a_missing_runtime_is_unavailable_not_replaced() {
         let no_runsc =

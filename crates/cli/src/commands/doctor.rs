@@ -424,6 +424,18 @@ pub async fn run() -> Result<()> {
                 print_ok();
                 println!("    Not installed (optional)");
             }
+
+            // Kata Containers, for sandbox mode `kata`.
+            print_check("Kata Containers (kata)", "sandbox");
+            print_ok();
+            if wirken_agent::sandbox::detect_kata().await {
+                println!(
+                    "    Available as Docker runtime: sandbox mode kata runs exec in a virtual \
+                     machine"
+                );
+            } else {
+                println!("    Not installed (optional)");
+            }
         }
         None => {
             print_ok();

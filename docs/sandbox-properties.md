@@ -13,7 +13,7 @@ adapter and the MCP proxy under, whatever the mode, in
 
 ## Modes
 
-`SandboxMode` is the operator-facing knob. Four values, one default
+`SandboxMode` is the operator-facing knob. Five values, one default
 ([`crates/sandbox/src/lib.rs:42-60`](../crates/sandbox/src/lib.rs), re-exported
 at [`crates/agent/src/sandbox.rs:40`](../crates/agent/src/sandbox.rs)):
 
@@ -21,10 +21,11 @@ at [`crates/agent/src/sandbox.rs:40`](../crates/agent/src/sandbox.rs)):
 |---|---|---|---|
 | `ExecOnly` | yes (since 0.7.5) | Docker `runc` | The `exec` tool runs in an ephemeral container with the hardening below. Other tools run on the host. |
 | `GVisor` | no | Docker `runsc` | Same container settings; the OCI runtime is gVisor. Every guest syscall is intercepted by gVisor's userspace kernel (`Sentry`) instead of reaching the host kernel directly. The seccomp profile is not applied to the workload; see [gVisor delta](#gvisor-delta-sandboxmodegvisor). |
+| `Kata` | no | Docker `kata` | Same container settings; the OCI runtime is Kata Containers, which starts each container in a virtual machine with its own kernel. See [Kata mode](#kata-mode-sandboxmodekata). |
 | `Landlock` | no | none: Linux Landlock and seccomp | The `exec` tool runs on this host with no container runtime, as a child confined before it execs. See [Landlock mode](#landlock-mode-sandboxmodelandlock). |
 | `Off` | no | none | No sandboxing. Opt-in via `"mode":"off"` in `~/.wirken/sandbox.json`. The shell process runs as the agent's UID with the agent's privileges. |
 
-A `mode` that is none of the four is refused when `sandbox.json` is
+A `mode` that is none of the five is refused when `sandbox.json` is
 loaded, with an error naming the file and the value, and `wirken run` does
 not start. A missing file, or one with no `mode` key, is `ExecOnly`
 (`SandboxMode::from_sandbox_json`, `crates/sandbox/src/lib.rs`).
@@ -237,7 +238,7 @@ worth being able to see afterwards. A call refused at the gate records no
 `sandbox` at all, which is a different answer from `host`: nothing ran
 anywhere. A call cut at the timeout still records where it ran.
 
-## Container hardening (applies to ExecOnly and GVisor)
+## Container hardening (applies to ExecOnly, GVisor and Kata)
 
 [`crates/agent/src/sandbox.rs:876-910`](../crates/agent/src/sandbox.rs)
 (`build_host_config`) chooses the network, DNS, bind and runtime values for
@@ -436,6 +437,36 @@ in `crates/agent/src/tests.rs` run an `exec` under `runsc`. The CI job
 `Sandbox under runsc` installs runsc and sets `WIRKEN_TEST_REQUIRE_RUNSC=1`,
 under which they fail where `runsc` is missing. Without that variable they
 print `skipping:` and pass on a host with no `runsc`.
+
+## Kata mode (`SandboxMode::Kata`)
+
+When mode is `Kata`, `runtime_name()` returns `Some("kata")` and Docker
+launches the `exec` container, and each contained MCP server's container,
+under the runtime registered as `kata`: Kata Containers starts the container
+in a virtual machine on KVM with a guest kernel of its own, so a kernel
+exploit from the workload reaches the guest's kernel, not the host's. The
+container settings above are sent as for `ExecOnly` and hold inside the
+guest: a read-only root, every capability dropped, `no-new-privileges`, the
+operator's uid, the memory and process limits, the workspace bind. Egress
+sidecars stay on the daemon's default runtime, so the per-exec internal
+network, the sidecar, the broker and a granted credential's relay work as
+under `ExecOnly`; the startup output says so. A daemon without `kata`
+registered refuses `exec` with that reason (`RuntimeStatus::resolve`,
+`crates/sandbox/src/lib.rs`), and a contained MCP server likewise.
+
+Kata does not apply the seccomp profile inside the guest unless its own
+configuration enables it (`disable_guest_seccomp`), and by default it does
+not: the guest kernel is the boundary, and each session's
+`observation_sources` row says so under `container_syscalls`.
+
+Registering it: install Kata Containers and add
+`"kata": {"runtimeType": "io.containerd.kata.v2"}` to the `runtimes` of
+`/etc/docker/daemon.json`, with `containerd-shim-kata-v2` on the daemon's
+`PATH`. Verified with Docker 29.10.1 and Kata Containers 4.4.0, whose shim is
+at `/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`: an `exec` saw guest
+kernel 6.18.62 on a 7.0 host, reached a credential's route through the relay
+and was refused the bound host directly, as under `ExecOnly`. `wirken doctor`
+says whether `kata` is registered.
 
 ## What is not enforced
 

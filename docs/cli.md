@@ -251,8 +251,10 @@ is withdrawn and recorded as refused with the reason
 `terminal client disconnected`.
 
 The runtime is the one the gateway's sandbox settings for the agent give
-`exec`: `gVisor (runsc)` under `"mode": "gvisor"`, Docker's default runtime
-(runc) under `exec-only`, and the host under `off`. There is no fallback
+`exec`: `gVisor (runsc)` under `"mode": "gvisor"`, `Kata Containers (kata), a
+virtual machine` under `kata`, Docker's default runtime (runc) under
+`exec-only`, the host under Landlock under `landlock`, and the host under
+`off`. There is no fallback
 between them: a `gvisor` mode whose `runsc` runtime is missing refuses
 `exec`. The gateway sends the value; the chat names it and never guesses.
 

@@ -1620,6 +1620,17 @@ pub async fn detect_image(image: &str) -> bool {
 
 /// Detect if gVisor (runsc) is available as a Docker runtime.
 /// Checks both that Docker is running and that `runsc` is listed in its runtimes.
+/// Whether `kata` is registered as a Docker runtime.
+pub async fn detect_kata() -> bool {
+    let Ok(docker) = Docker::connect_with_local_defaults() else {
+        return false;
+    };
+    let Ok(info) = docker.info().await else {
+        return false;
+    };
+    info.runtimes.is_some_and(|r| r.contains_key("kata"))
+}
+
 pub async fn detect_gvisor() -> bool {
     let Ok(docker) = Docker::connect_with_local_defaults() else {
         return false;

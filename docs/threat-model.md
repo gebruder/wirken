@@ -452,6 +452,11 @@ What each control leaves outside it, stated once. Other pages link here.
 - Under `exec-only` the container shares the host kernel, with no
   capabilities, `no-new-privileges`, a read-only root, 512 MB, 256 PIDs and
   the shipped seccomp profile.
+- Under `kata` the container runs in a virtual machine with its own kernel,
+  on Kata Containers: a kernel exploit from the workload reaches the guest's
+  kernel. The seccomp profile is sent and Kata does not apply it inside the
+  guest by default; egress sidecars run under the daemon's default runtime
+  ([sandbox-properties.md](sandbox-properties.md#kata-mode-sandboxmodekata)).
 - Under `gvisor` the container runs under `runsc`. The seccomp profile is
   sent with the container and `runsc` does not apply it to the workload:
   `unshare -Ur` succeeds, and so does a tmpfs mount inside a new user and

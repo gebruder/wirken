@@ -939,7 +939,7 @@ pub(crate) async fn start_stdio(
                 .map_err(|e| {
                     StartError::Failed(ProxyError::Mcp(format!(
                         "MCP server '{}' with \"sandbox\": \"off\" runs under Landlock and \
-                         a network-socket filter, and this host cannot give them: {e}",
+                         a socket filter, and this host cannot give them: {e}",
                         entry.server
                     )))
                 })?;

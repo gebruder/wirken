@@ -59,9 +59,10 @@ pub fn describe(
              read-only, nothing else), {}",
             landlock_network(egress)
         ),
-        SandboxMode::ExecOnly | SandboxMode::GVisor => {
+        SandboxMode::ExecOnly | SandboxMode::GVisor | SandboxMode::Kata => {
             let label = match config.mode {
                 SandboxMode::GVisor => "gvisor",
+                SandboxMode::Kata => "kata, in a virtual machine",
                 _ => "exec_only",
             };
             format!(
@@ -80,7 +81,7 @@ pub fn network_words(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy
     match config.mode {
         SandboxMode::Off => "the host's own network".to_string(),
         SandboxMode::Landlock => landlock_network(egress),
-        SandboxMode::ExecOnly | SandboxMode::GVisor => network(config, egress),
+        SandboxMode::ExecOnly | SandboxMode::GVisor | SandboxMode::Kata => network(config, egress),
     }
 }
 
@@ -148,6 +149,7 @@ fn network(config: &SandboxConfig, egress: Option<&SandboxEgressPolicy>) -> Stri
 pub fn runtime_name(mode: SandboxModeLabel) -> &'static str {
     match mode {
         SandboxModeLabel::Gvisor => "gvisor",
+        SandboxModeLabel::Kata => "kata",
         SandboxModeLabel::ExecOnly => "docker",
         SandboxModeLabel::Off => "host",
         SandboxModeLabel::Landlock => "landlock",

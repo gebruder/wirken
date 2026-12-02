@@ -501,6 +501,14 @@ impl ContainerPlan {
                     .to_string(),
             ));
         }
+        if host.runtime.as_deref() == Some("kata") && host.facts.is_some_and(|f| !f.kata) {
+            return Err(PlanError::Unavailable(
+                "sandbox mode kata needs the kata runtime, which is not registered with the \
+                 container runtime. Install Kata Containers and register kata, or change \
+                 `mode` in sandbox.json"
+                    .to_string(),
+            ));
+        }
         if (!egress_hosts.is_empty() || inject.is_some())
             && let Some(why) = host.facts.and_then(|f| f.egress_unsupported())
         {
