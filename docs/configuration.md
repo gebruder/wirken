@@ -147,7 +147,10 @@ agent or `provider.json` entry on the experiment's base,
 when Wirken next reads it; an agent on `custom` pointed there is not.
 The chat models are `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
 `Aleph-Alpha/Kolibri-1`; `wirken setup` lists what the token's `/models`
-returns. Wirken assumes a 262,144-token window for every Hetzner model,
+returns. Each of the three ran a live turn with a tool call on 2026-12-02: a
+`wirken ask` whose reply needed a `read_file` call, made and answered at
+`/v1`. Each returns reasoning alongside its tool call, recorded as
+`reasoning` on the `assistant_tool_calls` row. Wirken assumes a 262,144-token window for every Hetzner model,
 Kolibri 1's; GLM 5.3 and GLM 5.3 Flash take 1,048,576. Wirken sends no
 `reasoning_effort`, so each model reasons at Hetzner's default: `max` for
 the GLM models, `high` for Kolibri 1. Calls are priced at Hetzner's EUR
