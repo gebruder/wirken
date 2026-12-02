@@ -129,6 +129,14 @@ tagged.
   (`a_proxied_child_reaches_the_parents_listener_wherever_it_dials`). The
   address the command named is never read. Mode `open` stays refused.
   `wirken doctor` says whether the kernel can hand a connect to the gateway.
+- Under sandbox mode `landlock`, `wirken proxy run` starts the client on this
+  host with no container runtime: confined to the workspace, its home, its
+  terminal and its install, its connects answered by the run, to the listener
+  or to a sidecar the run serves. Terminal capture, the workspace walk,
+  instruction file checks and `--egress-ask` work as in a container; signed
+  instruction files are held read-only by Landlock
+  (`signed_instruction_files_are_held_read_only_on_the_host`). `--image` is
+  optional, and refused under `landlock`.
 - The egress sidecar refuses a connection that does not open with a request
   line at once, not at the head timeout
   (`a_tls_hello_is_refused_at_once_and_counted`).

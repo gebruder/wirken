@@ -69,6 +69,33 @@ egress: rootless Docker, Podman and Windows are refused. The image must be
 on the host; a run does not pull. The relay and the sidecar run the static
 `wirken` binary, `sandbox.json`'s `sidecar_binary` where it is set.
 
+## On this host, under Landlock
+
+With `"mode": "landlock"` in `sandbox.json`, a run starts the client on this
+host as its own child, with no container runtime, and `--image` is refused
+(`crates/cli/src/commands/proxy_run/host.rs`). It is confined between fork and
+exec as a landlock `exec` is
+([sandbox-properties.md](sandbox-properties.md#landlock-mode-sandboxmodelandlock)):
+
+| | |
+|---|---|
+| Files | The workspace read-write, its own home (the same directory a container run mounts at `/home/wirken`) and a temporary directory of its own read-write, its terminal, the `--read-only` folders and the tree its command is installed in read-only, and the system's directories read-only. Nothing else of the operator's home or the data directory. Paths are the host's own: the workspace is where it is, not at `/workspace`. |
+| Network | IPv4 and IPv6 stream sockets only, no Unix socket. Each `connect` it makes is answered by the run: one naming the listener is connected to the listener, every other to a sidecar the run serves, which asks the run's broker as a container's sidecar does, `--egress-ask` included. A client that dials past `HTTP_PROXY` reaches that sidecar and is refused. |
+| Limits | With `cgroup_parent` in `sandbox.json`, 4 GiB of memory and 1024 processes; without one, none, and `proxy_run_started` records zero. `no_new_privs`. It runs as the operator. |
+
+`WIRKEN_PROXY_URL`, `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` name the
+listener's own address, and `NO_PROXY` holds `127.0.0.1,localhost`. The
+client gets a terminal of its own, which the run holds and copies to and from
+the operator's, so `--record` keeps what it keeps of a container.
+`proxy_run_started` names the client's process as `pid:<n>` where a container
+run names its container, with `image_id` the Landlock ABI and the program.
+
+With `--require-signed-instructions`, each instruction file is held read-only
+as verified: the workspace is granted entry by entry with those files left
+out and granted read-only, so a directory holding one is readable but takes
+no new entry and loses none, while every directory below it is writable as
+usual (`signed_instruction_files_are_held_read_only_on_the_host`).
+
 ## What the run changed
 
 With `--workspace`, the run walks the workspace before the client starts and
@@ -333,7 +360,7 @@ removed.
   create it. Only the files `--instruction` names are read or checked.
 - A package registry named with `--egress` serves whatever it serves. No age
   gate or allowlist applies to the packages fetched from it.
-- No Docker inside the container.
+- No Docker inside the container. Under `landlock`, no Unix socket at all.
 - An allowed host is checked on the name a tunnel is opened to. What the
   client sends inside the tunnel is not seen
   ([egress.md](egress.md#sandbox-egress)).

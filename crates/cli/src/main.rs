@@ -1603,9 +1603,10 @@ enum ProxyCommands {
     },
     Run {
         /// The image the client runs in. It must be on this host: a
-        /// run does not pull.
+        /// run does not pull. Not taken under sandbox mode landlock,
+        /// which runs the client on this host.
         #[arg(long)]
-        image: String,
+        image: Option<String>,
         /// A folder the client reads and writes, at /workspace.
         #[arg(long)]
         workspace: Option<std::path::PathBuf>,

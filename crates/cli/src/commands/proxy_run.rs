@@ -23,6 +23,9 @@
 //! Nothing inside the container is gated or recorded one command at a
 //! time. What is bounded is what it can reach.
 
+#[cfg(target_os = "linux")]
+mod host;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -83,7 +86,9 @@ const ANY_HOST: &str = "*";
 
 /// What a run was asked for, as the command line gave it.
 pub struct RunRequest {
-    pub image: String,
+    /// The image a container run starts; none under sandbox mode
+    /// landlock, which runs the client on this host.
+    pub image: Option<String>,
     pub workspace: Option<PathBuf>,
     pub read_only: Vec<PathBuf>,
     pub egress: Vec<String>,
@@ -146,6 +151,8 @@ pub struct RunPlan {
     pub command: Vec<String>,
     /// Where the host's listener answers.
     pub listener: SocketAddr,
+    /// The client runs on this host under Landlock, not in a container.
+    pub on_host: bool,
 }
 
 /// A host folder a run may bind: absolute, existing, a directory, and
@@ -227,7 +234,7 @@ pub fn plan(
     config: &ProxyConfig,
     home: &Path,
 ) -> Result<RunPlan> {
-    if request.image.trim().is_empty() {
+    if request.image.as_ref().is_some_and(|i| i.trim().is_empty()) {
         bail!("--image names no image");
     }
     if request.command.is_empty() {
@@ -310,7 +317,7 @@ pub fn plan(
     egress.sort();
     egress.dedup();
     Ok(RunPlan {
-        image: request.image.clone(),
+        image: request.image.clone().unwrap_or_default(),
         binds,
         egress,
         egress_ask: request.egress_ask,
@@ -319,6 +326,7 @@ pub fn plan(
         workspace_kept: (false, "the run has no --workspace".to_string()),
         command: request.command.clone(),
         listener: listener_address(config)?,
+        on_host: request.image.is_none(),
     })
 }
 
@@ -964,7 +972,14 @@ fn run_sources(
                 "the run was not started with --record",
             )
         },
-        if plan.instructions_signed {
+        if plan.instructions_signed && plan.on_host {
+            source(
+                "instruction_files",
+                true,
+                "hashed at start, verified, and held read-only by Landlock; a directory \
+                 holding one takes no new entry",
+            )
+        } else if plan.instructions_signed {
             source(
                 "instruction_files",
                 true,
@@ -980,7 +995,11 @@ fn run_sources(
         source(
             "container_commands",
             false,
-            "commands the client runs inside its container are not recorded",
+            if plan.on_host {
+                "commands the client runs on this host are not recorded"
+            } else {
+                "commands the client runs inside its container are not recorded"
+            },
         ),
         source("rollback", plan.workspace_kept.0, &plan.workspace_kept.1),
         match (recorded, archived) {
@@ -1001,12 +1020,40 @@ fn run_sources(
                 "the run was not started with --record",
             ),
         },
-        source(
-            "landlock",
-            false,
-            "the client runs in a container, not under Landlock",
-        ),
+        landlock_source(plan.on_host),
     ]
+}
+
+/// Whether the client runs under Landlock, and with what.
+fn landlock_source(on_host: bool) -> wirken_audit::ObservationSource {
+    let (live, detail) = if !on_host {
+        (
+            false,
+            "the client runs in a container, not under Landlock".to_string(),
+        )
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            (
+                true,
+                format!(
+                    "Landlock ABI {} on this host: the workspace, its home and its terminal \
+                     read-write, its install read-only, IPv4 and IPv6 streams only, each \
+                     connect answered by the run",
+                    wirken_sandbox::confine::abi()
+                ),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (false, "Landlock is a Linux interface".to_string())
+        }
+    };
+    wirken_audit::ObservationSource {
+        name: "landlock".to_string(),
+        live,
+        detail,
+    }
 }
 
 /// What a recorded run keeps its terminal with.
@@ -1049,22 +1096,43 @@ pub async fn run(request: RunRequest) -> Result<i32> {
         );
     }
 
-    let mut host = wirken_mcp_proxy::container::SandboxHost::new(&data_dir)
+    // Under sandbox mode landlock the client runs on this host, as an
+    // exec does; every other mode starts it in a container.
+    let sandbox = wirken_sandbox::SandboxMode::from_data_dir(&data_dir)
         .map_err(|e| anyhow::anyhow!("sandbox.json: {e}"))?;
-    host.probe().await;
-    let (Some(docker), Some(facts)) = (host.docker.clone(), host.facts) else {
-        bail!("no container runtime answers. Start Docker and run again");
+    let on_host = sandbox == wirken_sandbox::SandboxMode::Landlock;
+    if on_host && request.image.is_some() {
+        bail!("sandbox mode landlock runs the client on this host; --image names a container");
+    }
+    if on_host && !cfg!(target_os = "linux") {
+        bail!("sandbox mode landlock is a Linux interface");
+    }
+    if !on_host && request.image.is_none() {
+        bail!("--image names the image the client runs in");
+    }
+    // A container run's runtime, sidecar binary and what earlier runs
+    // left; a run on this host needs none.
+    let containers = if on_host {
+        None
+    } else {
+        let mut host = wirken_mcp_proxy::container::SandboxHost::new(&data_dir)
+            .map_err(|e| anyhow::anyhow!("sandbox.json: {e}"))?;
+        host.probe().await;
+        let (Some(docker), Some(facts)) = (host.docker.clone(), host.facts) else {
+            bail!("no container runtime answers. Start Docker and run again");
+        };
+        if let Some(why) = facts.egress_unsupported() {
+            bail!("a run's only route out is its sidecar, and {why}");
+        }
+        let relay = host
+            .ready_sidecar_binary()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cleared = reap(&docker, &data_dir, &host.instance).await;
+        if cleared > 0 {
+            println!("  Removed what {cleared} earlier run(s) left, and revoked their tokens.");
+        }
+        Some((host, docker, facts, relay))
     };
-    if let Some(why) = facts.egress_unsupported() {
-        bail!("a run's only route out is its sidecar, and {why}");
-    }
-    let relay = host
-        .ready_sidecar_binary()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let cleared = reap(&docker, &data_dir, &host.instance).await;
-    if cleared > 0 {
-        println!("  Removed what {cleared} earlier run(s) left, and revoked their tokens.");
-    }
 
     let home = home_for(
         &data_dir,
@@ -1083,13 +1151,16 @@ pub async fn run(request: RunRequest) -> Result<i32> {
             .with_context(|| format!("the client's home {}", home.display()))?;
     }
     let mut plan = plan(&request, &data_dir, &config, &home)?;
-    let image = docker.inspect_image(&plan.image).await.map_err(|_| {
-        anyhow::anyhow!(
-            "image {} is not on this host, and a run does not pull; run docker pull {}",
-            plan.image,
-            plan.image
-        )
-    })?;
+    let image = match &containers {
+        Some((_, docker, _, _)) => Some(docker.inspect_image(&plan.image).await.map_err(|_| {
+            anyhow::anyhow!(
+                "image {} is not on this host, and a run does not pull; run docker pull {}",
+                plan.image,
+                plan.image
+            )
+        })?),
+        None => None,
+    };
 
     // A recording needs the vault, for the secrets it removes and the key
     // it keeps pieces under. It is opened here, before anything starts
@@ -1188,20 +1259,45 @@ pub async fn run(request: RunRequest) -> Result<i32> {
     let log: Arc<dyn SessionLog> = super::open_signed_session_log(&cfg)?;
     let started = Instant::now();
 
-    let outcome = contained(
-        &docker,
-        &host,
-        &plan,
-        &image,
-        &relay,
-        facts.podman,
-        facts.rootless,
-        (&token.id, &value),
-        &lane,
-        log.clone(),
-        recording,
-    )
-    .await;
+    let outcome = match (&containers, &image) {
+        (Some((host, docker, facts, relay)), Some(image)) => {
+            contained(
+                docker,
+                host,
+                &plan,
+                image,
+                relay,
+                facts.podman,
+                facts.rootless,
+                (&token.id, &value),
+                &lane,
+                log.clone(),
+                recording,
+            )
+            .await
+        }
+        #[cfg(target_os = "linux")]
+        _ => {
+            let cgroup_parent = super::load_sandbox_config(&data_dir)
+                .ok()
+                .and_then(|c| c.cgroup_parent);
+            host::hosted(
+                &plan,
+                &data_dir,
+                cgroup_parent.as_deref(),
+                (&token.id, &value),
+                &lane,
+                log.clone(),
+                recording,
+            )
+            .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        _ => Err((
+            None,
+            anyhow::anyhow!("sandbox mode landlock is a Linux interface"),
+        )),
+    };
 
     let (container_id, ended) = match &outcome {
         Ok((id, ended)) => (id.clone(), Some(ended)),
@@ -1649,7 +1745,7 @@ mod tests {
 
     fn request(dirs: &Path) -> RunRequest {
         RunRequest {
-            image: "node:22-slim".into(),
+            image: Some("node:22-slim".into()),
             workspace: Some(dirs.join("work")),
             read_only: vec![dirs.join("docs")],
             egress: vec!["registry.npmjs.org".into(), "*.github.com".into()],
