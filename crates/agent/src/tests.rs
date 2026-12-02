@@ -2183,8 +2183,8 @@ fn llm_config_from_provider_preserves_name() {
 fn llm_config_sizes_the_hetzner_context_window_to_the_catalog_minimum() {
     let config = LlmConfig::from_provider(
         "hetzner",
-        "https://inference.hetzner.com/api/v1",
-        "Qwen/Qwen3.6-35B-A3B-FP8",
+        "https://inference.hetzner.com/v1",
+        "Aleph-Alpha/Kolibri-1",
     );
     assert_eq!(config.context_window, 262_144);
 
@@ -12151,10 +12151,10 @@ mod openai_compat_stub {
     // through stream_openai rather than the non-streaming fallback -
     // the stub serves SSE, which the fallback's complete_openai would
     // fail to parse as JSON, so a clean streamed result is proof of the
-    // arm; (2) the bearer token is sent, verbatim, to the `/api/v1`
-    // path that setup.rs writes.
+    // arm; (2) the bearer token is sent, verbatim, to the `/v1` path
+    // that setup writes.
     #[tokio::test]
-    async fn hetzner_streams_with_bearer_to_api_v1_url() {
+    async fn hetzner_streams_with_bearer_to_v1_url() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -12182,12 +12182,12 @@ mod openai_compat_stub {
             request
         });
 
-        // Path mirrors the `/api/v1` suffix on the fixed base URL the
+        // Path mirrors the `/v1` suffix on the fixed base URL the
         // Hetzner setup arm writes.
         let config = LlmConfig {
             provider: "hetzner".into(),
             model: "test-model".into(),
-            base_url: format!("http://{addr}/api/v1"),
+            base_url: format!("http://{addr}/v1"),
             max_tokens: 256,
             temperature: 0.7,
             region: None,
@@ -12215,8 +12215,8 @@ mod openai_compat_stub {
         let (response, _usage) = result.expect("stream must complete");
 
         assert!(
-            request.contains("POST /api/v1/chat/completions"),
-            "expected /api/v1 chat-completions path, got request head: {request}"
+            request.contains("POST /v1/chat/completions"),
+            "expected /v1 chat-completions path, got request head: {request}"
         );
         assert!(
             request.contains("authorization: Bearer test-token")
@@ -12302,7 +12302,7 @@ mod openai_compat_stub {
         let config = LlmConfig {
             provider: "hetzner".into(),
             model: "test-model".into(),
-            base_url: format!("http://{addr}/api/v1"),
+            base_url: format!("http://{addr}/v1"),
             max_tokens: 256,
             temperature: 0.7,
             region: None,

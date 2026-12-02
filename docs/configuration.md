@@ -130,6 +130,17 @@ user-facing model selector and no chat command switches it. A per-agent
 override in `agent_config.db` takes precedence over this file, so pinning a
 model version means editing one of the two and restarting.
 
+`hetzner` is the Hetzner Inference API at `https://inference.hetzner.com/v1`,
+run in Hetzner's own data centers in Europe. Its key is an Inference Token
+created in Hetzner Console under the project's Inference tab, stored as
+`hetzner-api-key`. Requests take the OpenAI chat path, streaming included.
+The chat models are `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
+`Aleph-Alpha/Kolibri-1`; `wirken setup` lists what the token's `/models`
+returns. Wirken assumes a 262,144-token window for every Hetzner model,
+Kolibri 1's; GLM 5.3 and GLM 5.3 Flash take 1,048,576. Wirken sends no
+`reasoning_effort`, so each model reasons at Hetzner's default: `max` for
+the GLM models, `high` for Kolibri 1.
+
 ## Confidential inference
 
 Two providers run the model inside a hardware TEE. Both are configured through

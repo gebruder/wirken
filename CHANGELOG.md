@@ -10,6 +10,18 @@ tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- The `hetzner` provider is the Hetzner Inference API. `wirken setup` and
+  `wirken agents add` write `https://inference.hetzner.com/v1`, where they
+  wrote the experiment's `https://inference.hetzner.com/api/v1`, and setup
+  points at an Inference Token in Hetzner Console
+  (`every_flag_provider_has_an_endpoint_or_needs_one`,
+  `hetzner_streams_with_bearer_to_v1_url`). An agent or `provider.json`
+  written before keeps `/api/v1`, which Hetzner's documentation no longer
+  names; `wirken agents set <id> --base-url https://inference.hetzner.com/v1`
+  moves an agent, and `wirken setup` rewrites `provider.json`.
+
 ## [3.6.5] - 2026-12-02
 
 ### Operator notes

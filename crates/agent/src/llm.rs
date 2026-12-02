@@ -243,8 +243,8 @@ impl LlmConfig {
             "bedrock" => 200_000,
             "ollama" => 32_768,
             "tinfoil" => 128_000,
-            // Hetzner's catalog spans 262,144 (Qwen3.6, Kimi-K2.7) to
-            // 512,000 (DeepSeek-V4-Flash, GLM-5.2) as of August 2026.
+            // Hetzner's chat models take 262,144 (Kolibri 1) to
+            // 1,048,576 (GLM 5.3, GLM 5.3 Flash) as of December 2026.
             // This table keys on provider rather than model, so one
             // number has to cover all of them, and the catalog minimum
             // is the safe direction: understating the window only

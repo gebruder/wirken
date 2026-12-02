@@ -57,6 +57,9 @@ pub(crate) fn endpoint_check(url: &str) -> Result<(), String> {
     }
 }
 
+/// The Hetzner Inference API's OpenAI-compatible base.
+pub const HETZNER_BASE_URL: &str = "https://inference.hetzner.com/v1";
+
 pub fn default_base_url(provider: &str) -> Option<&'static str> {
     match provider {
         "openai" => Some("https://api.openai.com/v1"),
@@ -64,7 +67,7 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
         "gemini" => Some("https://generativelanguage.googleapis.com/v1beta"),
         "ollama" => Some("http://localhost:11434/v1"),
         "tinfoil" => Some("https://inference.tinfoil.sh/v1"),
-        "hetzner" => Some("https://inference.hetzner.com/api/v1"),
+        "hetzner" => Some(HETZNER_BASE_URL),
         _ => None,
     }
 }
@@ -402,7 +405,7 @@ pub async fn pick(cfg: &GatewayConfig) -> Result<ProviderChoice> {
             choice("infomaniak", model, base_url, Some(key))
         }
         9 => {
-            // Hetzner AI inference (OpenAI-compatible, bearer token).
+            // Hetzner Inference API (OpenAI-compatible, bearer token).
             // The base URL is fixed, so there is neither an
             // account-specific path segment to fold in the way
             // Infomaniak's product_id is, nor an endpoint to prompt for
@@ -410,9 +413,9 @@ pub async fn pick(cfg: &GatewayConfig) -> Result<ProviderChoice> {
             // OpenAI-compat `_` arm in llm.rs handles the request shape,
             // so no new dispatch arm is needed - just the streaming arm
             // in llm_stream.rs.
-            let base_url = "https://inference.hetzner.com/api/v1";
-            println!("  Experimental, EU-hosted (Germany and Finland).");
-            println!("  Create a token at https://experiments.hetzner.com (Inference, APPS).");
+            let base_url = HETZNER_BASE_URL;
+            println!("  Hetzner Inference API, run in Hetzner's own data centers in Europe.");
+            println!("  Create an Inference Token in Hetzner Console: your project, Inference.");
 
             // Retry loop mirrors the NIM and Infomaniak arms, minus the
             // URL prompt: try the model listing, and on any failure let
@@ -749,6 +752,10 @@ mod tests {
         assert_eq!(
             default_base_url("ollama"),
             Some("http://localhost:11434/v1")
+        );
+        assert_eq!(
+            default_base_url("hetzner"),
+            Some("https://inference.hetzner.com/v1")
         );
     }
 }
