@@ -1278,4 +1278,173 @@ mod tests {
         assert_eq!(beneath_except(&root.join("b"), &excluded), [root.join("b")]);
         assert!(beneath_except(&root.join("a/keys"), &excluded).is_empty());
     }
+
+    /// A child that races its own `connect`: one thread calls it on a
+    /// buffer while another flips the buffer between an allowed TCP
+    /// address and the path of a Unix socket the child may not reach.
+    /// Prints how many connects succeeded.
+    const RACER: &str = r#"
+import ctypes, socket, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+port, evil, family, rounds = int(sys.argv[1]), sys.argv[2].encode(), sys.argv[3], int(sys.argv[4])
+inet = struct.pack("=H", socket.AF_INET) + struct.pack(">H", port) + bytes([127, 0, 0, 1]) + bytes(8)
+unix = struct.pack("=H", socket.AF_UNIX) + evil + bytes(108 - len(evil))
+size = len(unix)
+buf = ctypes.create_string_buffer(size)
+ctypes.memmove(buf, inet, len(inet))
+stop = False
+def flip():
+    while not stop:
+        ctypes.memmove(buf, unix, len(unix))
+        ctypes.memmove(buf, inet, len(inet))
+racer = threading.Thread(target=flip)
+racer.start()
+ok = 0
+for _ in range(rounds):
+    s = socket.socket(socket.AF_INET if family == "inet" else socket.AF_UNIX, socket.SOCK_STREAM)
+    if libc.connect(s.fileno(), buf, size) == 0:
+        ok += 1
+    s.close()
+stop = True
+racer.join()
+print("connects", ok)
+"#;
+
+    /// Accepts on `listener` until told to stop, counting.
+    fn counting(
+        listener: std::os::unix::net::UnixListener,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<usize>,
+    ) {
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut n = 0;
+            while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok(_) => n += 1,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            n
+        });
+        (stop, thread)
+    }
+
+    /// Run the racer under `network` and `policy`, its every connect
+    /// answered; return its output.
+    fn race(network: Network, policy: ConnectPolicy, args: &[String], scratch: &Path) -> String {
+        let rules = Rules {
+            read_exec: ["/usr", "/bin", "/lib", "/lib64", "/etc"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            read_write: vec![scratch.to_path_buf(), PathBuf::from("/dev/null")],
+            network,
+        };
+        let channel = NotifyChannel::new().unwrap();
+        let prepared =
+            std::sync::Arc::new(Prepared::new(&rules, None, false, Some(&channel)).unwrap());
+        let mut cmd = std::process::Command::new("/usr/bin/python3");
+        cmd.arg("-c").arg(RACER).args(args);
+        cmd.stdout(std::process::Stdio::piped());
+        let p = prepared.clone();
+        // SAFETY: Prepared::apply is written for pre_exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || p.apply());
+        }
+        let child = cmd.spawn().unwrap();
+        let notify = channel.receive(std::time::Duration::from_secs(5)).unwrap();
+        let _supervisor = ConnectSupervisor::start(notify, policy);
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Whichever way the race goes, a connect the supervisor admits as a
+    /// network one, or a Unix one checked against its list, never lands
+    /// on a Unix socket outside the list: the supervisor connects what it
+    /// read, itself, and never lets the child's own call go on.
+    #[test]
+    fn a_connect_whose_address_is_rewritten_mid_call_never_reaches_another_socket() {
+        if abi() < REQUIRED_ABI || !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipping: no Landlock ABI {REQUIRED_ABI} or no python3");
+            return;
+        }
+        const ROUNDS: usize = 300;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // The stand-in for the container runtime's socket.
+        let evil = root.join("docker.sock");
+        let (stop_evil, evil_accepts) =
+            counting(std::os::unix::net::UnixListener::bind(&evil).unwrap());
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let target = match tcp.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        // Drained throughout, so no connect waits on a full backlog.
+        tcp.set_nonblocking(true).unwrap();
+        let stop_tcp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let draining = {
+            let stop = stop_tcp.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    if tcp.accept().is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            })
+        };
+        let args = |family: &str| {
+            vec![
+                port.to_string(),
+                evil.display().to_string(),
+                family.to_string(),
+                ROUNDS.to_string(),
+            ]
+        };
+        let admit = || ConnectPolicy::Admit {
+            unix: vec![root.join("gateway.sock")],
+            admitted: std::sync::Arc::new(|_: &Path| {}),
+        };
+        let mut outputs = Vec::new();
+        // The adapters' and the MCP proxy's policy, from an IPv4 socket
+        // and from a Unix one.
+        for family in ["inet", "unix"] {
+            outputs.push(race(Network::Admitted, admit(), &args(family), &root));
+        }
+        // The exec's and proxy run's policy: IPv4 only, every connect to
+        // the parent's own target.
+        outputs.push(race(
+            Network::Proxied,
+            ConnectPolicy::Redirect {
+                targets: ConnectTargets {
+                    sidecar: target,
+                    direct: Vec::new(),
+                },
+                connected: std::sync::Arc::new(|_, _| {}),
+            },
+            &args("inet"),
+            &root,
+        ));
+        eprintln!("racers: {outputs:?}");
+        stop_tcp.store(true, std::sync::atomic::Ordering::Release);
+        draining.join().unwrap();
+        stop_evil.store(true, std::sync::atomic::Ordering::Release);
+        let reached = evil_accepts.join().unwrap();
+        assert_eq!(reached, 0, "the other socket was reached: {outputs:?}");
+        // The race ran: the network connects went through.
+        let made = |o: &String| {
+            o.trim()
+                .strip_prefix("connects ")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        assert!(made(&outputs[0]) > 0, "{outputs:?}");
+        assert!(made(&outputs[2]) > 0, "{outputs:?}");
+        assert_eq!(made(&outputs[1]), 0, "{outputs:?}");
+    }
 }
