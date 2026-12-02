@@ -123,24 +123,28 @@ def closed_since(prev):
     return sorted(before - now)
 
 
-def main():
-    prev = sys.argv[1] if len(sys.argv) > 1 else previous_tag()
-    closed = closed_since(prev)
-    name, body = release_section((ROOT / "CHANGELOG.md").read_text())
+def verdict(prev, closed, changelog):
+    """The exit status and the line to print, for the advisories `closed`
+    since `prev` and the CHANGELOG text `changelog`: 1 when an advisory
+    was closed and the release section has no `### Security` heading."""
+    name, body = release_section(changelog)
     if not closed:
-        print("check-security-heading: no advisory reported at %s is closed now; no heading required" % prev)
-        return 0
+        return 0, "check-security-heading: no advisory reported at %s is closed now; no heading required" % prev
     ids = ", ".join(closed)
     if has_security(body):
-        print("check-security-heading: %s closed since %s; `### Security` present in [%s]" % (ids, prev, name))
-        return 0
-    print(
+        return 0, "check-security-heading: %s closed since %s; `### Security` present in [%s]" % (ids, prev, name)
+    return 1, (
         "check-security-heading: %s reported at %s and not now, but the [%s] section of "
         "CHANGELOG.md has no `### Security` heading. Add one naming them, so releases.json "
-        "flags this release." % (ids, prev, name),
-        file=sys.stderr,
+        "flags this release." % (ids, prev, name)
     )
-    return 1
+
+
+def main():
+    prev = sys.argv[1] if len(sys.argv) > 1 else previous_tag()
+    status, line = verdict(prev, closed_since(prev), (ROOT / "CHANGELOG.md").read_text())
+    print(line, file=sys.stderr if status else sys.stdout)
+    return status
 
 
 if __name__ == "__main__":
