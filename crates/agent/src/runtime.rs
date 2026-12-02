@@ -8070,7 +8070,11 @@ pub fn exec_location_findings(
                 let (Some(t), Some(ran)) = (told.take(), sandbox.as_ref()) else {
                     continue;
                 };
-                let told_host = t.location.mode == SandboxModeLabel::Off;
+                // `off` and `landlock` both run the command on the host.
+                let told_host = matches!(
+                    t.location.mode,
+                    SandboxModeLabel::Off | SandboxModeLabel::Landlock
+                );
                 let ran_host = ran.runtime == SandboxRuntimeLabel::Host;
                 if ran.mode != t.location.mode || ran_host != told_host {
                     out.push(ExecLocationFinding {

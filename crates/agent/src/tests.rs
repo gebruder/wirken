@@ -17175,6 +17175,35 @@ mod exec_location_disagreements {
         assert!(found.is_empty(), "{found:?}");
     }
 
+    /// A landlock exec runs on the host: told landlock and run on the
+    /// host under landlock agrees, and run in a container does not.
+    #[test]
+    fn a_landlock_exec_on_the_host_agrees() {
+        let text = "runs on this host as davi under Landlock (workspace read-write, system \
+                    read-only, nothing else), no network";
+        assert!(
+            check(vec![
+                told(SandboxModeLabel::Landlock, text),
+                ran(Some((
+                    SandboxModeLabel::Landlock,
+                    SandboxRuntimeLabel::Host
+                ))),
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            check(vec![
+                told(SandboxModeLabel::Landlock, text),
+                ran(Some((
+                    SandboxModeLabel::Landlock,
+                    SandboxRuntimeLabel::Docker
+                ))),
+            ])
+            .len(),
+            1
+        );
+    }
+
     #[test]
     fn a_container_that_ran_on_the_host_disagrees() {
         let found = check(vec![
