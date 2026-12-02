@@ -55,7 +55,7 @@ Every server container also gets: all Linux capabilities dropped, `no-new-privil
 
 ### Running one server on the host
 
-`"sandbox": "off"` runs that one server as a child process of the proxy, outside any container, with the trust model described under [`"sandbox": "off"`](#sandbox-off) below. It needs no container runtime. Every start logs a warning and writes `mcp_server_unsandboxed` to the audit chain.
+`"sandbox": "off"` runs that one server as a child process of the proxy, outside any container, under the Landlock and socket floor described under [`"sandbox": "off"`](#sandbox-off) below: on Linux it reads the system and its install tree, writes its own scratch directory, opens no socket, and reaches any other path only as its entry grants. It needs no container runtime. Every start logs a warning and writes `mcp_server_unsandboxed` to the audit chain.
 
 ```json
 "legacy-tool": { "command": "/usr/local/bin/legacy-mcp", "sandbox": "off" }
@@ -76,7 +76,9 @@ The proxy refuses a stdio server, logs why and what to change, and writes `mcp_e
 
 A refused server is not retried at load; fix the entry or the host and restart the gateway. A server that started and whose restart then meets one of these conditions is retried as a `start_failed` restart with the backoff under [Restarts](#restarts), and no `mcp_entry_refused` row is written for it (`ContainerLife::start`, `crates/mcp-proxy/src/supervise.rs`). `wirken mcp verify` and `wirken doctor` both name stdio entries that will be refused for want of a `sandbox` block, before the gateway starts.
 
-**Entries from before this release** have no `sandbox` block and are refused with `sandbox_config_invalid`. There is no silent fallback to the host. Either add a block naming the server's image (and an `install_dir` in place of `npx -y`), or set `"sandbox": "off"`; then re-sign the entry if it is signed.
+**Upgrading to 3.6.5: `"sandbox": "off"` servers.** A bare `"sandbox": "off"` server now runs with no network and with only its own scratch directory writable, `<data dir>/mcp-scratch/<agent>/<server>` (its home, `TMPDIR` and working directory), on Linux; elsewhere it does not start. An existing entry that relied on either stops working: a server that calls a remote API fails its connections, and one that reads or writes the operator's files, a filesystem server pointed at a project, is refused them. A path under the home directory such a server names in its arguments is warned about at start, and one it is refused at run time is logged with the path. To fix an entry that needs files, grant them in its `sandbox` block, read-only or `writable`, and sign the entry again: `"sandbox": {"off": true, "paths": [{"path": "/home/me/projects", "writable": true}]}` ([`"sandbox": "off"`](#sandbox-off)). A path that holds or sits inside the vault or a key file is refused as `sandbox_path_holds_keys`. To fix one that needs the network, run it in a container with `egress.hosts` naming the hosts it calls ([The `sandbox` block](#the-sandbox-block)); an off server gets no network. Re-sign the entry after either change.
+
+**Entries from before 2.0** have no `sandbox` block and are refused with `sandbox_config_invalid`. There is no silent fallback to the host. Either add a block naming the server's image (and an `install_dir` in place of `npx -y`), or set `"sandbox": "off"`; then re-sign the entry if it is signed.
 
 ## Using vault secrets in MCP config
 
