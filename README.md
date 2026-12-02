@@ -104,7 +104,8 @@ feature-set differences.
 
 `wirken run` spawns adapter processes, accepts authenticated connections,
 routes messages to the agent, and serves a WebChat UI at
-`http://127.0.0.1:18790`; log in with `wirken webchat open --browser`:
+`http://127.0.0.1:18790`. Log in with `wirken webchat open`, which prints a
+one-time login URL, or `wirken webchat open --browser`, which also opens it:
 
 ```
   wirken v3.6.6
