@@ -108,7 +108,8 @@ tagged.
   a loopback base URL; the gateway sets the value on each request to the
   route's host and records it as `exec_credential_injected`
   (`a_grant_gives_an_exec_a_placeholder_and_a_base_url`,
-  `a_mux_sends_each_name_to_its_route`). The approval card names the
+  `a_mux_sends_each_name_to_its_route`); a request for a credential not
+  granted is refused as `unknown_route`. The approval card names the
   credential, and a granted agent's `exec` never runs on the host
   (`a_granted_exec_credential_is_on_the_card_and_never_on_the_host`).
 - Sandbox mode `landlock` runs `exec` on the host with no container runtime,

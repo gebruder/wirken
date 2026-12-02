@@ -846,6 +846,7 @@ impl Injector {
             McpInjectRefusal::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             McpInjectRefusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             McpInjectRefusal::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            McpInjectRefusal::UnknownRoute => StatusCode::NOT_FOUND,
             McpInjectRefusal::PathShape | McpInjectRefusal::Malformed => StatusCode::BAD_REQUEST,
             McpInjectRefusal::ResolutionFailed
             | McpInjectRefusal::CredentialUnavailable
@@ -1038,9 +1039,16 @@ impl Injector {
 
 /// Several injected routes behind one listener, told apart by the first
 /// segment of the path: `/<name>/rest` goes to the route named `name`
-/// as `/rest`. A name no route has is answered 404 and reaches nothing.
+/// as `/rest`. A name no route has is answered 404, reaches nothing,
+/// and is told to `unknown` with the method and the path.
 pub struct InjectorMux {
     pub routes: Vec<(String, Arc<Injector>)>,
+    pub unknown: Option<Arc<dyn UnknownRoute>>,
+}
+
+/// Records a request for a route name an [`InjectorMux`] does not have.
+pub trait UnknownRoute: Send + Sync {
+    fn refused(&self, name: &str, method: &str, path: &str) -> Result<(), String>;
 }
 
 impl InjectorMux {
@@ -1049,6 +1057,11 @@ impl InjectorMux {
         let rest = path.strip_prefix('/').unwrap_or(&path);
         let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let Some((_, route)) = self.routes.iter().find(|(n, _)| n == name) else {
+            if let Some(unknown) = &self.unknown
+                && let Err(e) = unknown.refused(name, req.method().as_str(), &format!("/{tail}"))
+            {
+                tracing::error!("injected route: refusal not recorded: {e}");
+            }
             return text_reply(StatusCode::NOT_FOUND, "no injected route of that name\n");
         };
         let mut target = format!("/{tail}");
@@ -1988,13 +2001,26 @@ mod tests {
     }
 
     /// Behind a mux, `/<name>/rest` reaches the route named `name` as
-    /// `/rest`, query kept; an unknown name reaches nothing.
+    /// `/rest`, query kept; an unknown name reaches nothing and is told
+    /// to the mux's recorder.
     #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]
     #[tokio::test]
     async fn a_mux_sends_each_name_to_its_route() {
+        struct Seen(std::sync::Mutex<Vec<String>>);
+        impl UnknownRoute for Seen {
+            fn refused(&self, name: &str, method: &str, path: &str) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{name} {method} {path}"));
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Seen(std::sync::Mutex::new(Vec::new())));
         let rig = rig(|_, _| ok("[]")).await;
         let mux = Arc::new(InjectorMux {
             routes: vec![("github-token".into(), rig.injector.clone())],
+            unknown: Some(seen.clone()),
         });
         let send = |raw: String| {
             let mux = mux.clone();
@@ -2018,6 +2044,7 @@ mod tests {
         let answer = send(get("/other/api/v3/repos/o/r")).await;
         assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
         assert_eq!(rig.got().len(), 1);
+        assert_eq!(*seen.0.lock().unwrap(), ["other GET /api/v3/repos/o/r"]);
     }
 
     #[cfg_attr(miri, ignore = "opens a socket; miri has no I/O")]

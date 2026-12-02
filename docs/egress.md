@@ -309,10 +309,12 @@ to the gateway, which maps the path, checks the methods and the rate, sets
 the value, and makes the HTTPS request to the host itself. Each request is an
 `exec_credential_injected` row on the session's lane, written before it is
 made, and each refusal an `exec_inject_refused` row, with the reasons of
-[mcp.md](mcp.md#what-is-refused). The broker refuses the bound host directly
+[mcp.md](mcp.md#what-is-refused). A request under a name no credential is
+granted as is answered 404 and refused as `unknown_route`, the row naming
+what was asked for, with no host. The broker refuses the bound host directly
 with reason `injected_host`, and with mode `none` the route is all the command
 reaches. The approval card for the `exec` names each credential and its
-host. An agent with a grant whose sandbox mode is `off` has every `exec`
+host on its `runs` line. An agent with a grant whose sandbox mode is `off` has every `exec`
 refused: the route needs a container.
 
 ### MCP server egress

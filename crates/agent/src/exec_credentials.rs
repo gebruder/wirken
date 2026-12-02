@@ -133,6 +133,34 @@ impl InjectSource for ExecSource {
     }
 }
 
+/// Records a request an `exec` made for a credential not granted to
+/// it: an `ExecInjectRefused` row naming what it asked for, with no
+/// host, since no route has one.
+struct ExecUnknown {
+    audit: crate::http_tool::HttpAuditCtx,
+}
+
+impl wirken_mcp_proxy::inject::UnknownRoute for ExecUnknown {
+    fn refused(&self, name: &str, method: &str, path: &str) -> Result<(), String> {
+        self.audit
+            .log
+            .append(
+                &self.audit.handle,
+                TrustLevel::System,
+                SessionEvent::ExecInjectRefused {
+                    agent_id: self.audit.agent_id.clone(),
+                    credential: name.to_string(),
+                    host: String::new(),
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    reason: McpInjectRefusal::UnknownRoute,
+                },
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// What one `exec` gets for its grants: the route the sidecar hands
 /// injected connections to, the variables its container is started
 /// with, and the hosts it reaches only through the route.
@@ -195,7 +223,10 @@ pub fn routes(
     env.push("NO_PROXY=127.0.0.1".to_string());
     env.push("no_proxy=127.0.0.1".to_string());
     Ok(Some(ExecRoutes {
-        route: Arc::new(InjectorMux { routes: mux }),
+        route: Arc::new(InjectorMux {
+            routes: mux,
+            unknown: Some(Arc::new(ExecUnknown { audit })),
+        }),
         env,
         hosts,
     }))

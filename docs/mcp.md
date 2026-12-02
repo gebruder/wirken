@@ -198,6 +198,7 @@ At request time, each with an `mcp_inject_refused` row and no credential set:
 | `method_not_allowed` | The matching rule lists methods, and this is not one. | 405 |
 | `rate_limited` | The route's `rate` is spent. | 429 |
 | `body_too_large` | A request to sign had a body over 32 MiB. | 413 |
+| `unknown_route` | An `exec` asked for a credential no route is granted for ([egress.md](egress.md#credentials-for-exec)). | 404 |
 | `path_shape` | A `.` or `..` segment, a backslash, or an encoded slash, backslash or dot. | 400 |
 | `malformed` | An absolute or authority target, `CONNECT`, an `Upgrade`, both `Content-Length` and `Transfer-Encoding`, a head over 8 KiB or one that is not HTTP/1.x. | 400 |
 | `resolution_failed` | The bound host resolved to no global-unicast address. | 502 |

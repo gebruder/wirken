@@ -3337,6 +3337,9 @@ pub enum McpInjectRefusal {
     /// A request to be signed with SigV4 had a body over the size the
     /// proxy reads to sign.
     BodyTooLarge,
+    /// An `exec` asked for the route of a credential not granted to
+    /// it: no route has the name.
+    UnknownRoute,
 }
 
 impl McpInjectRefusal {
@@ -3353,6 +3356,7 @@ impl McpInjectRefusal {
             Self::MethodNotAllowed => "method_not_allowed",
             Self::RateLimited => "rate_limited",
             Self::BodyTooLarge => "body_too_large",
+            Self::UnknownRoute => "unknown_route",
         }
     }
 }
