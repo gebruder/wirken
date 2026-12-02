@@ -236,6 +236,10 @@ In channels the bot answers when mentioned; in DMs, every message. Replies
 land in the thread the message came from. The bot's own messages are filtered
 by `user_id` and `bot_id`.
 
+**Run against a live Slack workspace on 3.6.5**, with the adapter confined
+under Landlock: two direct messages admitted by the sender allowlist, each
+answered by an agent on the `hetzner` provider and confirmed delivered.
+
 The `channel` field on inbound audit events is the channel name (`slack`), not
 the Slack workspace ID, so use distinct channel names at setup time to
 disambiguate workspaces in the audit log.
