@@ -262,6 +262,11 @@ but not yet written is lost instead.
 
 ### Approvals
 
+**Run against a live Slack workspace on a build after 3.6.5**: an `exec` card
+in a direct message, approved by a press and recorded with the presser's member
+id, and another answered from `wirken permissions pending` while its card was
+posted, recorded as `cli`.
+
 Tool calls that need approval on a Slack session post a card with Approve and
 Deny buttons. It names the agent, the tool and its tier, the action key, the
 arguments, and for an `exec` where it runs and under which runtime, with any
