@@ -706,11 +706,17 @@ impl ToolRegistry {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|ctx| ctx.policy.clone()));
-        crate::exec_location::describe(
+        let mut location = crate::exec_location::describe(
             &self.sandbox_config,
             egress.as_ref(),
             &crate::exec_location::host_user(),
-        )
+        );
+        // Every card prints this line: a credential granted to the exec
+        // is named on it.
+        if let Some(credentials) = crate::exec_credentials::card_words(&self.exec_grants()) {
+            location.text = format!("{}; {credentials}", location.text);
+        }
+        location
     }
 
     /// What an `exec` dispatched now would reach on the network, in the
@@ -721,11 +727,7 @@ impl ToolRegistry {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|ctx| ctx.policy.clone()));
-        let words = crate::exec_location::network_words(&self.sandbox_config, egress.as_ref());
-        match crate::exec_credentials::card_words(&self.exec_grants()) {
-            Some(credentials) => format!("{words}; {credentials}"),
-            None => words,
-        }
+        crate::exec_location::network_words(&self.sandbox_config, egress.as_ref())
     }
 
     /// The sandbox egress context the last turn installed.

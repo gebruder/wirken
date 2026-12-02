@@ -1350,12 +1350,10 @@ async fn a_granted_exec_credential_is_on_the_card_and_never_on_the_host() {
     }))
     .unwrap();
     tools.set_exec_grants(vec![grant]);
+    let location = tools.exec_location().text;
     assert!(
-        tools
-            .exec_network()
-            .contains("github-token to api.github.com"),
-        "{}",
-        tools.exec_network()
+        location.contains("github-token to api.github.com"),
+        "{location}"
     );
     let refused = tools.execute("exec", r#"{"command":"true"}"#).await;
     assert!(
