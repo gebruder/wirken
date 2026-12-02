@@ -15176,7 +15176,11 @@ fn the_runtime_name_a_mode_asks_for_is_the_one_the_row_reports() {
         "no runtime on the body is Docker's default, runc"
     );
     assert_eq!(
-        runtime_label(Some("kata")),
+        runtime_label(SandboxMode::Kata.runtime_name().as_deref()),
+        wirken_audit::SandboxRuntimeLabel::Kata
+    );
+    assert_eq!(
+        runtime_label(Some("youki")),
         wirken_audit::SandboxRuntimeLabel::Docker,
         "a runtime this build does not know is still a container"
     );
