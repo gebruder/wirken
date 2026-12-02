@@ -3776,6 +3776,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             action: BudgetAction::Alerted,
             tool: None,
             model_time: None,
+            uncounted: None,
         },
         SessionEvent::PermissionDenied {
             tool: String::new(),

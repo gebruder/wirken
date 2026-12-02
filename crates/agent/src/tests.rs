@@ -12539,17 +12539,20 @@ mod budget_enforcement {
     }
 
     /// A provider with a known price list never runs uncounted against a
-    /// USD ceiling. A Hetzner model is priced in EUR: with no USD rate
-    /// for EUR its call is refused before the request row, in alert mode
-    /// as in block, naming the budget and the key to set, and so is a
-    /// Hetzner model the table does not list. With a rate the call is
+    /// USD ceiling unseen. A Hetzner model is priced in EUR: with no USD
+    /// rate for EUR, a block budget refuses its call before the request
+    /// row, naming the budget and the key to set, and so it does for a
+    /// Hetzner model the table does not list; the row says why. An alert
+    /// budget lets the call run and writes one `alerted` row a session
+    /// saying it could not be counted, and why. With a rate the call is
     /// counted, its row carrying the EUR cost and the rate. A provider
     /// with no price list is left to the model-time ceiling. This is the
     /// only test in this binary that sets the process-wide rates.
     #[tokio::test]
     async fn a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling() {
+        use wirken_audit::UncountedReason;
         wirken_audit::pricing::set_usd_rates(Default::default());
-        let hetzner = |model: &str| {
+        let hetzner = |model: &str, mode: BudgetMode| {
             let tmp = TempDir::new().unwrap();
             let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
             let mut agent = Agent::new(
@@ -12563,16 +12566,39 @@ mod budget_enforcement {
             )
             .unwrap();
             let store = Arc::new(Mutex::new(BudgetStore::open_in_memory().unwrap()));
-            agent.set_budget(Some(budget(BudgetMode::Alert, 500_000)), Some(store));
+            agent.set_budget(Some(budget(mode, 500_000)), Some(store));
             agent.set_budget_name("the default budget");
             (agent, log)
         };
+        let uncounted_rows = |log: &Arc<dyn SessionLog>| -> Vec<_> {
+            events(log, "eur")
+                .into_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::BudgetExceeded {
+                        action,
+                        uncounted: Some(u),
+                        ..
+                    } => Some((action, u.reason, u.currency)),
+                    _ => None,
+                })
+                .collect()
+        };
 
-        for (model, reason) in [
-            ("zai-org/GLM-5.3", "`usd_per_unit.EUR` in budget.json"),
-            ("unlisted", "hetzner/unlisted has no price entry"),
+        for (model, reason, why, currency) in [
+            (
+                "zai-org/GLM-5.3",
+                "`usd_per_unit.EUR` in budget.json",
+                UncountedReason::NoUsdRate,
+                Some("EUR".to_string()),
+            ),
+            (
+                "unlisted",
+                "hetzner/unlisted has no price entry",
+                UncountedReason::NoPrice,
+                None,
+            ),
         ] {
-            let (mut agent, log) = hetzner(model);
+            let (mut agent, log) = hetzner(model, BudgetMode::Block);
             let err = agent
                 .process_message("hi", "in-1".into())
                 .await
@@ -12583,22 +12609,25 @@ mod budget_enforcement {
                 err.contains("the default budget") && err.contains(reason),
                 "{err}"
             );
-            let rows = events(&log, "eur");
-            assert!(
-                rows.iter().any(|e| matches!(
-                    e,
-                    SessionEvent::BudgetExceeded {
-                        action: BudgetAction::Blocked,
-                        ..
-                    }
-                )),
-                "the refusal is recorded"
+            assert_eq!(
+                uncounted_rows(&log),
+                [(BudgetAction::Blocked, why, currency.clone())]
             );
             assert!(
-                !rows
+                !events(&log, "eur")
                     .iter()
                     .any(|e| matches!(e, SessionEvent::LlmRequest { .. })),
                 "no request row for a refused call"
+            );
+
+            let (agent, log) = hetzner(model, BudgetMode::Alert);
+            for _ in 0..2 {
+                assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+            }
+            assert_eq!(
+                uncounted_rows(&log),
+                [(BudgetAction::Alerted, why, currency)],
+                "one alert row a session"
             );
         }
 
@@ -12629,8 +12658,9 @@ mod budget_enforcement {
             "EUR".to_string(),
             1_080_000,
         )]));
-        let (agent, _) = hetzner("zai-org/GLM-5.3");
+        let (agent, log) = hetzner("zai-org/GLM-5.3", BudgetMode::Block);
         assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+        assert!(uncounted_rows(&log).is_empty());
         let converted =
             crate::runtime::attribute_llm_usage("hetzner", "zai-org/GLM-5.3", Some(usage));
         // EUR 0.63 + 0.252 at 1.08: USD 0.6804 + 0.27216.

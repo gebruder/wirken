@@ -465,6 +465,9 @@ pub struct Agent {
     /// while a budget is active, so the operator sees the control is
     /// pass-through for that provider without a per-call log flood.
     budget_uncosted_warned: bool,
+    /// Once-per-session guard for the row an alert budget writes when
+    /// it lets a call run that its USD ceiling cannot count.
+    budget_uncounted_alerted: std::sync::atomic::AtomicBool,
     /// When `Some`, only tool definitions whose names appear in
     /// this set are exposed to the LLM, and any
     /// tool call whose name is not in the set is denied. Used by
@@ -923,6 +926,7 @@ impl Agent {
             budget_ledger: None,
             budget_name: None,
             budget_uncosted_warned: false,
+            budget_uncounted_alerted: Default::default(),
             restrict_tools: None,
             client_exchanged: None,
             effective_permissions: crate::skill_perms::PhasedEffective::default(),
@@ -1047,6 +1051,7 @@ impl Agent {
             budget_ledger: None,
             budget_name: None,
             budget_uncosted_warned: false,
+            budget_uncounted_alerted: Default::default(),
             restrict_tools: None,
             client_exchanged: None,
             effective_permissions: crate::skill_perms::PhasedEffective::default(),
@@ -2302,6 +2307,7 @@ impl Agent {
                     BudgetAction::Blocked,
                     tool,
                     model_time,
+                    None,
                 )?;
                 Ok(Some(
                     if model_time.is_some() {
@@ -2358,6 +2364,7 @@ impl Agent {
                 BudgetAction::Blocked,
                 tool,
                 None,
+                None,
             )?;
             let name = self
                 .budget_name
@@ -2392,35 +2399,61 @@ impl Agent {
             }
         };
         // A provider with a known price list never runs uncounted
-        // against a USD ceiling: a model call whose model has no price,
-        // or is priced in a currency with no USD rate set, is refused
-        // before the request row, in either mode. A provider with no
-        // price list is left to the model-time ceiling, as before.
+        // against a USD ceiling unseen. A model call whose model has no
+        // price, or is priced in a currency with no USD rate set, is
+        // refused before the request row under a block budget. Under an
+        // alert budget it runs, and the first such call of the session
+        // says on the chain that it could not be counted, and why. A
+        // provider with no price list is left to the model-time ceiling,
+        // as before.
         let config = self.llm.config();
         if tool.is_none()
             && let Some(ceiling_usd_micros) = budget.ceiling_usd_micros
             && !config.auth.is_plan()
             && wirken_audit::pricing::has_price_list(&config.provider)
-            && let Some(reason) =
-                wirken_audit::pricing::unpriced_reason(&config.provider, &config.model)
+            && let Some(uncounted) =
+                wirken_audit::pricing::uncounted(&config.provider, &config.model)
         {
-            drop(guard);
-            self.emit_budget_exceeded(
-                spend,
-                ceiling_usd_micros,
-                window.label(),
-                BudgetAction::Blocked,
-                tool,
-                None,
-            )?;
+            let reason = uncounted.describe();
             let name = self
                 .budget_name
                 .clone()
                 .unwrap_or_else(|| format!("the budget for agent '{}'", self.budget_key()));
-            return Err(AgentError::Llm(format!(
-                "refused: {name} sets a USD ceiling, and {reason}, so the call could not be \
-                 counted against it."
-            )));
+            if budget.mode == BudgetMode::Block {
+                drop(guard);
+                self.emit_budget_exceeded(
+                    spend,
+                    ceiling_usd_micros,
+                    window.label(),
+                    BudgetAction::Blocked,
+                    tool,
+                    None,
+                    Some(uncounted),
+                )?;
+                return Err(AgentError::Llm(format!(
+                    "refused: {name} sets a USD ceiling, and {reason}, so the call could not be \
+                     counted against it."
+                )));
+            }
+            if !self
+                .budget_uncounted_alerted
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                self.emit_budget_exceeded(
+                    spend,
+                    ceiling_usd_micros,
+                    window.label(),
+                    BudgetAction::Alerted,
+                    tool,
+                    None,
+                    Some(uncounted),
+                )?;
+                tracing::warn!(
+                    "agent {}: {name} sets a USD ceiling, and {reason}; in alert mode its calls \
+                     run, and are not counted against it",
+                    self.id
+                );
+            }
         }
         // Model time is read only where a ceiling on it is set and the
         // call is a model call.
@@ -2475,6 +2508,7 @@ impl Agent {
                     BudgetAction::Blocked,
                     tool,
                     model_time,
+                    None,
                 )?;
                 Ok(Some(
                     if model_time.is_some() {
@@ -2506,6 +2540,7 @@ impl Agent {
                         BudgetAction::Alerted,
                         tool,
                         None,
+                        None,
                     )?;
                 }
                 if model_time_first.is_some() {
@@ -2516,6 +2551,7 @@ impl Agent {
                         BudgetAction::Alerted,
                         tool,
                         model_time_first,
+                        None,
                     )?;
                 }
                 Ok(None)
@@ -2527,6 +2563,7 @@ impl Agent {
     /// Append a `BudgetExceeded` audit row. Trust level `System`, same
     /// as permission-denial rows. `model_time` is set when the ceiling
     /// the row reports is the model-time one.
+    #[allow(clippy::too_many_arguments)]
     fn emit_budget_exceeded(
         &self,
         window_spend_usd_micros: u64,
@@ -2535,6 +2572,7 @@ impl Agent {
         action: BudgetAction,
         tool: Option<&str>,
         model_time: Option<BudgetModelTime>,
+        uncounted: Option<wirken_audit::BudgetUncounted>,
     ) -> Result<(), AgentError> {
         self.log_event(
             TrustLevel::System,
@@ -2547,6 +2585,7 @@ impl Agent {
                 action,
                 tool: tool.map(str::to_string),
                 model_time,
+                uncounted,
             },
         )
     }

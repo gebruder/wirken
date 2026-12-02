@@ -9591,6 +9591,7 @@ mod tests {
                     action: BudgetAction::Blocked,
                     tool: Some("exec".into()),
                     model_time: None,
+                    uncounted: None,
                 },
             ),
             (

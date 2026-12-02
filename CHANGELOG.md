@@ -16,12 +16,15 @@ tagged.
   configuration needs an Inference Token from Hetzner Console:
   `wirken credentials rotate hetzner-api-key`. Its base URL moves to
   `https://inference.hetzner.com/v1` by itself.
-- Under a budget with a USD ceiling, in alert or block mode, a model call to
-  a provider with a price list (`openai`, `anthropic`, `gemini`, `bedrock`,
-  `hetzner`) is refused when its model has no price entry, or has one in a
-  currency with no USD rate set; it used to run uncounted. A Lyrik run on a
-  key with `run_ceiling_usd` set is refused on the same terms. An agent on
-  Hetzner under a USD ceiling needs `usd_per_unit.EUR` in `budget.json`
+- A model call to a provider with a price list (`openai`, `anthropic`,
+  `gemini`, `bedrock`, `hetzner`) whose model has no price entry, or has one
+  in a currency with no USD rate set, used to run uncounted under a budget
+  with a USD ceiling. A block budget now refuses it. An alert budget lets it
+  run and writes a `budget_exceeded` row with action `alerted` and
+  `uncounted`, saying why, once a session. A Lyrik run on a key with
+  `run_ceiling_usd` set is refused on the same terms. An agent on Hetzner
+  under a USD ceiling is counted once `usd_per_unit.EUR` is set in
+  `budget.json`
   ([cost-monitoring.md](docs/cost-monitoring.md#prices-in-another-currency)).
 
 ### Added
@@ -35,9 +38,12 @@ tagged.
   token ceilings at the rate `usd_per_unit` in `budget.json` sets, which
   `billed` records; with no rate it has no USD cost
   (`a_row_in_another_currency_is_billed_in_it_and_converted_at_the_rate`,
-  `a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling`,
   `usd_rates_are_read_in_micros_and_bad_ones_refused`,
-  `a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it`).
+  `a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it`). A
+  `budget_exceeded` row for a call a USD ceiling could not count carries
+  `uncounted`: `reason` (`no_price` or `no_usd_rate`), `provider`, `model`
+  and `currency`
+  (`a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling`).
 - Lyrik's default `base_url` for `hetzner` is
   `https://inference.hetzner.com/v1` (`provider_default_hetzner`).
 

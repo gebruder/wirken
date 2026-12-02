@@ -334,16 +334,25 @@ pub fn has_price_list(provider: &str) -> bool {
 
 /// Why a call to `(provider, model)` records no USD cost, or `None`
 /// when it does.
+pub fn uncounted(provider: &str, model: &str) -> Option<crate::BudgetUncounted> {
+    let (reason, currency) = match table().get(&(provider.to_string(), model.to_string())) {
+        None => (crate::UncountedReason::NoPrice, None),
+        Some(p) if usd_rate(&p.currency).is_none() => {
+            (crate::UncountedReason::NoUsdRate, Some(p.currency.clone()))
+        }
+        Some(_) => return None,
+    };
+    Some(crate::BudgetUncounted {
+        reason,
+        provider: provider.to_string(),
+        model: model.to_string(),
+        currency,
+    })
+}
+
+/// [`uncounted`] in words.
 pub fn unpriced_reason(provider: &str, model: &str) -> Option<String> {
-    match table().get(&(provider.to_string(), model.to_string())) {
-        None => Some(format!("{provider}/{model} has no price entry")),
-        Some(p) if usd_rate(&p.currency).is_none() => Some(format!(
-            "{provider}/{model} is priced in {currency} and no USD rate for {currency} is set \
-             (`usd_per_unit.{currency}` in budget.json)",
-            currency = p.currency
-        )),
-        Some(_) => None,
-    }
+    uncounted(provider, model).map(|u| u.describe())
 }
 
 /// Compute per-call cost in USD micros for one `(provider, model)`

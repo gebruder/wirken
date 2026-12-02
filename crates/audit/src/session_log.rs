@@ -629,6 +629,42 @@ pub struct ObservationSource {
     pub detail: String,
 }
 
+/// A model call a USD ceiling could not count, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetUncounted {
+    pub reason: UncountedReason,
+    pub provider: String,
+    pub model: String,
+    /// The currency the model is priced in, for `no_usd_rate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+}
+
+impl BudgetUncounted {
+    /// Why, in words, with the key that would let it be counted where
+    /// there is one.
+    pub fn describe(&self) -> String {
+        let (provider, model) = (&self.provider, &self.model);
+        match (self.reason, &self.currency) {
+            (UncountedReason::NoUsdRate, Some(currency)) => format!(
+                "{provider}/{model} is priced in {currency} and no USD rate for {currency} is set \
+                 (`usd_per_unit.{currency}` in budget.json)"
+            ),
+            _ => format!("{provider}/{model} has no price entry"),
+        }
+    }
+}
+
+/// Why a model call could not be counted against a USD ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UncountedReason {
+    /// The price table has no row for the model.
+    NoPrice,
+    /// The model is priced in a currency with no USD rate set.
+    NoUsdRate,
+}
+
 /// A call's cost in a currency other than USD, as the provider
 /// publishes its prices, floor-rounded to micros of that currency (one
 /// unit is 1,000,000 micros).
@@ -1213,6 +1249,15 @@ pub enum SessionEvent {
         /// reads and serializes as it did before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_time: Option<BudgetModelTime>,
+        /// Present when the row reports a model call that could not be
+        /// counted against the USD ceiling, not a ceiling reached: its
+        /// model has no price, or is priced in a currency with no USD
+        /// rate set. `action` is `blocked` under a block budget, which
+        /// refused the call, and `alerted` under an alert budget, which
+        /// let it run uncounted. The USD fields carry the window's spend
+        /// and the ceiling, and are not what was reached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncounted: Option<BudgetUncounted>,
     },
     /// Permission denial recorded by the harness. `action_key` is
     /// the canonical key under which an operator can grant approval

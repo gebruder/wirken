@@ -975,6 +975,7 @@ mod tests {
             action: crate::session_log::BudgetAction::Blocked,
             tool: None,
             model_time: None,
+            uncounted: None,
         };
         assert!(should_forward(&ev, &cfg));
         assert_eq!(variant_kind_for(&ev), "budget_exceeded");
@@ -1044,6 +1045,7 @@ mod tests {
                 window_model_seconds: 3_605,
                 ceiling_model_seconds: 3_600,
             }),
+            uncounted: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(
@@ -1063,6 +1065,7 @@ mod tests {
             before,
             SessionEvent::BudgetExceeded {
                 model_time: None,
+                uncounted: None,
                 ..
             }
         ));
@@ -1079,6 +1082,7 @@ mod tests {
             action: crate::session_log::BudgetAction::Alerted,
             tool: None,
             model_time: None,
+            uncounted: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains("\"kind\":\"budget_exceeded\""));
