@@ -49,6 +49,11 @@ tagged.
 
 ### Changed
 
+- A decision made from `wirken permissions pending`, `wirken agents stop` or
+  WebChat on a request a channel card was also put to is recorded with
+  `approved_via` / `denied_via` `cli` or `sse`, the surface that made it; it
+  was recorded as the channel
+  (`a_cli_answer_to_a_slack_request_is_recorded_as_the_cli`).
 - No request goes out without a key to a provider that authenticates by one
   (`no_request_goes_out_without_the_key_its_provider_needs`,
   `the_providers_that_authenticate_by_a_key_need_one`). An agent on such a

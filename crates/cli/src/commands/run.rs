@@ -3667,7 +3667,9 @@ fn stop_running_agent(
             message: format!("agent '{agent_id}' is not stopped"),
         };
     }
-    let actor = DecisionActor::new(format!("operator:{key_id}")).with_display(stopped_by);
+    let actor = DecisionActor::new(format!("operator:{key_id}"))
+        .with_display(stopped_by)
+        .with_via(wirken_audit::ApprovalSource::Cli);
     let mut approvals_denied = 0;
     for pending in queue.list().into_iter().filter(|p| p.agent_id == agent_id) {
         let decision = PendingDecision::Deny {
@@ -5295,7 +5297,8 @@ fn process_permissions_request(
                         wirken_gateway::pending_approvals::DecisionActor::new(format!(
                             "operator:{key_id}"
                         ))
-                        .with_display(approved_by),
+                        .with_display(approved_by)
+                        .with_via(wirken_audit::ApprovalSource::Cli),
                     ),
                 },
             );
@@ -5334,7 +5337,8 @@ fn process_permissions_request(
                         wirken_gateway::pending_approvals::DecisionActor::new(format!(
                             "operator:{key_id}"
                         ))
-                        .with_display(denied_by),
+                        .with_display(denied_by)
+                        .with_via(wirken_audit::ApprovalSource::Cli),
                     ),
                 },
             );
@@ -6605,6 +6609,9 @@ async fn handle_action(conn: &Conn<'_>, action: InboundAction) -> Result<()> {
                 };
                 wirken_gateway::pending_approvals::DecisionActor::new(user_id.clone())
                     .with_display(display)
+                    .with_via(wirken_audit::ApprovalSource::ChannelAdapter {
+                        channel: authenticated_channel.as_str().to_string(),
+                    })
             };
             let pending = match decision {
                 ApprovalDecisionKind::Allow => {

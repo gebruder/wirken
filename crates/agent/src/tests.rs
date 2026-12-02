@@ -17246,6 +17246,128 @@ mod exec_location_reaches_the_gate {
 }
 
 // ---------------------------------------------------------------------------
+// A decision made on another surface than the gate that asked is recorded
+// as made there: a CLI answer to a request a Slack card was also put to.
+// ---------------------------------------------------------------------------
+mod a_decision_is_recorded_on_the_surface_that_made_it {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+    use wirken_audit::{ApprovalSource, SessionEvent, SessionLog, SqliteSessionLog};
+    use wirken_gateway::pending_approvals::DecisionActor;
+
+    use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
+    use crate::error::PermissionDenialContext;
+    use crate::llm::LlmConfig;
+
+    /// A Slack gate whose request was answered from the CLI, or from
+    /// the card when `via` is `None`.
+    struct SlackAnswered {
+        via: Option<ApprovalSource>,
+    }
+
+    #[async_trait]
+    impl ApprovalGate for SlackAnswered {
+        async fn request_approval(&self, _ctx: &PermissionDenialContext) -> ApprovalOutcome {
+            let actor = DecisionActor::new("operator:k1").with_display("uid:1000 (op)");
+            ApprovalOutcome::Denied {
+                reason: None,
+                actor: Some(match &self.via {
+                    Some(via) => actor.with_via(via.clone()),
+                    None => actor,
+                }),
+            }
+        }
+        fn source(&self) -> ApprovalSource {
+            ApprovalSource::ChannelAdapter {
+                channel: "slack".into(),
+            }
+        }
+    }
+
+    async fn denied_via(via: Option<ApprovalSource>) -> (Option<ApprovalSource>, Option<String>) {
+        let (base_url, server) = super::approved_unknown_tool::stub(vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_date",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": "{\"command\": \"date\"}"},
+                }],
+            }),
+            serde_json::json!({"role": "assistant", "content": "Not allowed."}),
+        ])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let mut agent = crate::runtime::Agent::new(
+            "via".to_string(),
+            tmp.path().to_path_buf(),
+            LlmConfig {
+                provider: "custom".into(),
+                model: "stub".into(),
+                base_url,
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            crate::tests::test_permissions(),
+        )
+        .unwrap();
+        agent.swap_permissions_for_test(Arc::new(std::sync::Mutex::new(
+            wirken_gateway::permissions::PermissionStore::open(&tmp.path().join("perms.db"))
+                .unwrap(),
+        )));
+        agent.set_approval_gate(Arc::new(SlackAnswered { via }));
+        agent
+            .process_message("what time is it?", "msg-1".into())
+            .await
+            .expect("the turn ends with a reply");
+        server.await.unwrap();
+        log.get_since(
+            &log.handle_for(wirken_audit::SessionId::new("via".to_string())),
+            0,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|r| match r.event {
+            SessionEvent::PermissionDenied {
+                denied_via: Some(via),
+                denied_by,
+                ..
+            } => Some((Some(via), denied_by)),
+            _ => None,
+        })
+        .expect("an operator denial row")
+    }
+
+    #[tokio::test]
+    async fn a_cli_answer_to_a_slack_request_is_recorded_as_the_cli() {
+        assert_eq!(
+            denied_via(Some(ApprovalSource::Cli)).await,
+            (Some(ApprovalSource::Cli), Some("operator:k1".into()))
+        );
+        assert_eq!(
+            denied_via(None).await,
+            (
+                Some(ApprovalSource::ChannelAdapter {
+                    channel: "slack".into()
+                }),
+                Some("operator:k1".into())
+            )
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // `verify` pairs an approval's stated exec location with the next exec
 // result and reports where they disagree.
 // ---------------------------------------------------------------------------

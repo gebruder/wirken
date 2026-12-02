@@ -38,6 +38,11 @@ use wirken_time::Timestamp;
 pub struct DecisionActor {
     pub id: String,
     pub display: Option<String>,
+    /// The surface the decision was made on, where it is not the one
+    /// the request was put to: a CLI or WebChat decision on a request a
+    /// channel card is also waiting on. `None` leaves it to the gate
+    /// that asked.
+    pub via: Option<wirken_audit::ApprovalSource>,
 }
 
 impl DecisionActor {
@@ -46,7 +51,14 @@ impl DecisionActor {
         Self {
             id: id.into(),
             display: None,
+            via: None,
         }
+    }
+
+    /// The same actor, deciding on `via`.
+    pub fn with_via(mut self, via: wirken_audit::ApprovalSource) -> Self {
+        self.via = Some(via);
+        self
     }
 
     /// The same actor with `display`, when it is not empty.

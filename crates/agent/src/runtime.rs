@@ -5697,7 +5697,19 @@ impl Agent {
             Some(ref g) => Some(g.request_approval(&ctx).await),
             None => None,
         };
-        let source = gate.as_ref().map(|g| g.source_for(&ctx));
+        // The surface that decided, where the decision says: a CLI or
+        // WebChat answer to a request a channel card was also put to is
+        // recorded as that, not as the channel.
+        let decided_via = match &outcome {
+            Some(crate::approval_gate::ApprovalOutcome::Approved { actor })
+            | Some(crate::approval_gate::ApprovalOutcome::Denied { actor, .. }) => {
+                actor.as_ref().and_then(|a| a.via.clone())
+            }
+            _ => None,
+        };
+        let source = gate
+            .as_ref()
+            .map(|g| decided_via.unwrap_or_else(|| g.source_for(&ctx)));
 
         match outcome {
             Some(crate::approval_gate::ApprovalOutcome::Approved { actor }) => {

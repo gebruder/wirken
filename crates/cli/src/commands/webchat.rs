@@ -5266,15 +5266,17 @@ async fn route_decision(
     let actor = caller.actor();
     let decision = match decision_str {
         "allow" => PendingDecision::Allow {
-            actor: Some(wirken_gateway::pending_approvals::DecisionActor::new(
-                actor.clone(),
-            )),
+            actor: Some(
+                wirken_gateway::pending_approvals::DecisionActor::new(actor.clone())
+                    .with_via(wirken_audit::ApprovalSource::Sse),
+            ),
         },
         "deny" => PendingDecision::Deny {
             reason,
-            actor: Some(wirken_gateway::pending_approvals::DecisionActor::new(
-                actor.clone(),
-            )),
+            actor: Some(
+                wirken_gateway::pending_approvals::DecisionActor::new(actor.clone())
+                    .with_via(wirken_audit::ApprovalSource::Sse),
+            ),
         },
         _ => {
             return Response::Complete(json_bad_request(
