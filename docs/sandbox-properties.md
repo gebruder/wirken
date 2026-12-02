@@ -93,7 +93,12 @@ privilege (`crates/sandbox/src/confine.rs`, `crates/agent/src/landlock_exec.rs`)
   an x32 system call. Landlock below ABI 9 does not hold a connect to a
   Unix socket, so this filter is what keeps the command from the container
   runtime's socket, the session bus and an agent socket. `socketpair` is
-  left: it reaches no path. A credential granted to `exec` refuses it.
+  left: it reaches no path.
+- **Credentials.** A credential granted to `exec` is carried the same way
+  as egress: the command gets IPv4 and IPv6 stream sockets, and a `connect`
+  to `127.0.0.1:3180` is answered with a socket to a listener in the gateway
+  serving the exec's credential routes, with the rows, refusals and
+  approval card of an `exec` container ([egress.md](egress.md#credentials-for-exec)).
 - **Egress.** Under a channel whose egress mode is `allowlist`, the command
   may open IPv4 and IPv6 stream sockets and nothing else, and every
   `connect` it makes goes to the gateway as a seccomp notification. The

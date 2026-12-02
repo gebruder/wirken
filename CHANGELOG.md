@@ -137,6 +137,12 @@ tagged.
   instruction files are held read-only by Landlock
   (`signed_instruction_files_are_held_read_only_on_the_host`). `--image` is
   optional, and refused under `landlock`.
+- Under sandbox mode `landlock`, a credential granted to an agent's `exec` is
+  carried by the gateway answering the command's connects: a connect to the
+  relay port reaches the credential routes, with the rows, refusals and
+  approval card of an `exec` container. `wirken sessions verify` takes a
+  landlock `exec` that ran on the host as the place its card named
+  (`a_landlock_exec_on_the_host_agrees`).
 - The egress sidecar refuses a connection that does not open with a request
   line at once, not at the head timeout
   (`a_tls_hello_is_refused_at_once_and_counted`).

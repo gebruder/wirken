@@ -56,7 +56,7 @@ pub fn describe(
         SandboxMode::Off => format!("runs on this host as {host_user}"),
         SandboxMode::Landlock => format!(
             "runs on this host as {host_user} under Landlock (workspace read-write, system \
-             read-only, nothing else, no socket), {}",
+             read-only, nothing else), {}",
             landlock_network(egress)
         ),
         SandboxMode::ExecOnly | SandboxMode::GVisor => {

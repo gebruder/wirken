@@ -346,11 +346,13 @@ impl NotifyChannel {
 pub enum ConnectPolicy {
     /// For a [`Network::Proxied`] child: connect a socket of the
     /// parent's own to `targets`, and put it in place of the child's.
-    /// Each socket connected to the sidecar is named to `connected` by
-    /// its local address before the child is given it.
+    /// Each socket connected is named to `connected` by its local
+    /// address, with its target, before the child is given it, so a
+    /// listener there can tell its connections from others.
     Redirect {
         targets: ConnectTargets,
-        connected: std::sync::Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
+        connected:
+            std::sync::Arc<dyn Fn(std::net::SocketAddr, std::net::SocketAddrV4) + Send + Sync>,
     },
     /// For a [`Network::Admitted`] child: connect the child's own
     /// socket, from the parent. The family is read from the socket, not
@@ -379,11 +381,12 @@ pub struct ConnectSupervisor {
 pub struct ConnectTargets {
     /// Where every connect goes, unless it names one of `direct`.
     pub sidecar: std::net::SocketAddrV4,
-    /// Addresses a connect may name to be connected there itself. The
-    /// child's address is read for this choice alone: whatever it
-    /// writes there after the read, it gets one of these or the
-    /// sidecar, all of which the parent allows.
-    pub direct: Vec<std::net::SocketAddrV4>,
+    /// Addresses a connect may name, each with where it is connected
+    /// instead of the sidecar. The child's address is read for this
+    /// choice alone: whatever it writes there after the read, it gets
+    /// one of these targets or the sidecar, all of which the parent
+    /// allows.
+    pub direct: Vec<(std::net::SocketAddrV4, std::net::SocketAddrV4)>,
 }
 
 impl ConnectSupervisor {
@@ -455,15 +458,16 @@ fn supervise(
                 } else {
                     dialled(&notif)
                 };
-                let (target, sidecar) = match named {
-                    Some(addr) if targets.direct.contains(&addr) => (addr, false),
-                    _ => (targets.sidecar, true),
-                };
-                let tell = |local: std::net::SocketAddr| {
-                    if sidecar {
-                        connected(local);
-                    }
-                };
+                let target = named
+                    .and_then(|addr| {
+                        targets
+                            .direct
+                            .iter()
+                            .find(|(name, _)| *name == addr)
+                            .map(|(_, to)| *to)
+                    })
+                    .unwrap_or(targets.sidecar);
+                let tell = |local: std::net::SocketAddr| connected(local, target);
                 let error = match replace_connect(fd, &notif, target, &tell) {
                     Ok(()) => 0,
                     Err(e) => -e.raw_os_error().unwrap_or(libc::ECONNREFUSED),
@@ -1221,7 +1225,7 @@ mod tests {
                     sidecar: target,
                     direct: Vec::new(),
                 },
-                connected: std::sync::Arc::new(move |a| seen.lock().unwrap().push(a)),
+                connected: std::sync::Arc::new(move |a, _| seen.lock().unwrap().push(a)),
             },
         );
         let served = std::thread::spawn(move || {

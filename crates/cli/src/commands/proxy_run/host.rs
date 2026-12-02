@@ -320,7 +320,7 @@ pub async fn hosted(
     drop(pty.slave.take());
     let served = match channel.receive(std::time::Duration::from_secs(10)) {
         Ok(notify) => egress
-            .serve(notify, vec![listener])
+            .serve(notify, vec![listener], None)
             .await
             .map_err(|e| anyhow::anyhow!("the run's route out: {e}")),
         Err(e) => Err(anyhow::anyhow!("the client's connects: {e}")),

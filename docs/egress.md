@@ -326,8 +326,14 @@ granted as is answered 404 and refused as `unknown_route`, the row naming
 what was asked for, with no host. The broker refuses the bound host directly
 with reason `injected_host`, and with mode `none` the route is all the command
 reaches. The approval card for the `exec` names each credential and its
-host on its `runs` line. An agent with a grant whose sandbox mode is `off` has every `exec`
-refused: the route needs a container.
+host on its `runs` line. Under sandbox mode `landlock` there is no relay: the gateway answers each
+`connect` the command makes, and one to `127.0.0.1:3180` is connected to a
+per-exec listener in the gateway that serves the same routes, with the same
+rows, refusals and approval card, the bound hosts refused on the direct
+route as `injected_host`
+([sandbox-properties.md](sandbox-properties.md#landlock-mode-sandboxmodelandlock)).
+An agent with a grant whose sandbox mode is `off` has every `exec` refused:
+the route needs a container or `landlock`.
 
 ### MCP server egress
 

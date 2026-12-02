@@ -173,6 +173,8 @@ pub struct EgressHold {
     broker: wirken_sandbox::egress::EgressBroker,
     _dir: tempfile::TempDir,
     sidecar: Option<tokio::task::JoinHandle<()>>,
+    /// The listener for the exec's granted credentials.
+    injects: Option<tokio::task::JoinHandle<()>>,
     supervisor: Option<ConnectSupervisor>,
 }
 
@@ -197,58 +199,93 @@ impl EgressHold {
             broker,
             _dir: dir,
             sidecar: None,
+            injects: None,
             supervisor: None,
         })
     }
 
     /// Serve the sidecar, wait until it has told the broker it is up,
     /// and answer the command's connects from `notify`: one naming an
-    /// address in `direct` is connected there, every other to the
-    /// sidecar.
+    /// address in `direct` is connected there, one naming
+    /// `127.0.0.1:<relay port>` to `inject` where there is one, every
+    /// other to the sidecar.
     pub async fn serve(
         &mut self,
         notify: std::os::fd::OwnedFd,
         direct: Vec<std::net::SocketAddrV4>,
+        inject: Option<Arc<dyn wirken_sandbox::egress::InjectRoute>>,
     ) -> Result<(), String> {
+        // The sockets put in the command's place, by local address: each
+        // listener here admits those alone, each once.
+        let ours: Arc<std::sync::Mutex<std::collections::HashSet<std::net::SocketAddr>>> =
+            Arc::default();
+        let admit = {
+            let ours = ours.clone();
+            Arc::new(move |peer: std::net::SocketAddr| {
+                ours.lock()
+                    .map(|mut set| set.remove(&peer))
+                    .unwrap_or(false)
+            })
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("the exec's sidecar listener: {e}"))?;
-        let target = match listener.local_addr() {
-            Ok(std::net::SocketAddr::V4(addr)) => addr,
-            other => return Err(format!("the exec's sidecar listener: {other:?}")),
-        };
-        // The sockets put in the command's place, by local address: the
-        // listener admits those alone, each once.
-        let ours: Arc<std::sync::Mutex<std::collections::HashSet<std::net::SocketAddr>>> =
-            Arc::default();
-        let admitted = ours.clone();
-        let admit = Arc::new(move |peer: std::net::SocketAddr| {
-            admitted
-                .lock()
-                .map(|mut set| set.remove(&peer))
-                .unwrap_or(false)
-        });
+        let sidecar = v4(&listener)?;
         let socket = self.broker.socket_path().to_path_buf();
+        let sidecar_admit = admit.clone();
         self.sidecar = Some(tokio::spawn(async move {
-            if let Err(e) = wirken_sandbox::egress::serve_sidecar_on(socket, listener, admit).await
+            if let Err(e) =
+                wirken_sandbox::egress::serve_sidecar_on(socket, listener, sidecar_admit).await
             {
                 tracing::warn!("landlock exec egress sidecar ended: {e}");
             }
         }));
+        let mut owned = vec![sidecar];
+        let mut mapped: Vec<_> = direct.into_iter().map(|a| (a, a)).collect();
+        if let Some(route) = inject {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("the exec's credential listener: {e}"))?;
+            let at = v4(&listener)?;
+            owned.push(at);
+            mapped.push((
+                std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    crate::exec_credentials::RELAY_PORT,
+                ),
+                at,
+            ));
+            self.injects = Some(tokio::spawn(async move {
+                loop {
+                    let Ok((stream, peer)) = listener.accept().await else {
+                        continue;
+                    };
+                    if !admit(peer) {
+                        continue;
+                    }
+                    let route = route.clone();
+                    tokio::spawn(async move { route.serve(Box::new(stream)).await });
+                }
+            }));
+        }
         self.broker
             .await_sidecar(std::time::Duration::from_secs(10))
             .await?;
-        let connected = Arc::new(move |local: std::net::SocketAddr| {
-            if let Ok(mut set) = ours.lock() {
-                set.insert(local);
-            }
-        });
+        let connected = Arc::new(
+            move |local: std::net::SocketAddr, target: std::net::SocketAddrV4| {
+                if owned.contains(&target)
+                    && let Ok(mut set) = ours.lock()
+                {
+                    set.insert(local);
+                }
+            },
+        );
         self.supervisor = Some(ConnectSupervisor::start(
             notify,
             ConnectPolicy::Redirect {
                 targets: ConnectTargets {
-                    sidecar: target,
-                    direct,
+                    sidecar,
+                    direct: mapped,
                 },
                 connected,
             },
@@ -257,12 +294,23 @@ impl EgressHold {
     }
 }
 
+/// A listener's IPv4 address.
+fn v4(listener: &tokio::net::TcpListener) -> Result<std::net::SocketAddrV4, String> {
+    match listener.local_addr() {
+        Ok(std::net::SocketAddr::V4(addr)) => Ok(addr),
+        other => Err(format!("a listener on {other:?}")),
+    }
+}
+
 impl Drop for EgressHold {
     fn drop(&mut self) {
         // The supervisor first: a connect still waiting is refused, not
         // answered with a socket to a sidecar that is going.
         drop(self.supervisor.take());
-        if let Some(task) = self.sidecar.take() {
+        for task in [self.sidecar.take(), self.injects.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
     }
