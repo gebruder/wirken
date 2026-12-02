@@ -71,6 +71,9 @@ tagged.
 ### Dependencies
 
 - pin-project-lite 0.2.19 in the lockfile, in place of the yanked 0.2.17.
+- slack-morphism 2.34.0, from #325; jiff 0.2.46 leaves the lockfile with it.
+  The Slack adapter needed no change and its tests pass. Not to be released
+  until the Slack adapter on a build with it passes a live round-trip.
 
 ## [3.6.5] - 2026-12-02
 
