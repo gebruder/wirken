@@ -10,6 +10,22 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.5] - 2026-12-02
+
+### Operator notes
+
+- An MCP server with a bare `"sandbox": "off"` now runs, on Linux, with no
+  network and with only its own scratch directory writable,
+  `<data dir>/mcp-scratch/<agent>/<server>`; elsewhere it does not start. An
+  existing entry that relied on either stops working: a server that calls a
+  remote API fails its connections, and one that reads or writes the
+  operator's files is refused them. Grant the files it needs in its entry,
+  read-only or `writable`, and sign the entry again:
+  `"sandbox": {"off": true, "paths": [{"path": "/home/me/projects",
+  "writable": true}]}`. A server that needs the network moves to a
+  container with `egress.hosts` naming the hosts it calls. See
+  [mcp.md](docs/mcp.md#when-a-server-is-not-started).
+
 ### Added
 
 - Every signed chain head is recorded on the `gateway-heads` lane, in the
@@ -204,6 +220,31 @@ tagged.
 - A rewind stops after the newest redaction head rather than take it, so the
   redaction stays on the record and the log still verifies
   (`a_rewind_keeps_a_redactions_head`).
+
+### Dependencies
+
+- GitHub Actions: `github/codeql-action/upload-sarif` v4.39.5 in the Scorecard
+  workflow, from #324.
+- zip 9.9.0, clap 4.6.10 with clap_builder 4.6.10, lru 0.19.2, anyhow
+  1.0.105, toml 1.2.3, capnpc 0.28.2, hyper 1.13.0, regex-automata 0.4.19 and
+  regex-syntax 0.8.12 in the lockfile, from #325.
+- feed-rs 3.1.0, from #325. Its dates are jiff's now; the RSS and Atom
+  fetcher writes them as RFC 3339 with their offset, `+00:00` for UTC, as
+  before (`parses_atom_feed`).
+- secret-service 6.0.0, from #325, with zbus 6 on tokio alone as before. It
+  backs the `keychain-linux` vault feature, which no release build enables;
+  the vault's tests under that feature are its soak. 6.0 pads the
+  Diffie-Hellman key to 128 bytes when it opens a session, which a key with
+  a leading zero byte failed without.
+
+### Deferred
+
+- Dependabot alerts #26, #27 and #28, all against rustls 0.22.4 under
+  serenity 0.12.5 in the Discord adapter, stay open as in 3.6.4. The fix for
+  all three is serenity on rustls 0.23, held until the migrated adapter passes
+  a live Discord round-trip.
+- slack-morphism 2.34.0 from #325 is held, as in 3.6.4, until the Slack
+  adapter passes a live round-trip.
 
 ## [3.6.4] - 2026-12-01
 
