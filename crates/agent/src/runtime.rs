@@ -2404,13 +2404,13 @@ impl Agent {
         // refused before the request row under a block budget. Under an
         // alert budget it runs, and the first such call of the session
         // says on the chain that it could not be counted, and why. A
-        // provider with no price list is left to the model-time ceiling,
-        // as before.
+        // provider with no price list, or one at an endpoint other than
+        // its own API, is left to the model-time ceiling.
         let config = self.llm.config();
         if tool.is_none()
             && let Some(ceiling_usd_micros) = budget.ceiling_usd_micros
             && !config.auth.is_plan()
-            && wirken_audit::pricing::has_price_list(&config.provider)
+            && wirken_audit::pricing::has_price_list(&config.provider, &config.base_url)
             && let Some(uncounted) =
                 wirken_audit::pricing::uncounted(&config.provider, &config.model)
         {

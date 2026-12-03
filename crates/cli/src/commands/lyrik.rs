@@ -6840,8 +6840,8 @@ pub async fn tool_bridge(socket: &Path) -> Result<()> {
 
 /// Refuse a run that its cost ceiling could not count: a run on a plan
 /// that no ceiling would stop, or a run on a key whose `run_ceiling_usd`
-/// is set while a model of a provider with a price list cannot be
-/// priced in USD. `config` is the target's, read for the models the
+/// is set while a model of a provider with a price list, at its own
+/// API, cannot be priced in USD. `config` is the target's, read for the models the
 /// run's walks are pinned to: the cost ceiling holds only where every
 /// one of them is priced. Sets the USD rates `budget.json` names first,
 /// so a model priced in another currency is counted at them.
@@ -6869,7 +6869,7 @@ fn refuse_uncounted_run(pin: &PhasePin, config: &serde_json::Value, data_dir: &P
     let bounds = super::lyrik_walks::load_operator_settings(data_dir)?.run_bounds();
     if !pin.on_plan() {
         if let Some(ceiling) = bounds.usd.filter(|c| *c > 0.0)
-            && wirken_audit::pricing::has_price_list(&pin.provider)
+            && wirken_audit::pricing::has_price_list(&pin.provider, &pin.base_url)
             && let Some(reason) = models
                 .iter()
                 .find_map(|m| wirken_audit::pricing::unpriced_reason(&pin.provider, m))
@@ -7469,7 +7469,8 @@ mod tests {
     /// model of a provider with a price list cannot be priced in USD:
     /// one the table does not list, or a Hetzner model priced in EUR
     /// with no rate in budget.json. With no cost ceiling it runs, and a
-    /// provider with no price list is left to the other ceilings.
+    /// provider with no price list, or one at an endpoint other than its
+    /// own API, is left to the other ceilings.
     #[test]
     fn a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it() {
         let data = tempfile::tempdir().unwrap();
@@ -7510,6 +7511,17 @@ mod tests {
             "{err}"
         );
         assert!(refused(&config("ollama", "m", "m")).is_ok());
+
+        // `openai` at another endpoint, Privatemode's proxy or any
+        // other server, has no price list.
+        for base_url in ["http://localhost:8080/v1", "https://llm.example.com/v1"] {
+            let elsewhere = serde_json::json!({
+                "phases": {
+                    "framing": { "provider": "openai", "base_url": base_url, "model": "kimi-k2.5" },
+                },
+            });
+            assert!(refused(&elsewhere).is_ok(), "{base_url}");
+        }
     }
 
     #[test]

@@ -326,10 +326,31 @@ fn in_usd<'a>(p: &'a Pricing, input: u64, output: u64, rate: Option<u64>) -> Cal
     }
 }
 
-/// Whether the table has a row for any model of `provider`: whether
-/// the provider has a known price list.
-pub fn has_price_list(provider: &str) -> bool {
+/// Whether a call to `provider` at `base_url` has a known price list:
+/// the table has a row for a model of `provider`, and `base_url` is
+/// the provider's own API, whose prices the table lists. The same
+/// provider name at another endpoint, such as an OpenAI-shaped proxy
+/// saved as `openai`, has none.
+pub fn has_price_list(provider: &str, base_url: &str) -> bool {
     table().keys().any(|(p, _)| p == provider)
+        && reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .and_then(|host| is_vendor_host(provider, &host))
+            .unwrap_or(false)
+}
+
+/// Whether `host` is `provider`'s own API, or `None` for a provider
+/// with no host here.
+fn is_vendor_host(provider: &str, host: &str) -> Option<bool> {
+    Some(match provider {
+        "openai" => host == "api.openai.com",
+        "anthropic" => host == "api.anthropic.com",
+        "gemini" => host == "generativelanguage.googleapis.com",
+        "hetzner" => host == "inference.hetzner.com",
+        "bedrock" => host.starts_with("bedrock-runtime") && host.ends_with(".amazonaws.com"),
+        _ => return None,
+    })
 }
 
 /// Why a call to `(provider, model)` records no USD cost, or `None`
@@ -746,8 +767,45 @@ mod tests {
                 );
             }
         }
-        assert!(has_price_list("hetzner"));
-        assert!(!has_price_list("ollama"));
+        assert!(has_price_list(
+            "hetzner",
+            "https://inference.hetzner.com/v1"
+        ));
+        assert!(!has_price_list("ollama", "http://localhost:11434/v1"));
+    }
+
+    /// A provider has a price list only at its own API. The same name
+    /// at another endpoint, Privatemode's proxy or a remote server
+    /// saved as `openai`, has none. Every provider the table prices has
+    /// a host, so none is left without the check.
+    #[test]
+    fn a_price_list_holds_only_at_the_providers_own_api() {
+        for (provider, base_url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("anthropic", "https://api.anthropic.com/v1"),
+            ("gemini", "https://generativelanguage.googleapis.com/v1beta"),
+            ("hetzner", "https://inference.hetzner.com/v1"),
+            (
+                "bedrock",
+                "https://bedrock-runtime.eu-central-1.amazonaws.com",
+            ),
+        ] {
+            assert!(has_price_list(provider, base_url), "{provider} {base_url}");
+        }
+        for (provider, base_url) in [
+            ("openai", "http://localhost:8080/v1"),
+            ("openai", "https://llm.example.com/v1"),
+            ("openai", "https://api.openai.com.example.com/v1"),
+            ("anthropic", "http://127.0.0.1:9/v1"),
+            ("bedrock", "https://example.com"),
+            ("openai", ""),
+            ("ollama", "https://api.openai.com/v1"),
+        ] {
+            assert!(!has_price_list(provider, base_url), "{provider} {base_url}");
+        }
+        for (provider, _) in table().keys() {
+            assert!(is_vendor_host(provider, "").is_some(), "{provider}");
+        }
     }
 
     /// The process-wide rates: a currency with no rate set records no

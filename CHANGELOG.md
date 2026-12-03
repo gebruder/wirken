@@ -10,6 +10,25 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- A provider's price list holds only at its own API. Privatemode, saved as
+  `openai` with its proxy's URL, runs again under a budget with a USD
+  ceiling: since 3.6.6 a block budget refused its calls. Its calls pass
+  through the USD ceiling uncounted; bound it with `ceiling_model_seconds`
+  ([cost-monitoring.md](docs/cost-monitoring.md#fail-closed-and-the-uncosted-provider-gap)).
+
+### Changed
+
+- A call is refused or recorded as uncounted under a USD ceiling only when
+  its provider has a price list and its base URL is that provider's own API.
+  The same provider name at another endpoint, Privatemode's proxy or any
+  OpenAI-shaped server saved as `openai`, has no price list. Lyrik's
+  `run_ceiling_usd` check follows the same rule
+  (`a_price_list_holds_only_at_the_providers_own_api`,
+  `a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling`,
+  `a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it`).
+
 ## [3.6.6] - 2026-12-02
 
 ### Operator notes

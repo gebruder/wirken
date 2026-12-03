@@ -12546,7 +12546,8 @@ mod budget_enforcement {
     /// budget lets the call run and writes one `alerted` row a session
     /// saying it could not be counted, and why. With a rate the call is
     /// counted, its row carrying the EUR cost and the rate. A provider
-    /// with no price list is left to the model-time ceiling. This is the
+    /// with no price list, or one at an endpoint other than its own API,
+    /// is left to the model-time ceiling. This is the
     /// only test in this binary that sets the process-wide rates.
     #[tokio::test]
     async fn a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling() {
@@ -12558,7 +12559,7 @@ mod budget_enforcement {
             let mut agent = Agent::new(
                 "eur".into(),
                 tmp.path().to_path_buf(),
-                LlmConfig::from_provider("hetzner", "http://127.0.0.1:9/v1", model),
+                LlmConfig::from_provider("hetzner", "https://inference.hetzner.com/v1", model),
                 None,
                 None,
                 log.clone(),
@@ -12635,6 +12636,40 @@ mod budget_enforcement {
         let store = Arc::new(Mutex::new(BudgetStore::open_in_memory().unwrap()));
         let (local, _) = agent_with_budget("local", budget(BudgetMode::Block, 500_000), store);
         assert!(local.test_check_budget_for_tool(None).unwrap().is_none());
+
+        // Nor has a priced provider at another endpoint: Privatemode's
+        // proxy is saved as `openai`, as is any OpenAI-shaped server.
+        // At `api.openai.com` an unlisted model is refused.
+        for (base_url, refused) in [
+            ("http://localhost:8080/v1", false),
+            ("https://llm.example.com/v1", false),
+            ("https://api.openai.com/v1", true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+            let mut agent = Agent::new(
+                "eur".into(),
+                tmp.path().to_path_buf(),
+                LlmConfig::from_provider("openai", base_url, "kimi-k2.5"),
+                None,
+                None,
+                log.clone(),
+                crate::tests::test_permissions(),
+            )
+            .unwrap();
+            let store = Arc::new(Mutex::new(BudgetStore::open_in_memory().unwrap()));
+            agent.set_budget(Some(budget(BudgetMode::Block, 500_000)), Some(store));
+            assert_eq!(
+                agent.test_check_budget_for_tool(None).is_err(),
+                refused,
+                "{base_url}"
+            );
+            assert_eq!(
+                uncounted_rows(&log).len(),
+                usize::from(refused),
+                "{base_url}"
+            );
+        }
 
         let usage = crate::llm::Usage {
             input_tokens: 1_000_000,
