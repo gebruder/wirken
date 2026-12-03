@@ -470,7 +470,7 @@ file. Owned by [proxy.md](proxy.md).
 | Plaintext credentials on disk | CWE-256, CWE-312 | XChaCha20-Poly1305 vault, age-file device key |
 | No per-channel isolation | CWE-653 | Separate adapter processes |
 | Excessive agent privileges | OWASP T3 | Three-tier model with expiring approvals |
-| Unsandboxed code execution | OWASP T11 | Docker and gVisor sandboxes for `exec`, workspace confinement |
+| Unsandboxed code execution | OWASP T11 | Docker, gVisor and Kata containers or Landlock on the host for `exec`, workspace confinement |
 | No audit trail | OWASP T8 | Tamper-evident hash-chained log, SIEM forwarding |
 | Localhost rate limit exemption | CWE-307 | WebChat's limits apply to loopback like any source |
 | No session expiry | CWE-613 | 24h inactivity expiry |
