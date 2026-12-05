@@ -326,6 +326,33 @@ each call and sent only to the origin its vault entry allows for that
 provider. No provider request follows a redirect, and a plain-HTTP endpoint
 is accepted on loopback only ([credentials.md](credentials.md#where-a-credential-may-go)).
 
+**Key exchange.** On its connections to inference providers Wirken offers
+the hybrid post-quantum group X25519MLKEM768 first, then X25519, secp256r1
+and secp384r1. The same holds for the plan sign-in, a model listing, the
+upload of archived bodies ([proxy-archive.md](proxy-archive.md)) and, on the
+accepting side, the proxy listener
+([inference-proxy.md](inference-proxy.md#tls)). The list is fixed in the
+source (`crates/agent/src/model_tls.rs`) and has no setting. Which group a
+connection ends up on is the peer's choice: one that supports the hybrid
+negotiates it, one that does not negotiates a classical group, and nothing
+on the audit chain records which. The first message of the handshake carries
+key shares for both the hybrid and X25519, so a peer that takes X25519
+answers without an extra round trip; that message is about 1.5 KB, where it
+was about 0.25 KB.
+
+These connections use their own TLS provider, aws-lc-rs. Everything else
+keeps the process default, ring, and offers classical groups only:
+
+- **Tinfoil.** The one inference path still classical. Its SDK builds the
+  attested, pinned connection itself and takes no TLS configuration from
+  Wirken.
+- Channel adapters, SIEM forwarding, MCP servers over HTTP and their OAuth,
+  the `http_request` tool, the proxy's identity provider fetches,
+  organization config, the skill registry and Zirkel's feeds.
+
+Ollama and Privatemode's local proxy are reached over plain HTTP on
+loopback, so there is no handshake on Wirken's side.
+
 **Process boundary, current state.** The agent runs as a library inside the
 gateway process. `crates/cli` pulls `wirken-agent` as a path dependency and
 `run.rs` constructs `Agent` values via `AgentFactory::wake` and calls
@@ -444,7 +471,9 @@ Versions are pinned in the workspace `Cargo.toml` and the crate manifests and ar
 | Logging | `tracing` | Span-based, async-aware |
 | Channel SDKs | `teloxide`, `serenity`, `slack-morphism` | Per-platform bot APIs |
 
-**TLS via `rustls`.** OpenSSL is present as a transitive dependency of some
+**TLS via `rustls`.** The process default provider is ring; the
+model-traffic connections use aws-lc-rs
+([Key exchange](#6-llm-integration)). OpenSSL is present as a transitive dependency of some
 channel SDKs, configured `vendored` so it compiles from source: no system
 headers at build time and no dynamic linking against the host OpenSSL.
 

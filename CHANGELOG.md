@@ -22,6 +22,10 @@ tagged.
   include them where `identity.key` is backed up. A build up to 3.6.6 reports
   the attestations written from then on as broken
   ([audit-cli.md](docs/audit-cli.md#wirken-audit-verify-attestations)).
+- The first handshake message to an inference provider, and to an archive
+  bucket, grows from about 0.25 KB to about 1.5 KB. A network device between
+  Wirken and the provider that drops a handshake of that size shows as a
+  connection timeout to that provider.
 
 ### Added
 
@@ -37,6 +41,18 @@ tagged.
   `v1_after_v2_in_one_session_is_broken`,
   `an_ed25519_only_identity_gains_the_mldsa_pair`,
   `require_pq_fails_on_an_ed25519_only_attestation`).
+- Wirken offers the hybrid post-quantum key exchange group X25519MLKEM768
+  first, then X25519, secp256r1 and secp384r1, on its connections to
+  inference providers, plan sign-in, model listing and archive upload, and
+  the proxy listener prefers it from a client that offers it. The group
+  negotiated is the peer's choice; a peer without the hybrid connects on a
+  classical group. The list has no setting. Tinfoil, channel adapters and
+  the other outbound connections keep classical groups
+  ([architecture.md](docs/architecture.md#6-llm-integration);
+  `a_chat_call_negotiates_the_hybrid_with_a_peer_that_has_it`,
+  `a_peer_with_x25519_only_is_reached_without_a_retry`,
+  `the_listener_negotiates_the_hybrid_with_a_client_that_offers_it`,
+  `the_process_default_provider_stays_ring`).
 
 ### Changed
 

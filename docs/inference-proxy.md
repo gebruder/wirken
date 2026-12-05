@@ -59,6 +59,12 @@ at the next start. A file that is missing or empty, or a key that does not
 belong to the certificate, stops the start. No client certificate is asked
 for; the token is what authenticates a client.
 
+The listener accepts TLS 1.2 and 1.3 and prefers the hybrid post-quantum key
+exchange group X25519MLKEM768, then X25519, secp256r1 and secp384r1. A client
+that offers the hybrid negotiates it; a client that does not connects on a
+classical group as before. The list has no setting
+([architecture.md](architecture.md#6-llm-integration)).
+
 A `bind` that is not a loopback address is refused unless `tls` is set or
 `bind_beyond_loopback` is `true`. Binding beyond loopback without TLS puts on
 the network, readable and alterable by anything on the path:

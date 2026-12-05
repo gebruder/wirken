@@ -214,6 +214,10 @@ providers, with the pinned client substituted. Tool calling works. Streaming
 and the SDK's `chat_relaxed` escape hatch for vendor extensions are not wired.
 The SDK is AGPL-3.0; wirken stays MIT.
 
+The connection to the enclave is the SDK's own and offers classical key
+exchange groups only; the other inference providers are offered
+X25519MLKEM768 first ([architecture.md](architecture.md#6-llm-integration)).
+
 ### Privatemode
 
 Privatemode runs as a local proxy. Start it on loopback, because the upstream

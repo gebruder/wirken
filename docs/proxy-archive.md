@@ -24,7 +24,7 @@ under Object Lock:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `endpoint` | required | The bucket's endpoint. HTTPS, or plain HTTP on loopback. Requests are path-style: `<endpoint>/<bucket>/<key>`. |
+| `endpoint` | required | The bucket's endpoint. HTTPS, or plain HTTP on loopback. Requests are path-style: `<endpoint>/<bucket>/<key>`. Over HTTPS the upload offers X25519MLKEM768 first ([architecture.md](architecture.md#6-llm-integration)). |
 | `bucket` | required | A bucket created with Object Lock enabled. Wirken does not create it. |
 | `region` | `us-east-1` | The region requests are signed for. |
 | `prefix` | none | Put before every object key. |
