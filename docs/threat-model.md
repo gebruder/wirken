@@ -689,7 +689,8 @@ What each control leaves outside it, stated once. Other pages link here.
 - Release binaries carry an offline Ed25519 signature over their checksums
   and SLSA provenance. They carry no Authenticode or Apple notarization
   signature.
-- Signatures are Ed25519. No post-quantum algorithm is used.
+- Signatures are Ed25519. Session attestations also carry ML-DSA-65; no
+  other signature has a post-quantum algorithm beside it.
 - Only the latest release receives fixes.
 
 ### Lyrik and Zirkel

@@ -45,10 +45,13 @@ verifies the platform-issued JWT with RSA-PKCS1 (RS256) via `ring`,
 because those providers sign with RSA. This is third-party token
 verification, not a Wirken-issued signature.
 
-Post-quantum signature and key-encapsulation algorithms are not
-supported. There is no ML-KEM / ML-DSA path and no algorithm-agility
-layer; the signature algorithm is Ed25519 across every Wirken-issued
-signature surface.
+Session attestations carry an ML-DSA-65 signature beside the Ed25519
+one, and verification requires both
+([audit-cli.md](docs/audit-cli.md#wirken-audit-verify-attestations)).
+Every other Wirken-issued signature is Ed25519 alone: audit chain heads,
+skill, registry and MCP entry signatures, organization config, the
+handshakes and the release signature. There is no algorithm-agility
+layer.
 
 ## Scope
 
