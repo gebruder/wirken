@@ -39,6 +39,9 @@ pub mod lyrik_validate;
 pub mod lyrik_walks;
 pub mod mcp;
 pub mod mcp_proxy;
+#[cfg(test)]
+#[path = "../../../agent/src/model_tls_test_server.rs"]
+pub(crate) mod model_tls_test_server;
 pub mod oauth_scope;
 pub mod one_line_logs;
 pub mod permission;
@@ -719,17 +722,29 @@ pub async fn list_ollama_models(base_url: &str) -> Vec<String> {
 
 /// The client setup and `wirken run` ask an endpoint with, for a model
 /// listing or Ollama's version: `base_url` over HTTPS, or plain HTTP on
-/// loopback, and no redirect followed. A listing carries the provider's
+/// loopback, no redirect followed, and TLS as
+/// `wirken_agent::model_tls` configures it. A listing carries the provider's
 /// key, which goes to the origin of `base_url`, the one the key is
 /// stored for, and nowhere a redirect points. `None` for any URL the
 /// LLM client would refuse (`wirken_agent::llm::endpoint_refusal`), so
 /// nothing is sent to an endpoint no chat call could use.
 fn listing_client(base_url: &str, timeout_s: u64) -> Option<reqwest::Client> {
+    listing_client_trusting(base_url, timeout_s, Vec::new())
+}
+
+/// [`listing_client`], with `extra_roots` trusted beside the platform's
+/// root certificates.
+fn listing_client_trusting(
+    base_url: &str,
+    timeout_s: u64,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> Option<reqwest::Client> {
     if wirken_agent::llm::endpoint_refusal(base_url).is_some() {
         return None;
     }
     let loopback = !base_url.starts_with("https://");
-    reqwest::Client::builder()
+    wirken_agent::model_tls::client_builder_trusting(extra_roots)
+        .ok()?
         .https_only(!loopback)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(timeout_s))
@@ -1955,6 +1970,36 @@ mod model_listing_tests {
     }
 
     /// A key is not sent over plain HTTP to another host.
+    /// The listing client negotiates X25519MLKEM768 with a peer that
+    /// has it.
+    #[tokio::test]
+    async fn the_listing_client_negotiates_the_hybrid() {
+        use crate::commands::model_tls_test_server::Server;
+        let server = Server::start(
+            (*wirken_agent::model_tls::provider()).clone(),
+            &[b"http/1.1"],
+            "{\"data\":[]}",
+        );
+        let client =
+            super::listing_client_trusting(&server.url("/v1"), 5, vec![server.root.clone()])
+                .expect("an HTTPS endpoint is taken");
+        let response = client.get(server.url("/v1/models")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            server.only().group,
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // Without the root the server is not trusted.
+        let untrusting = super::listing_client(&server.url("/v1"), 5).unwrap();
+        assert!(
+            untrusting
+                .get(server.url("/v1/models"))
+                .send()
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn a_listing_is_not_asked_over_plain_http_off_this_host() {
         assert!(super::listing_client("http://llm.example.com/v1", 1).is_none());

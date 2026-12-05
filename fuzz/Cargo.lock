@@ -4155,6 +4155,8 @@ dependencies = [
  "rand 0.10.2",
  "reqwest 0.13.5",
  "rusqlite",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde-saphyr",
  "serde_json",

@@ -475,6 +475,9 @@ pub struct LlmClient {
     /// timeout in place of the total one. A forwarded answer may
     /// stream for as long as its client keeps reading.
     forward_http: reqwest::Client,
+    /// The TLS configuration both clients were built on
+    /// ([`crate::model_tls`]), kept to rebuild `forward_http`.
+    tls: rustls::ClientConfig,
     /// Recovery observer registered by the harness (lyrik dispatch
     /// runner, …). Receives per-attempt rate-limit notifications from
     /// `send_with_retry` so the harness can emit audit records as
@@ -520,6 +523,15 @@ impl LlmClient {
     /// Create a new LLM client.
     /// Enforces HTTPS for non-localhost endpoints to prevent API key leakage.
     pub fn new(config: LlmConfig) -> Result<Self, AgentError> {
+        Self::new_trusting(config, Vec::new())
+    }
+
+    /// [`Self::new`], with `extra_roots` trusted beside the platform's
+    /// root certificates.
+    pub(crate) fn new_trusting(
+        config: LlmConfig,
+        extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> Result<Self, AgentError> {
         let is_localhost = plain_http_to_loopback(&config.base_url);
 
         if let Some(refusal) = endpoint_refusal(&config.base_url) {
@@ -532,7 +544,9 @@ impl LlmClient {
         // `Authorization` across hosts but not `x-api-key`,
         // `x-goog-api-key` or a signed request's session token, and it
         // sends the conversation along with a 307 or 308.
+        let tls = crate::model_tls::client_config(extra_roots).map_err(AgentError::Http)?;
         let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls.clone())
             .https_only(!is_localhost)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(300));
@@ -544,12 +558,13 @@ impl LlmClient {
         let http = builder
             .build()
             .map_err(|e| AgentError::Http(format!("HTTP client: {e}")))?;
-        let forward_http = Self::forward_client(&config, DEFAULT_FORWARD_IDLE)?;
+        let forward_http = Self::forward_client(&config, DEFAULT_FORWARD_IDLE, tls.clone())?;
 
         Ok(Self {
             config,
             http,
             forward_http,
+            tls,
             observer: Mutex::new(None),
             last_stop: Mutex::new(None),
             transport_retries: std::sync::atomic::AtomicU32::new(0),
@@ -563,15 +578,18 @@ impl LlmClient {
         })
     }
 
-    /// The client forwarded calls use: the endpoint rules of every
+    /// The client forwarded calls use: the TLS configuration and
+    /// endpoint rules of every
     /// other call here (HTTPS or loopback, no redirect followed), no
     /// limit on how long an answer takes in all, and `idle` as the
     /// longest wait for the next bytes of it.
     fn forward_client(
         config: &LlmConfig,
         idle: std::time::Duration,
+        tls: rustls::ClientConfig,
     ) -> Result<reqwest::Client, AgentError> {
         reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
             .https_only(!plain_http_to_loopback(&config.base_url))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -586,7 +604,7 @@ impl LlmClient {
         &mut self,
         idle: std::time::Duration,
     ) -> Result<(), AgentError> {
-        self.forward_http = Self::forward_client(&self.config, idle)?;
+        self.forward_http = Self::forward_client(&self.config, idle, self.tls.clone())?;
         Ok(())
     }
 

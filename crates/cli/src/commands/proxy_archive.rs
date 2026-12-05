@@ -291,6 +291,27 @@ pub fn endpoint_host(endpoint: &str) -> Result<(url::Url, String), String> {
     Ok((url, bound))
 }
 
+/// The client archived bodies are uploaded with: no redirect followed,
+/// no proxy, a bounded timeout, TLS as `wirken_agent::model_tls`
+/// configures it, with `extra_roots` trusted beside the platform's
+/// root certificates.
+fn upload_client(
+    endpoint: &reqwest::Url,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> Result<reqwest::Client, String> {
+    wirken_agent::model_tls::client_builder_trusting(extra_roots)
+        .and_then(|builder| {
+            builder
+                .https_only(endpoint.scheme() == "https")
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("archive client: {e}"))
+}
+
 impl Archive {
     /// Open the archive `config` describes. The bucket credentials are
     /// read from the vault for the endpoint's host, and refused when
@@ -347,13 +368,7 @@ impl Archive {
             }
             Err(e) => return Err(format!("the archive key '{}': {e}", config.key)),
         };
-        let http = reqwest::Client::builder()
-            .https_only(endpoint.scheme() == "https")
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("archive client: {e}"))?;
+        let http = upload_client(&endpoint, Vec::new())?;
         Ok(Self {
             config: config.clone(),
             endpoint,
@@ -576,6 +591,33 @@ impl BodySink for Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The upload client negotiates X25519MLKEM768 with a store that
+    /// has it, and does not trust a certificate it was not given.
+    #[tokio::test]
+    async fn the_upload_client_negotiates_the_hybrid() {
+        use crate::commands::model_tls_test_server::Server;
+        let server = Server::start(
+            (*wirken_agent::model_tls::provider()).clone(),
+            &[b"http/1.1"],
+            "",
+        );
+        let endpoint = reqwest::Url::parse(&server.url("/bucket")).unwrap();
+        let client = upload_client(&endpoint, vec![server.root.clone()]).unwrap();
+        let response = client
+            .put(server.url("/bucket/object"))
+            .body("sealed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            server.only().group,
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        let untrusting = upload_client(&endpoint, Vec::new()).unwrap();
+        assert!(untrusting.get(server.url("/bucket")).send().await.is_err());
+    }
 
     const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 

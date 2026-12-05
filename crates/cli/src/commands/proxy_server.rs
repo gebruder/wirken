@@ -1121,14 +1121,12 @@ pub fn tls_acceptor(
     }
     let key = PrivateKeyDer::from_pem_file(&tls.private_key)
         .with_context(|| format!("proxy.json: tls.private_key {}", tls.private_key))?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("proxy.json: tls")?
-    .with_no_client_auth()
-    .with_single_cert(certificates, key)
-    .context("proxy.json: tls: the certificate and the private key do not go together")?;
+    let config = rustls::ServerConfig::builder_with_provider(wirken_agent::model_tls::provider())
+        .with_safe_default_protocol_versions()
+        .context("proxy.json: tls")?
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .context("proxy.json: tls: the certificate and the private key do not go together")?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -2727,6 +2725,160 @@ mod tests {
             certificate: certificate.to_string_lossy().into_owned(),
             private_key: private_key.to_string_lossy().into_owned(),
         }
+    }
+
+    /// One handshake through the listener's acceptor from a client on
+    /// `client_provider`: the key exchange group the listener's side of
+    /// the connection reports.
+    async fn group_through_the_listener(
+        client_provider: rustls::crypto::CryptoProvider,
+    ) -> Option<rustls::NamedGroup> {
+        use rustls::pki_types::pem::PemObject as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tls = certificate(dir.path(), "listener");
+        let acceptor = tls_acceptor(&tls).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let (_, connection) = stream.get_ref();
+            connection.negotiated_key_exchange_group().map(|g| g.name())
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from_pem_file(&tls.certificate).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, stream)
+            .await
+            .expect("the client connects");
+        let server_side = accepted.await.unwrap();
+        let (_, connection) = client.get_ref();
+        assert_eq!(
+            connection.negotiated_key_exchange_group().map(|g| g.name()),
+            server_side
+        );
+        server_side
+    }
+
+    /// The listener takes X25519MLKEM768 from a client that offers it
+    /// first, and a classical group from one that does not offer it.
+    #[tokio::test]
+    async fn the_listener_negotiates_the_hybrid_with_a_client_that_offers_it() {
+        use crate::commands::model_tls_test_server::limited_to;
+        use rustls::NamedGroup;
+        let model = wirken_agent::model_tls::provider();
+
+        assert_eq!(
+            group_through_the_listener((*model).clone()).await,
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            group_through_the_listener(rustls::crypto::ring::default_provider()).await,
+            Some(NamedGroup::X25519)
+        );
+        for classical in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ] {
+            assert_eq!(
+                group_through_the_listener(limited_to(&model, &[classical])).await,
+                Some(classical)
+            );
+        }
+    }
+
+    /// A call through the served listener from a client built as the
+    /// model-traffic clients are.
+    #[tokio::test]
+    async fn a_client_offering_the_hybrid_is_served() {
+        use rustls::pki_types::pem::PemObject as _;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (upstream, got) = provider(json_reply("{\"ok\":true}")).await;
+        let rig = rig(vec![("local", "custom", upstream, None)]).await;
+        let (_, value) = rig.issue("laptop", &["local"]);
+        let dir = tempfile::tempdir().unwrap();
+        let tls = certificate(dir.path(), "listener");
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve(
+            listener,
+            Some(tls_acceptor(&tls).unwrap()),
+            rig.state.clone(),
+        ));
+
+        let root = rustls::pki_types::CertificateDer::from_pem_file(&tls.certificate).unwrap();
+        let client = wirken_agent::model_tls::client_builder_trusting(vec![root])
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("https://localhost:{port}{CHAT}"))
+            .bearer_auth(&value)
+            .body("{\"model\":\"m\"}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    /// Building the model-traffic clients and the listener's acceptor
+    /// installs nothing: the process default is still the ring
+    /// provider, and a client built on it offers no hybrid.
+    #[tokio::test]
+    async fn the_process_default_provider_stays_ring() {
+        use crate::commands::model_tls_test_server::Server;
+        use rustls::NamedGroup;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let server = Server::start(
+            (*wirken_agent::model_tls::provider()).clone(),
+            &[b"http/1.1"],
+            "{}",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        tls_acceptor(&certificate(dir.path(), "listener")).unwrap();
+        wirken_agent::llm::LlmClient::new(wirken_agent::llm::LlmConfig::custom(
+            &server.url("/v1"),
+            "m",
+        ))
+        .unwrap();
+        wirken_agent::model_tls::client_builder()
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let default = rustls::crypto::CryptoProvider::get_default().expect("installed above");
+        let groups: Vec<NamedGroup> = default.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+
+        let on_the_default = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_der(&server.root).unwrap()])
+            .build()
+            .unwrap();
+        let response = on_the_default.get(server.url("/")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.only().group, Some(NamedGroup::X25519));
     }
 
     /// With a certificate configured the listener speaks TLS and only

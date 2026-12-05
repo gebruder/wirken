@@ -196,9 +196,18 @@ impl Endpoints {
 
 /// The HTTP client every request here goes through: no redirects
 /// followed, HTTPS only for the provider's endpoints, a bounded
-/// timeout.
+/// timeout, TLS as [`crate::model_tls`] configures it.
 pub(crate) fn http_client(endpoints: &Endpoints) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    http_client_trusting(endpoints, Vec::new())
+}
+
+/// [`http_client`], with `extra_roots` trusted beside the platform's
+/// root certificates.
+pub(crate) fn http_client_trusting(
+    endpoints: &Endpoints,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> Result<reqwest::Client, String> {
+    crate::model_tls::client_builder_trusting(extra_roots)?
         .redirect(reqwest::redirect::Policy::none())
         .https_only(endpoints.auth_base.starts_with("https://"))
         .timeout(HTTP_TIMEOUT)

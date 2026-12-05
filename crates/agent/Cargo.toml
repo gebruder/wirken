@@ -19,6 +19,11 @@ rand = { workspace = true }
 lru = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
+# The TLS configuration handed to the model-traffic clients
+# (`model_tls`). Both are the versions reqwest is built on; reqwest
+# takes a handed-in configuration only from the rustls it links.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = ">=0.6.0, <0.8.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }

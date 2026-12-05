@@ -29,6 +29,7 @@ pub mod llm_responses;
 pub mod llm_stream;
 pub mod mcp;
 pub mod memory_tool;
+pub mod model_tls;
 pub mod persona;
 pub mod plan_auth;
 pub mod preset;
@@ -73,6 +74,10 @@ pub use runtime::{
 };
 pub use skill::SkillLoader;
 
+#[cfg(test)]
+mod model_tls_test_server;
+#[cfg(test)]
+mod model_tls_tests;
 #[cfg(test)]
 mod tests;
 
