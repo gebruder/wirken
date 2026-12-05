@@ -269,22 +269,6 @@ fn map_audit_err(e: AuditError) -> AgentError {
     AgentError::Identity(format!("session log: {e}"))
 }
 
-/// Walk every session in `session_log` and verify each session's
-/// embedded attestations against the `signer_pubkey` carried on the
-/// attestation event itself.
-///
-/// **Trust model:** this verifies internal consistency — that each
-/// attestation's signature was produced by the key claimed on the
-/// event, and that the chain_head_hash matches the row at
-/// chain_head_seq. It does *not* anchor to an out-of-band trust
-/// source. An attacker who rotates the agent's identity key on disk
-/// and re-signs the entire transcript end-to-end will pass this
-/// check. [`verify_recent_attestations`] is the stronger check: it
-/// takes the signer key the operator pinned on disk rather than the
-/// one the row claims.
-///
-/// Returns the aggregate result. The first session whose attestations
-/// fail to verify produces a `Broken` result and the walk stops there.
 /// Verify every attestation across `session_ids` against the key the
 /// caller pins for each session.
 ///
@@ -300,6 +284,10 @@ fn map_audit_err(e: AuditError) -> AgentError {
 /// disk. Those sessions are counted as unpinned rather than verified:
 /// their attestations are real signatures, and nothing here can say
 /// whose. Callers surface that separately from a clean result.
+///
+/// The first session whose chain or attestations fail to verify
+/// produces a `ChainBroken` or `Broken` result and the walk stops
+/// there.
 pub fn verify_recent_attestations(
     session_log: &dyn SessionLog,
     session_ids: &[String],

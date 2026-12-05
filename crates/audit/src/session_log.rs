@@ -5761,10 +5761,6 @@ fn parse_row(row: RawRow) -> Result<StoredSessionEvent, AuditError> {
     })
 }
 
-/// Canonical wire encoding for hashing. The canonical form is
-/// "whatever `serde_json::to_vec` produces from the [`SessionEvent`]
-/// definition in this module." Adding fields to existing variants is
-/// a wire-incompatible change because old hashes will not match.
 /// Internal append shared by [`SessionLog::append`] (which stamps
 /// `Timestamp::now()`) and [`SqliteSessionLog::append_with_ts`] (which
 /// preserves the caller's timestamp for migration use). The
@@ -5862,6 +5858,10 @@ fn insert_row(
     Ok(next_seq)
 }
 
+/// The bytes hashed and stored for a row at append: what
+/// `serde_json::to_vec` produces from the [`SessionEvent`]. Verification
+/// hashes the stored text, so a field added to a variant leaves the
+/// hashes of rows already on disk as they are.
 fn canonicalize_payload(event: &SessionEvent) -> Result<Vec<u8>, AuditError> {
     Ok(serde_json::to_vec(event)?)
 }
