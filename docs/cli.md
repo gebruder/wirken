@@ -585,7 +585,7 @@ midnight.
 ```bash
 wirken audit log [OPTIONS]
 wirken audit verify [--require-signed] [--anchor HEX_OR_PATH]... [--format human|json]
-wirken audit verify-attestations [--agent AGENT]
+wirken audit verify-attestations [--agent AGENT] [--require-pq]
 wirken audit acknowledge --all
 ```
 

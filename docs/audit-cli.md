@@ -81,7 +81,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `import_started` / `import_completed` / `imported_chat_read` / `imported_chat_searched` | `agent_id` | Archive imports and gated reads. See [imported archives](imported-archives.md). |
 | `compaction` | `agent_id`, `provider`, `model` | Context engine trimmed the conversation. |
 | `system_prompt_set` | `agent_id` | New effective system prompt. |
-| `attestation` | `signer_pubkey`, `signature` | Per-agent Ed25519 signature over the chain head. |
+| `attestation` | `signer_pubkey`, `signature`, `version`, `pq_alg`, `pq_signature`, `pq_signer_key_id` | Per-agent signature over the chain head. `signature` is Ed25519 and `signer_pubkey` its 32-byte key. A `version` 2 row also carries `pq_signature`, an ML-DSA-65 signature (`pq_alg` is `ml-dsa-65`) over the same message, and `pq_signer_key_id`, the SHA-256 of the ML-DSA-65 public key. A row with no `version` is version 1 and carries Ed25519 alone. All hex. See [verify-attestations](#wirken-audit-verify-attestations). |
 | `chain_head` | `signing_pubkey` | Signed chain-head record. A `reason` of `redaction` also carries `superseded_chain_hash` and `superseded_signature`. A `reason` of `session_start` carries `build`, the `version`, `commit` and `dirty` state of the binary that opened the session, so every chain segment names the build that wrote it however it was installed; `build` is row content covered by the row hash, not part of the signed message. |
 | `lane_head_recorded` | `lane`, `head_seq`, `head_hash` | A signed head written on another lane, recorded on the `gateway-heads` lane in the same transaction. `wirken audit verify` holds each lane to the newest of these naming it. Forwarded by default. |
 | `binary_installed` | none | `wirken update` replaced the binary, or `--rollback` restored the one it replaced, on the `gateway-install` lane, sealed by a chain head right after it. Carries `from_version`, `to_version`, `binary_sha256`, `target`, `verifying_key` (the fingerprint of the release key whose signed manifest the sha256 was checked against) and `rollback`. It records that the operator ran the command; it does not prove the file was not changed by other means. Forwarded by default. See [update](update.md). |
@@ -484,12 +484,54 @@ wirken audit verify --require-signed --anchor /etc/wirken/audit-signing.pub && p
 ### `wirken audit verify-attestations`
 
 Checks every attestation signature against the **configured identity** of the
-agent whose session it is, read from `{data_dir}/agents/<id>/identity.pub`.
-The key is never taken from the attestation row: a row naming its own signer
+agent whose session it is, read from `{data_dir}/agents/<id>/identity.pub`
+(Ed25519) and `{data_dir}/agents/<id>/identity-mldsa65.pub` (ML-DSA-65).
+A key is never taken from the attestation row: a row naming its own signer
 and checked against that same key establishes only that the row is internally
 consistent, which is true of any row an attacker writes. The row's
-`signer_pubkey` is still checked, against the configured key, and a mismatch
-is the failure.
+`signer_pubkey` and `pq_signer_key_id` are still checked, against the
+configured keys, and a mismatch is the failure.
+
+An attestation is verified by the `version` it carries:
+
+| Version | Written by | Signatures | Signed message |
+|---|---|---|---|
+| 1 | builds up to 3.6.6 | Ed25519 | `wirken/session-attest/v1\0`, the session id, the chain head sequence and hash |
+| 2 | later builds | Ed25519 and ML-DSA-65, both required | `wirken/session-attest/v2\0`, the same fields, then the Ed25519 public key and the SHA-256 of the ML-DSA-65 public key |
+
+A version 2 row fails if either signature does not verify, if either is
+missing, or if its ML-DSA fields are removed and it is presented as version 1:
+its Ed25519 signature covers the version 2 message. A version this build does
+not list fails. Version 1 rows already on disk verify as they did.
+
+The agent's two keys are independent. A gateway start generates the
+ML-DSA-65 pair for an agent that has only the Ed25519 pair and leaves the
+Ed25519 files as they are; from then on that agent writes version 2. There
+is no setting that selects version 1, and an agent whose ML-DSA-65 key file
+does not load has no identity and writes no attestations.
+
+The report counts the two kinds apart:
+
+```text
+  Attestation verification: OK
+  3 sessions with attestations checked, 5 signatures verified against the agent's configured identity.
+  2 carry Ed25519 and ML-DSA-65 signatures, 3 carry Ed25519 alone.
+```
+
+`--require-pq` fails, exit `1`, if any verified attestation carries Ed25519
+alone.
+
+Within a session, a version 1 attestation after a version 2 one is a
+failure. Across sessions nothing orders them: a session holding only version
+1 attestations verifies, whenever it was written, so a version 1 attestation
+in a new session is caught only by `--require-pq` and by the count of
+Ed25519-only attestations rising. Run `--require-pq` on a log that should
+hold none.
+
+A build up to 3.6.6 does not know version 2. It checks the Ed25519 signature
+of a version 2 row against the version 1 message and reports
+`Attestation verification: BROKEN` with `ed25519 verify failed`, exit `1`.
+Verify a log with the build that wrote it or a later one.
 
 Each session's agent is resolved from its id, except a sub-agent session,
 whose id names its parent and whose own `SubagentSessionBound` row names the
@@ -500,8 +542,9 @@ elsewhere.
 An agent with no identity on disk has attestation disabled, so its sessions
 carry signatures only if they were written when one existed. Those are
 reported as **unpinned** under their own count and exit `6`: the signatures
-are real and nothing here can say whose. That is distinct from a verification
-failure, which exits `1`.
+are real and nothing here can say whose. A session with a version 2
+attestation whose agent has no `identity-mldsa65.pub` on disk is unpinned the
+same way. That is distinct from a verification failure, which exits `1`.
 
 ### `wirken sessions verify`
 

@@ -17,6 +17,26 @@ tagged.
   ceiling: since 3.6.6 a block budget refused its calls. Its calls pass
   through the USD ceiling uncounted; bound it with `ceiling_model_seconds`
   ([cost-monitoring.md](docs/cost-monitoring.md#fail-closed-and-the-uncosted-provider-gap)).
+- Each agent gains `identity-mldsa65.key` and `identity-mldsa65.pub` beside
+  its `identity.key` at the next gateway start, with nothing to configure;
+  include them where `identity.key` is backed up. A build up to 3.6.6 reports
+  the attestations written from then on as broken
+  ([audit-cli.md](docs/audit-cli.md#wirken-audit-verify-attestations)).
+
+### Added
+
+- Session attestations carry an ML-DSA-65 signature beside the Ed25519 one,
+  over one message that names both public keys, and verification requires
+  both. Attestations already on disk verify as before. `wirken audit
+  verify-attestations` and `wirken doctor` count the two kinds apart, and
+  `--require-pq` fails on an attestation that carries Ed25519 alone. The new
+  key file is covered by leak detection and left out of what an adapter or a
+  server run with the sandbox off can read, as `identity.key` is
+  (`v2_round_trip_carries_both_signatures`, `v2_stripped_to_v1_is_broken`,
+  `v1_log_written_by_3_6_6_verifies_unchanged`,
+  `v1_after_v2_in_one_session_is_broken`,
+  `an_ed25519_only_identity_gains_the_mldsa_pair`,
+  `require_pq_fails_on_an_ed25519_only_attestation`).
 
 ### Changed
 

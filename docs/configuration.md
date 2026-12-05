@@ -38,7 +38,7 @@ moves every process at once.
 | `signing-key.hex` | Per-author skill and MCP signing seed | `wirken skills sign` |
 | `keychain/` | age-encrypted device key when the OS keychain is unavailable | `wirken setup` |
 | `skills/` | Installed skills | `wirken skills install` or setup |
-| `agents/<id>/` | Per-agent `identity.{key,pub}`, `workspace/`, `skills/`, `mcp.json`. The `workspace/` is shared by all of that agent's channels and sessions | `wirken agents add` |
+| `agents/<id>/` | Per-agent `identity.{key,pub}` and `identity-mldsa65.{key,pub}`, `workspace/`, `skills/`, `mcp.json`. The `workspace/` is shared by all of that agent's channels and sessions | `wirken agents add` |
 | `sockets/` | Unix domain sockets for IPC. On Windows the gateway uses named pipes derived from these path stems and the directory holds no live files | `wirken run` |
 | `workspace/` | Default agent workspace, shared by all of its channels and sessions | `wirken run` |
 | `proxy.json` | The proxy listener: upstreams, bind, TLS, archive, identity provider. The listener is off without it; see [inference-proxy.md](inference-proxy.md#turning-it-on) | Manual |

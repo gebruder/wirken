@@ -182,7 +182,8 @@ access and refresh tokens and its id token when one is stored, a Bedrock key on
 its secret access key and session
 token, anything else whole. It also knows the private keys under the data
 directory as their files hold them, the hex `cat` prints: each agent's
-`identity.key`, `audit/audit-signing.key` and `operator/operator.key`, each
+`identity.key` and `identity-mldsa65.key`, `audit/audit-signing.key` and
+`operator/operator.key`, each
 named by its path. Content that carries one is refused before it goes
 further, and a `leak_refused` row names the credential or key file, never the
 value:
@@ -247,7 +248,8 @@ investigate or respond. Logging only control-plane commands misses tool
 invocations, credential access and file operations.
 
 A tamper-evident per-session hash chain in SQLite, written before each action
-executes, with per-agent Ed25519 attestation over the chain head. The audit
+executes, with per-agent attestation over the chain head, signed with Ed25519
+and ML-DSA-65. The audit
 crate's own operations can redact a row (recorded in a signed
 `RedactionRecord`), prune old rows to a checkpoint, or rewind the latest rows
 behind a `Rewind` marker; any other edit, deletion or reordering breaks the

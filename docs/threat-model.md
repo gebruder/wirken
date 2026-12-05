@@ -351,7 +351,8 @@ What each control leaves outside it, stated once. Other pages link here.
   each server run with the sandbox off, and reads and writes the data
   directory, the temporary directory, `/dev/shm` and `XDG_RUNTIME_DIR`, all
   less `vault.db` and its siblings, `keychain/`, `operator/`, the audit and
-  skill signing keys and each agent's `identity.key`; it reaches each path
+  skill signing keys and each agent's `identity.key` and
+  `identity-mldsa65.key`; it reaches each path
   an `mcp.json` grants a server run with the sandbox off, a grant that
   reaches those files being refused at load. Nothing else of the home
   directory is readable to it or to the servers it starts
