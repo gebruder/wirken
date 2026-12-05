@@ -132,25 +132,25 @@ pub(crate) fn agent_for_session(log: &dyn wirken_audit::SessionLog, session_id: 
         .unwrap_or_else(|| session_id.to_string())
 }
 
-pub async fn verify_attestations(pin_agent: Option<String>) -> Result<()> {
+pub async fn verify_attestations(pin_agent: Option<String>, require_pq: bool) -> Result<()> {
     let cfg = config();
     let audit = AuditLog::open(&cfg.audit_db_path()).context("Failed to open audit log")?;
     let session_log = audit.session_log();
     let session_ids = audit.list_session_ids()?;
 
-    // The verifying key comes from the agent's configured identity on
+    // The verifying keys come from the agent's configured identity on
     // disk, never from the attestation row. A row naming its own
     // signer and checked against that same key establishes only that
     // the row is self-consistent, which is true of any row an
     // attacker writes.
     let data_dir = cfg.data_dir.clone();
     let log_for_resolve = session_log.clone();
-    let resolve = move |sid: &str| -> Option<wirken_agent::identity::VerifyingKey> {
+    let resolve = move |sid: &str| -> Option<wirken_agent::identity::AttestationKeys> {
         let agent = match &pin_agent {
             Some(a) => a.clone(),
             None => agent_for_session(log_for_resolve.as_ref(), sid),
         };
-        wirken_agent::identity::load_public_key(&data_dir, &agent)
+        wirken_agent::identity::load_attestation_keys(&data_dir, &agent)
             .ok()
             .flatten()
     };
@@ -166,10 +166,15 @@ pub async fn verify_attestations(pin_agent: Option<String>) -> Result<()> {
         RecentAttestationResult::Ok {
             sessions_checked,
             attestations_verified,
+            attestations_hybrid,
+            attestations_classical,
             sessions_unpinned,
             attestations_unpinned,
         } => {
-            if sessions_unpinned == 0 {
+            let refused_classical = require_pq && attestations_classical > 0;
+            if refused_classical {
+                println!("  Attestation verification: FAILED, ED25519-ONLY ATTESTATIONS");
+            } else if sessions_unpinned == 0 {
                 println!("  Attestation verification: OK");
             } else {
                 println!("  Attestation verification: OK, WITH UNPINNED SESSIONS");
@@ -179,11 +184,23 @@ pub async fn verify_attestations(pin_agent: Option<String>) -> Result<()> {
                  {attestations_verified} signatures verified against the agent's \
                  configured identity."
             );
+            println!(
+                "  {attestations_hybrid} carry Ed25519 and ML-DSA-65 signatures, \
+                 {attestations_classical} carry Ed25519 alone."
+            );
+            if refused_classical {
+                println!(
+                    "  --require-pq: {attestations_classical} attestations carry no \
+                     ML-DSA-65 signature."
+                );
+                std::process::exit(1);
+            }
             if sessions_unpinned > 0 {
                 println!(
                     "  {sessions_unpinned} sessions ({attestations_unpinned} attestations) \
-                     UNPINNED: their agent has no identity on disk."
+                     UNPINNED: their agent has no identity on disk, or no ML-DSA-65"
                 );
+                println!("        public key for an attestation that carries that signature.");
                 println!("        Those signatures are real and nothing here can say whose.");
                 println!("        Configure an identity for the agent, or treat its sessions");
                 println!("        as unattributed.");

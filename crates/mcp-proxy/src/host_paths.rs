@@ -8,7 +8,8 @@ use crate::mcp_config::{McpConfig, McpServerConfig, OffPath, StdioSandbox};
 
 /// The vault and key files under `data_dir`: `vault.db` and its
 /// siblings, `keychain/`, `operator/`, the audit signing key, the skill
-/// signing key and each agent's `identity.key`. Built from `data_dir`
+/// signing key and each agent's `identity.key` and
+/// `identity-mldsa65.key`. Built from `data_dir`
 /// as given; pass it canonical to compare with canonical paths.
 pub fn key_files(data_dir: &Path) -> Vec<PathBuf> {
     let mut keys = vec![
@@ -31,6 +32,7 @@ pub fn key_files(data_dir: &Path) -> Vec<PathBuf> {
     if let Ok(agents) = std::fs::read_dir(data_dir.join("agents")) {
         for agent in agents.flatten() {
             keys.push(agent.path().join("identity.key"));
+            keys.push(agent.path().join("identity-mldsa65.key"));
         }
     }
     keys

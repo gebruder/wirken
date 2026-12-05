@@ -1214,6 +1214,10 @@ mod session {
                     chain_head_hash: crate::session_log::HashHex("1234".repeat(16)),
                     signature: crate::session_log::HexBytes("5678".repeat(32)),
                     signer_pubkey: crate::session_log::HashHex("9abc".repeat(16)),
+                    version: 1,
+                    pq_alg: None,
+                    pq_signature: None,
+                    pq_signer_key_id: None,
                 },
             ),
             (
@@ -3997,6 +4001,10 @@ fn every_session_event() -> Vec<SessionEvent> {
             chain_head_hash: HashHex(String::new()),
             signature: HexBytes(String::new()),
             signer_pubkey: HashHex(String::new()),
+            version: 1,
+            pq_alg: None,
+            pq_signature: None,
+            pq_signer_key_id: None,
         },
         SessionEvent::ChainHead {
             reason: ChainHeadReason::SessionStart,

@@ -173,9 +173,9 @@ pub const PARTIAL_RESULT_LOST_SENTINEL: &str = "PARTIAL_RESULT_LOST:";
 ///
 /// Defaults are deliberately tighter than the parity doc proposed
 /// (100 events / 60 seconds) so short conversations still get
-/// attested. Auto-trigger fires inline on the agent loop; the
-/// Ed25519 sign itself is microseconds and the per-session log
-/// append is a single SQLite insert.
+/// attested. Auto-trigger fires inline on the agent loop; the two
+/// signatures together take well under a millisecond and the
+/// per-session log append is a single SQLite insert.
 const ATTEST_EVERY_N_EVENTS: u64 = 20;
 const ATTEST_EVERY_K_SECONDS: u64 = 30;
 

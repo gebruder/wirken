@@ -462,6 +462,10 @@ enum AuditCommands {
         /// elsewhere.
         #[arg(long)]
         agent: Option<String>,
+        /// Fail if any verified attestation carries an Ed25519
+        /// signature alone, with no ML-DSA-65 signature beside it.
+        #[arg(long)]
+        require_pq: bool,
     },
     /// Acknowledge unacknowledged alarm records by archiving the
     /// current `audit-alarms.log` to a timestamped sibling file.
@@ -2344,8 +2348,8 @@ async fn main() -> Result<()> {
                 require_signed,
                 anchors,
             } => commands::audit::verify(&format, require_signed, &anchors).await,
-            AuditCommands::VerifyAttestations { agent } => {
-                commands::audit::verify_attestations(agent).await
+            AuditCommands::VerifyAttestations { agent, require_pq } => {
+                commands::audit::verify_attestations(agent, require_pq).await
             }
             AuditCommands::Acknowledge { all } => commands::audit::acknowledge(all).await,
         },

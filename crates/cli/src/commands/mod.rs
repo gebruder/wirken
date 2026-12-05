@@ -1099,8 +1099,8 @@ pub(crate) fn seed_leak_matcher(
 }
 
 /// Teach `matcher` the private keys under `data_dir` in the form `cat`
-/// prints them: every agent's `identity.key`, the audit signing key and
-/// the operator key, each its file's hex. Named by its path under the
+/// prints them: every agent's `identity.key` and `identity-mldsa65.key`,
+/// the audit signing key and the operator key, each its file's hex. Named by its path under the
 /// data dir. A key not yet created is learned by a later call.
 pub(crate) fn learn_key_files(matcher: &wirken_gateway::leak::LeakMatcher, data_dir: &Path) {
     use wirken_gateway::leak::MatchableSecret;
@@ -1111,6 +1111,7 @@ pub(crate) fn learn_key_files(matcher: &wirken_gateway::leak::LeakMatcher, data_
     if let Ok(agents) = std::fs::read_dir(data_dir.join("agents")) {
         for agent in agents.flatten() {
             paths.push(agent.path().join("identity.key"));
+            paths.push(agent.path().join("identity-mldsa65.key"));
         }
     }
     let secrets: Vec<MatchableSecret> = paths
@@ -1710,6 +1711,7 @@ mod key_file_tests {
         let files = [
             ("agents/work/identity.key", key(0x11)),
             ("agents/default/identity.key", key(0x22)),
+            ("agents/default/identity-mldsa65.key", key(0x77)),
             ("audit/audit-signing.key", key(0x33)),
             ("operator/operator.key", key(0x44)),
         ];
@@ -1720,6 +1722,7 @@ mod key_file_tests {
         }
         // Not a secret: a public key next to the identity key.
         std::fs::write(data.join("agents/work/identity.pub"), key(0x55)).unwrap();
+        std::fs::write(data.join("agents/work/identity-mldsa65.pub"), key(0x88)).unwrap();
 
         let matcher = LeakMatcher::new();
         learn_key_files(&matcher, data);
@@ -1728,6 +1731,7 @@ mod key_file_tests {
             assert_eq!(matcher.find(&output).as_deref(), Some(*rel), "{rel}");
         }
         assert_eq!(matcher.find(&key(0x55)), None);
+        assert_eq!(matcher.find(&key(0x88)), None);
 
         // A later call adds a key created since, and keeps the rest.
         let path = data.join("agents/later/identity.key");

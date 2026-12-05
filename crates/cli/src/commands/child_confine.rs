@@ -18,7 +18,8 @@
 //! directory.
 //! From all of it the vault and the key files are left out: `vault.db`
 //! and its siblings, `keychain/`, `operator/`, the audit signing key,
-//! the skill signing key, and each agent's `identity.key`.
+//! the skill signing key, and each agent's `identity.key` and
+//! `identity-mldsa65.key`.
 //!
 //! It also reaches each path an `mcp.json` grants a server run with
 //! the sandbox off, read-only or read and write as granted.
@@ -267,6 +268,8 @@ mod tests {
             ("audit/audit-signing.pub", "pub"),
             ("agents/a/identity.key", "agent"),
             ("agents/a/identity.pub", "pub"),
+            ("agents/a/identity-mldsa65.key", "agent"),
+            ("agents/a/identity-mldsa65.pub", "pub"),
             ("signing-key.hex", "skill"),
             ("audit.db", "rows"),
             ("permissions.db", "perms"),
@@ -400,12 +403,14 @@ mod tests {
             d.join("permissions.db"),
             d.join("audit/audit-signing.pub"),
             d.join("agents/a/identity.pub"),
+            d.join("agents/a/identity-mldsa65.pub"),
             d.join("vault.db"),
             d.join("vault.db-wal"),
             d.join("keychain/device-key.age"),
             d.join("operator/operator.key"),
             d.join("audit/audit-signing.key"),
             d.join("agents/a/identity.key"),
+            d.join("agents/a/identity-mldsa65.key"),
             d.join("signing-key.hex"),
         ];
         let script = format!(
@@ -419,7 +424,8 @@ mod tests {
         assert_eq!(
             out.split_whitespace().collect::<Vec<_>>(),
             [
-                "yes", "yes", "yes", "yes", "no", "no", "no", "no", "no", "no", "no", "yes", "no"
+                "yes", "yes", "yes", "yes", "yes", "no", "no", "no", "no", "no", "no", "no", "no",
+                "yes", "no"
             ]
         );
         assert!(d.join("mcp-scratch").is_dir());

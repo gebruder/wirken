@@ -1985,13 +1985,32 @@ pub enum SessionEvent {
         #[serde(default)]
         agent_id: String,
     },
-    /// Periodic chain-head signature. Self-contained proof
+    /// Periodic chain-head signature by the agent's identity: proof
     /// that the chain up to `chain_head_seq` is intact.
+    ///
+    /// `signature` is Ed25519 and `signer_pubkey` the 32-byte key that
+    /// made it. A version 2 row also carries `pq_signature`, by the
+    /// algorithm `pq_alg` names, and `pq_signer_key_id`, the SHA-256 of
+    /// that algorithm's public key; both signatures are over the same
+    /// message. A version 1 row carries neither and serializes without
+    /// the four fields below.
     Attestation {
         chain_head_seq: u64,
         chain_head_hash: HashHex,
         signature: HexBytes,
         signer_pubkey: HashHex,
+        /// Layout of the signed message. Absent on a row means 1.
+        #[serde(
+            default = "attestation_version_1",
+            skip_serializing_if = "is_attestation_version_1"
+        )]
+        version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_alg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_signature: Option<HexBytes>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pq_signer_key_id: Option<HashHex>,
     },
     /// Gateway-keyed signature over a contiguous range of this
     /// session's chain. Emitted at session boundaries and on a
@@ -5864,6 +5883,14 @@ fn insert_row(
 /// hashes of rows already on disk as they are.
 fn canonicalize_payload(event: &SessionEvent) -> Result<Vec<u8>, AuditError> {
     Ok(serde_json::to_vec(event)?)
+}
+
+fn attestation_version_1() -> u32 {
+    1
+}
+
+fn is_attestation_version_1(v: &u32) -> bool {
+    *v == 1
 }
 
 fn is_zero_u32(v: &u32) -> bool {

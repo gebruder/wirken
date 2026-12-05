@@ -1,0 +1,34 @@
+{
+  "identity_pub": "4a750657f188f110fab48bf3aa1ebd077a1e6e287fddce4ad9f413ad824066f4",
+  "rows": [
+    {
+      "hash": "82a45b81f8d023e03181e8746d03e4ae548088078b270164a60bdb4ac0c4af00",
+      "leaf_hash": "2f8f2e5922436e763d6da9967f5b42943affdbaf7fdea09200b9cd25bb3975ee",
+      "payload": "{\"kind\":\"user_message\",\"content\":\"first\"}",
+      "prev_hash": "",
+      "seq": 0,
+      "trust": "user",
+      "ts": "2026-12-05T01:03:28.046578910+00:00"
+    },
+    {
+      "hash": "5c80f156c396ee6ac6528020918e8fec635e06501e5f2a82f8db9eca42b37c76",
+      "leaf_hash": "92ec72ee88902eb792410c59bb51b10b472c1d8ed8431c977c887de3593808e4",
+      "payload": "{\"kind\":\"user_message\",\"content\":\"second\"}",
+      "prev_hash": "82a45b81f8d023e03181e8746d03e4ae548088078b270164a60bdb4ac0c4af00",
+      "seq": 1,
+      "trust": "user",
+      "ts": "2026-12-05T01:03:28.046701190+00:00"
+    },
+    {
+      "hash": "c3c6b47b790949d59146c5b7587cdf6fcd4c96cd19bb776a91455538006cbb82",
+      "leaf_hash": "fed0accf6cc5364c49aa8b67a3f7f4f75221d17929b8cc48997c78d5306c0d9c",
+      "payload": "{\"kind\":\"attestation\",\"chain_head_seq\":1,\"chain_head_hash\":\"5c80f156c396ee6ac6528020918e8fec635e06501e5f2a82f8db9eca42b37c76\",\"signature\":\"33fbae0166dcefea3165e7d0c64a66004b7bb89272997f6594e7d58a1114022ad2ae5a5939aa44fc92e20a205dc8429ee317988b54910b44a3852c6eeaf8ec06\",\"signer_pubkey\":\"4a750657f188f110fab48bf3aa1ebd077a1e6e287fddce4ad9f413ad824066f4\"}",
+      "prev_hash": "5c80f156c396ee6ac6528020918e8fec635e06501e5f2a82f8db9eca42b37c76",
+      "seq": 2,
+      "trust": "system",
+      "ts": "2026-12-05T01:03:28.047332508+00:00"
+    }
+  ],
+  "session_id": "fixture/v1",
+  "written_by": "wirken 3.6.6"
+}

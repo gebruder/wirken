@@ -9693,6 +9693,10 @@ mod tests {
                     chain_head_hash: HashHex::from_bytes(&[3u8; 32]),
                     signature: HexBytes::from_bytes(&[4u8; 64]),
                     signer_pubkey: HashHex::from_bytes(&[5u8; 32]),
+                    version: 1,
+                    pq_alg: None,
+                    pq_signature: None,
+                    pq_signer_key_id: None,
                 },
             ),
             (

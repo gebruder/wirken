@@ -7554,6 +7554,158 @@ mod identity_tests {
         assert!(AgentIdentity::load_from("a", &path).is_err());
     }
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// An identity directory as a build before the ML-DSA-65 key left
+    /// it: the Ed25519 pair and nothing else. Returns the directory
+    /// and the contents of the two files.
+    fn ed25519_only_identity(tmp: &TempDir, agent: &str) -> (std::path::PathBuf, String, String) {
+        use ed25519_dalek::SigningKey;
+        let dir = identity_dir(tmp.path(), agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let secret = hex(key.as_bytes());
+        let public = hex(&key.verifying_key().to_bytes());
+        std::fs::write(dir.join("identity.key"), &secret).unwrap();
+        std::fs::write(dir.join("identity.pub"), &public).unwrap();
+        (dir, secret, public)
+    }
+
+    #[test]
+    fn an_ed25519_only_identity_gains_the_mldsa_pair() {
+        use crate::identity::{PQ_PUBLIC_FILE, PQ_PUBLIC_KEY_LEN, PQ_SECRET_FILE};
+        let tmp = TempDir::new().unwrap();
+        let (dir, secret, public) = ed25519_only_identity(&tmp, "old");
+
+        let id = AgentIdentity::load_or_create("old", &dir).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("identity.key")).unwrap(),
+            secret
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("identity.pub")).unwrap(),
+            public
+        );
+        assert_eq!(hex(&id.public_key_bytes()), public);
+
+        let seed_hex = std::fs::read_to_string(dir.join(PQ_SECRET_FILE)).unwrap();
+        assert_eq!(seed_hex.len(), 64);
+        let pq_public = std::fs::read_to_string(dir.join(PQ_PUBLIC_FILE)).unwrap();
+        assert_eq!(pq_public.len(), PQ_PUBLIC_KEY_LEN * 2);
+        assert_eq!(pq_public, hex(&id.pq_public_key_bytes()));
+        assert_eq!(
+            crate::identity::load_pq_public_key(tmp.path(), "old").unwrap(),
+            Some(id.pq_public_key_bytes())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(PQ_SECRET_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+        }
+        // Nothing staged is left behind.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "identity-mldsa65.key",
+                "identity-mldsa65.pub",
+                "identity.key",
+                "identity.pub"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_mldsa_key_is_the_same_on_every_load() {
+        let tmp = TempDir::new().unwrap();
+        let dir = identity_dir(tmp.path(), "a");
+        let first = AgentIdentity::load_or_create("a", &dir).unwrap();
+        let second = AgentIdentity::load_or_create("a", &dir).unwrap();
+        let third = AgentIdentity::load_from("a", &dir.join("identity.key")).unwrap();
+        assert_eq!(first.pq_public_key_bytes(), second.pq_public_key_bytes());
+        assert_eq!(first.pq_public_key_bytes(), third.pq_public_key_bytes());
+        assert_eq!(first.attestation_keys(), second.attestation_keys());
+        // A signature by one load verifies under the key of another.
+        let sig = first.sign_pq(b"m").unwrap();
+        crate::identity::verify_pq(&second.pq_public_key_bytes(), b"m", &sig).unwrap();
+    }
+
+    /// An ML-DSA key file that does not load fails the identity. It is
+    /// left as found, and no identity exists to sign an attestation
+    /// with either key.
+    #[test]
+    fn a_corrupt_mldsa_key_fails_the_load_and_is_kept() {
+        use crate::identity::{PQ_PUBLIC_FILE, PQ_SECRET_FILE};
+        for corrupt in ["", "zz", &"00".repeat(31), NON_ASCII_HEX] {
+            let tmp = TempDir::new().unwrap();
+            let (dir, secret, _) = ed25519_only_identity(&tmp, "a");
+            std::fs::write(dir.join(PQ_SECRET_FILE), corrupt).unwrap();
+
+            assert!(AgentIdentity::load_or_create("a", &dir).is_err());
+            assert!(AgentIdentity::load_from("a", &dir.join("identity.key")).is_err());
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join(PQ_SECRET_FILE)).unwrap(),
+                corrupt
+            );
+            assert!(!dir.join(PQ_PUBLIC_FILE).exists());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("identity.key")).unwrap(),
+                secret
+            );
+        }
+    }
+
+    #[test]
+    fn load_from_does_not_create_the_mldsa_key() {
+        use crate::identity::PQ_SECRET_FILE;
+        let tmp = TempDir::new().unwrap();
+        let (dir, _, _) = ed25519_only_identity(&tmp, "a");
+        assert!(AgentIdentity::load_from("a", &dir.join("identity.key")).is_err());
+        assert!(!dir.join(PQ_SECRET_FILE).exists());
+    }
+
+    #[test]
+    fn public_key_loaders_create_nothing() {
+        use crate::identity::{load_attestation_keys, load_pq_public_key, load_public_key};
+        let tmp = TempDir::new().unwrap();
+
+        // No identity at all.
+        assert!(load_public_key(tmp.path(), "none").unwrap().is_none());
+        assert!(load_pq_public_key(tmp.path(), "none").unwrap().is_none());
+        assert!(load_attestation_keys(tmp.path(), "none").unwrap().is_none());
+        assert!(!tmp.path().join("agents").exists());
+
+        // The Ed25519 pair alone: it loads, with no ML-DSA key, and the
+        // directory holds what it held.
+        let (dir, _, _) = ed25519_only_identity(&tmp, "old");
+        let keys = load_attestation_keys(tmp.path(), "old").unwrap().unwrap();
+        assert!(keys.mldsa65.is_none());
+        assert!(load_pq_public_key(tmp.path(), "old").unwrap().is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn load_pq_public_key_rejects_a_wrong_length() {
+        let tmp = TempDir::new().unwrap();
+        let (dir, _, _) = ed25519_only_identity(&tmp, "a");
+        std::fs::write(dir.join(crate::identity::PQ_PUBLIC_FILE), "00".repeat(1951)).unwrap();
+        assert!(crate::identity::load_pq_public_key(tmp.path(), "a").is_err());
+        assert!(crate::identity::load_attestation_keys(tmp.path(), "a").is_err());
+    }
+
     #[test]
     fn verify_rejects_non_canonical_signature() {
         // Crypto-walk regression: the wrapper must call verify_strict
@@ -7625,11 +7777,12 @@ mod attestation_tests {
         // Attestation event becomes seq 5 (0..=4 user messages, then 5).
         assert_eq!(attest_seq, 5);
 
-        let result = verify_session_attestations(&log, &h, &id.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap();
         match result {
             AttestationVerifyResult::Ok {
                 attestations_verified,
                 chain_rows_verified,
+                ..
             } => {
                 assert_eq!(attestations_verified, 1);
                 assert_eq!(chain_rows_verified, 6); // 5 user msgs + 1 attestation
@@ -7643,11 +7796,12 @@ mod attestation_tests {
         let log = SqliteSessionLog::open_in_memory().unwrap();
         let h = log.handle_for(SessionId::new("empty"));
         let id = AgentIdentity::generate("a");
-        let result = verify_session_attestations(&log, &h, &id.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap();
         assert_eq!(
             result,
             AttestationVerifyResult::Ok {
                 attestations_verified: 0,
+                attestations_hybrid: 0,
                 chain_rows_verified: 0,
             }
         );
@@ -7657,11 +7811,12 @@ mod attestation_tests {
     fn session_with_no_attestations_verifies_with_zero() {
         let (log, h) = fresh_log_with_events(3);
         let id = AgentIdentity::generate("a");
-        let result = verify_session_attestations(&log, &h, &id.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap();
         assert_eq!(
             result,
             AttestationVerifyResult::Ok {
                 attestations_verified: 0,
+                attestations_hybrid: 0,
                 chain_rows_verified: 3,
             }
         );
@@ -7679,11 +7834,12 @@ mod attestation_tests {
             attest_session(&log, &h, &id).unwrap();
         }
 
-        let result = verify_session_attestations(&log, &h, &id.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap();
         assert_eq!(
             result,
             AttestationVerifyResult::Ok {
                 attestations_verified: 3,
+                attestations_hybrid: 3,
                 chain_rows_verified: 6,
             }
         );
@@ -7701,7 +7857,7 @@ mod attestation_tests {
         attest_session(&log, &h, &signer).unwrap();
         let ids = vec![h.id().to_string()];
 
-        let under_own = |_: &str| Some(signer.verifying_key());
+        let under_own = |_: &str| Some(signer.attestation_keys());
         match verify_recent_attestations(&log, &ids, &under_own).unwrap() {
             RecentAttestationResult::Ok {
                 attestations_verified,
@@ -7714,7 +7870,7 @@ mod attestation_tests {
             other => panic!("expected Ok under the signer's key, got {other:?}"),
         }
 
-        let under_other = |_: &str| Some(other.verifying_key());
+        let under_other = |_: &str| Some(other.attestation_keys());
         match verify_recent_attestations(&log, &ids, &under_other).unwrap() {
             RecentAttestationResult::Broken { reason, .. } => {
                 assert!(reason.contains("pubkey mismatch"), "got {reason}");
@@ -7740,6 +7896,7 @@ mod attestation_tests {
                 attestations_verified,
                 sessions_unpinned,
                 attestations_unpinned,
+                ..
             } => {
                 assert_eq!(
                     sessions_checked, 0,
@@ -7770,11 +7927,15 @@ mod attestation_tests {
                     chain_head_hash: head.hash,
                     signature: wirken_audit::HexBytes("a\u{e9}a".into()),
                     signer_pubkey: wirken_audit::HashHex::from_bytes(&signer.public_key_bytes()),
+                    version: 1,
+                    pq_alg: None,
+                    pq_signature: None,
+                    pq_signer_key_id: None,
                 },
             )
             .unwrap();
 
-        match verify_session_attestations(&log, &h, &signer.verifying_key()).unwrap() {
+        match verify_session_attestations(&log, &h, &signer.attestation_keys()).unwrap() {
             AttestationVerifyResult::Broken {
                 attestation_seq,
                 reason,
@@ -7795,7 +7956,7 @@ mod attestation_tests {
 
         attest_session(&log, &h, &signer).unwrap();
 
-        let result = verify_session_attestations(&log, &h, &other.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &other.attestation_keys()).unwrap();
         match result {
             AttestationVerifyResult::Broken { reason, .. } => {
                 assert!(
@@ -7805,6 +7966,527 @@ mod attestation_tests {
             }
             other => panic!("expected Broken, got {other:?}"),
         }
+    }
+
+    // -- Version 2: Ed25519 and ML-DSA-65 over one message --------------
+
+    use crate::attestation::{
+        ATTESTATION_VERSION, PQ_ALG, RecentAttestationResult, attest_session_v1_for_test,
+        build_signed_message_v1, build_signed_message_v2, verify_recent_attestations,
+    };
+    use crate::identity::{AttestationKeys, PQ_SIGNATURE_LEN, pq_key_id};
+    use wirken_audit::{HashHex, HexBytes};
+
+    /// The attestation `id` writes over `n` user messages, and a second
+    /// log holding the same `n` messages and no attestation. The two
+    /// chains are the same up to the attested head, so the event, or
+    /// an altered copy of it, can be appended to the second log.
+    fn v2_event_and_twin_log(
+        n: usize,
+        id: &AgentIdentity,
+    ) -> (
+        SessionEvent,
+        SqliteSessionLog,
+        wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    ) {
+        let (log, h) = fresh_log_with_events(n);
+        let seq = attest_session(&log, &h, id).unwrap().unwrap();
+        let event = log.get_range(&h, seq..seq + 1).unwrap().remove(0).event;
+        let (twin, twin_h) = fresh_log_with_events(n);
+        (event, twin, twin_h)
+    }
+
+    fn broken_reason(result: AttestationVerifyResult) -> String {
+        match result {
+            AttestationVerifyResult::Broken { reason, .. } => reason,
+            other => panic!("expected Broken, got {other:?}"),
+        }
+    }
+
+    /// Flip the first hex digit of a hex field.
+    fn flip_hex(hex: &str) -> String {
+        let first = if hex.starts_with('0') { '1' } else { '0' };
+        format!("{first}{}", &hex[1..])
+    }
+
+    #[test]
+    fn v2_round_trip_carries_both_signatures() {
+        let (log, h) = fresh_log_with_events(3);
+        let id = AgentIdentity::generate("a");
+        let seq = attest_session(&log, &h, &id).unwrap().unwrap();
+
+        let row = log.get_range(&h, seq..seq + 1).unwrap().remove(0);
+        let SessionEvent::Attestation {
+            signature,
+            signer_pubkey,
+            version,
+            pq_alg,
+            pq_signature,
+            pq_signer_key_id,
+            ..
+        } = row.event
+        else {
+            panic!("not an attestation");
+        };
+        assert_eq!(version, 2);
+        assert_eq!(version, ATTESTATION_VERSION);
+        assert_eq!(pq_alg.as_deref(), Some(PQ_ALG));
+        assert_eq!(signature.0.len(), 64 * 2);
+        assert_eq!(signer_pubkey, HashHex::from_bytes(&id.public_key_bytes()));
+        assert_eq!(pq_signature.unwrap().0.len(), PQ_SIGNATURE_LEN * 2);
+        assert_eq!(
+            pq_signer_key_id.unwrap(),
+            HashHex::from_bytes(&pq_key_id(&id.pq_public_key_bytes()))
+        );
+
+        assert_eq!(
+            verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap(),
+            AttestationVerifyResult::Ok {
+                attestations_verified: 1,
+                attestations_hybrid: 1,
+                chain_rows_verified: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn v2_with_an_altered_ed25519_signature_is_broken() {
+        let id = AgentIdentity::generate("a");
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation { signature, .. } = &mut event else {
+            unreachable!()
+        };
+        signature.0 = flip_hex(&signature.0);
+        log.append(&h, TrustLevel::System, event).unwrap();
+
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(reason.contains("ed25519"), "got {reason}");
+    }
+
+    #[test]
+    fn v2_with_an_altered_mldsa_signature_is_broken() {
+        let id = AgentIdentity::generate("a");
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation { pq_signature, .. } = &mut event else {
+            unreachable!()
+        };
+        let sig = pq_signature.as_mut().unwrap();
+        sig.0 = flip_hex(&sig.0);
+        log.append(&h, TrustLevel::System, event).unwrap();
+
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(reason.contains("ml-dsa-65 verify failed"), "got {reason}");
+    }
+
+    #[test]
+    fn v2_without_its_mldsa_fields_is_broken() {
+        let id = AgentIdentity::generate("a");
+
+        // The signature alone removed.
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation { pq_signature, .. } = &mut event else {
+            unreachable!()
+        };
+        *pq_signature = None;
+        log.append(&h, TrustLevel::System, event).unwrap();
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(reason.contains("missing its ML-DSA fields"), "got {reason}");
+
+        // All three removed, the version left at 2.
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation {
+            pq_alg,
+            pq_signature,
+            pq_signer_key_id,
+            ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        (*pq_alg, *pq_signature, *pq_signer_key_id) = (None, None, None);
+        log.append(&h, TrustLevel::System, event).unwrap();
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(reason.contains("missing its ML-DSA fields"), "got {reason}");
+    }
+
+    /// A version 2 row cut down to the shape of a version 1 row, on a
+    /// chain whose hashes are computed over the cut row. The chain
+    /// verifies; the Ed25519 signature was made over the version 2
+    /// message and does not verify as version 1.
+    #[test]
+    fn v2_stripped_to_v1_is_broken() {
+        let id = AgentIdentity::generate("a");
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation {
+            version,
+            pq_alg,
+            pq_signature,
+            pq_signer_key_id,
+            ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        *version = 1;
+        (*pq_alg, *pq_signature, *pq_signer_key_id) = (None, None, None);
+        log.append(&h, TrustLevel::System, event).unwrap();
+
+        assert!(matches!(
+            log.verify(&h).unwrap(),
+            wirken_audit::SessionVerifyResult::Ok { rows_verified: 3 }
+        ));
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(reason.contains("ed25519 verify failed"), "got {reason}");
+    }
+
+    #[test]
+    fn v1_with_mldsa_fields_is_broken() {
+        let id = AgentIdentity::generate("a");
+        let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+        let SessionEvent::Attestation { version, .. } = &mut event else {
+            unreachable!()
+        };
+        *version = 1;
+        log.append(&h, TrustLevel::System, event).unwrap();
+        let reason =
+            broken_reason(verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap());
+        assert!(
+            reason.contains("version 1 attestation carries ML-DSA fields"),
+            "got {reason}"
+        );
+    }
+
+    /// A session three rows long, attested by 3.6.6: the rows as that
+    /// build stored them, and the agent's public key.
+    const V1_FIXTURE: &str = include_str!("testdata/attestation-v1-3.6.6.json");
+
+    /// Rows written by 3.6.6 are stored as they were, hash as they
+    /// did, and verify under version 1 rules against the agent's
+    /// Ed25519 key, with or without an ML-DSA key configured.
+    #[test]
+    fn v1_log_written_by_3_6_6_verifies_unchanged() {
+        let fixture: serde_json::Value = serde_json::from_str(V1_FIXTURE).unwrap();
+        let session_id = fixture["session_id"].as_str().unwrap();
+        let rows = fixture["rows"].as_array().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("audit.db");
+        let log = SqliteSessionLog::open(&db).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            for row in rows {
+                conn.execute(
+                    "INSERT INTO session_events
+                         (session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        session_id,
+                        row["seq"].as_i64().unwrap(),
+                        row["ts"].as_str().unwrap(),
+                        row["trust"].as_str().unwrap(),
+                        row["payload"].as_str().unwrap(),
+                        row["leaf_hash"].as_str().unwrap(),
+                        row["prev_hash"].as_str().unwrap(),
+                        row["hash"].as_str().unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let h = log.handle_for(SessionId::new(session_id));
+
+        let pub_bytes: [u8; 32] =
+            wirken_audit::hex::decode(fixture["identity_pub"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let ed25519 = crate::identity::VerifyingKey::from_bytes(&pub_bytes).unwrap();
+        let other = AgentIdentity::generate("later");
+        for mldsa65 in [None, Some(other.pq_public_key_bytes())] {
+            assert_eq!(
+                verify_session_attestations(&log, &h, &AttestationKeys { ed25519, mldsa65 })
+                    .unwrap(),
+                AttestationVerifyResult::Ok {
+                    attestations_verified: 1,
+                    attestations_hybrid: 0,
+                    chain_rows_verified: rows.len(),
+                }
+            );
+        }
+
+        // Read back through this build, every row has the hashes 3.6.6
+        // gave it, and the attestation serializes to the bytes 3.6.6
+        // stored.
+        let read = log.get_since(&h, 0).unwrap();
+        assert_eq!(read.len(), rows.len());
+        for (stored, row) in read.iter().zip(rows) {
+            assert_eq!(stored.leaf_hash.0, row["leaf_hash"].as_str().unwrap());
+            assert_eq!(stored.hash.0, row["hash"].as_str().unwrap());
+            if let SessionEvent::Attestation {
+                version,
+                pq_signature,
+                ..
+            } = &stored.event
+            {
+                assert_eq!(*version, 1);
+                assert!(pq_signature.is_none());
+                assert_eq!(
+                    serde_json::to_string(&stored.event).unwrap(),
+                    row["payload"].as_str().unwrap()
+                );
+            }
+        }
+        assert!(matches!(
+            read.last().unwrap().event,
+            SessionEvent::Attestation { .. }
+        ));
+    }
+
+    #[test]
+    fn mixed_session_counts_both_kinds() {
+        let (log, h) = fresh_log_with_events(2);
+        let id = AgentIdentity::generate("a");
+        attest_session_v1_for_test(&log, &h, &id);
+        attest_session_v1_for_test(&log, &h, &id);
+        log.append(&h, TrustLevel::User, user_msg("later")).unwrap();
+        attest_session(&log, &h, &id).unwrap();
+        attest_session(&log, &h, &id).unwrap();
+        attest_session(&log, &h, &id).unwrap();
+
+        assert_eq!(
+            verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap(),
+            AttestationVerifyResult::Ok {
+                attestations_verified: 5,
+                attestations_hybrid: 3,
+                chain_rows_verified: 8,
+            }
+        );
+
+        let ids = vec![h.id().to_string()];
+        let keys = |_: &str| Some(id.attestation_keys());
+        match verify_recent_attestations(&log, &ids, &keys).unwrap() {
+            RecentAttestationResult::Ok {
+                attestations_verified,
+                attestations_hybrid,
+                attestations_classical,
+                sessions_unpinned,
+                ..
+            } => {
+                assert_eq!(attestations_verified, 5);
+                assert_eq!(attestations_hybrid, 3);
+                assert_eq!(attestations_classical, 2);
+                assert_eq!(sessions_unpinned, 0);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v1_after_v2_in_one_session_is_broken() {
+        let (log, h) = fresh_log_with_events(2);
+        let id = AgentIdentity::generate("a");
+        attest_session(&log, &h, &id).unwrap();
+        let v1_seq = attest_session_v1_for_test(&log, &h, &id);
+
+        match verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap() {
+            AttestationVerifyResult::Broken {
+                attestation_seq,
+                attestations_verified_before,
+                reason,
+            } => {
+                assert_eq!(attestation_seq, v1_seq);
+                assert_eq!(attestations_verified_before, 1);
+                assert!(reason.contains("after a version 2"), "got {reason}");
+            }
+            other => panic!("expected Broken, got {other:?}"),
+        }
+    }
+
+    /// Each signature is held to the configured key for its algorithm.
+    /// The other agent's key fails on either one, with the row's own
+    /// key and key id left as the signer wrote them.
+    #[test]
+    fn v2_is_pinned_to_the_configured_key_on_both_algorithms() {
+        let (log, h) = fresh_log_with_events(2);
+        let signer = AgentIdentity::generate("signer");
+        let other = AgentIdentity::generate("other");
+        attest_session(&log, &h, &signer).unwrap();
+
+        let other_mldsa = AttestationKeys {
+            ed25519: signer.verifying_key(),
+            mldsa65: Some(other.pq_public_key_bytes()),
+        };
+        let reason = broken_reason(verify_session_attestations(&log, &h, &other_mldsa).unwrap());
+        assert!(
+            reason.contains("ML-DSA signer key id mismatch"),
+            "got {reason}"
+        );
+
+        let other_ed25519 = AttestationKeys {
+            ed25519: other.verifying_key(),
+            mldsa65: Some(signer.pq_public_key_bytes()),
+        };
+        let reason = broken_reason(verify_session_attestations(&log, &h, &other_ed25519).unwrap());
+        assert!(reason.contains("signer pubkey mismatch"), "got {reason}");
+    }
+
+    /// A row that names the verifier's keys and was signed by other
+    /// ones: the ids match and neither signature verifies.
+    #[test]
+    fn v2_naming_the_configured_keys_without_their_signatures_is_broken() {
+        let signer = AgentIdentity::generate("signer");
+        let claimed = AgentIdentity::generate("claimed");
+        let (mut event, log, h) = v2_event_and_twin_log(2, &signer);
+        let SessionEvent::Attestation {
+            signer_pubkey,
+            pq_signer_key_id,
+            ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        *signer_pubkey = HashHex::from_bytes(&claimed.public_key_bytes());
+        *pq_signer_key_id = Some(HashHex::from_bytes(&pq_key_id(
+            &claimed.pq_public_key_bytes(),
+        )));
+        log.append(&h, TrustLevel::System, event).unwrap();
+
+        let reason = broken_reason(
+            verify_session_attestations(&log, &h, &claimed.attestation_keys()).unwrap(),
+        );
+        assert!(reason.contains("verify failed"), "got {reason}");
+    }
+
+    #[test]
+    fn v2_with_no_configured_mldsa_key_is_unpinned() {
+        let (log, h) = fresh_log_with_events(2);
+        let id = AgentIdentity::generate("a");
+        attest_session(&log, &h, &id).unwrap();
+        attest_session(&log, &h, &id).unwrap();
+        let ed25519_only = AttestationKeys {
+            ed25519: id.verifying_key(),
+            mldsa65: None,
+        };
+
+        let ids = vec![h.id().to_string()];
+        let keys = |_: &str| Some(ed25519_only.clone());
+        match verify_recent_attestations(&log, &ids, &keys).unwrap() {
+            RecentAttestationResult::Ok {
+                sessions_checked,
+                attestations_verified,
+                sessions_unpinned,
+                attestations_unpinned,
+                ..
+            } => {
+                assert_eq!(sessions_checked, 0);
+                assert_eq!(attestations_verified, 0);
+                assert_eq!(sessions_unpinned, 1);
+                assert_eq!(attestations_unpinned, 2);
+            }
+            other => panic!("expected Ok with unpinned counts, got {other:?}"),
+        }
+
+        // Asked directly, the session does not verify.
+        let reason = broken_reason(verify_session_attestations(&log, &h, &ed25519_only).unwrap());
+        assert!(
+            reason.contains("no ML-DSA-65 public key configured"),
+            "got {reason}"
+        );
+    }
+
+    #[test]
+    fn unknown_attestation_version_is_broken() {
+        let id = AgentIdentity::generate("a");
+        for unknown in [0u32, 3] {
+            let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+            let SessionEvent::Attestation { version, .. } = &mut event else {
+                unreachable!()
+            };
+            *version = unknown;
+            log.append(&h, TrustLevel::System, event).unwrap();
+            let reason = broken_reason(
+                verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap(),
+            );
+            assert!(reason.contains("is not supported"), "got {reason}");
+        }
+    }
+
+    #[test]
+    fn signed_message_layouts() {
+        let hash = HashHex("ab".repeat(32));
+        let v1 = build_signed_message_v1("s1", 7, &hash);
+        let mut expected = b"wirken/session-attest/v1\0".to_vec();
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(b"s1");
+        expected.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice("ab".repeat(32).as_bytes());
+        assert_eq!(v1, expected);
+
+        let v2 = build_signed_message_v2("s1", 7, &hash, &[0x11; 32], &[0x22; 32]);
+        let mut expected = b"wirken/session-attest/v2\0".to_vec();
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(b"s1");
+        expected.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice("ab".repeat(32).as_bytes());
+        expected.extend_from_slice(&[0x11; 32]);
+        expected.extend_from_slice(&[0x22; 32]);
+        assert_eq!(v2, expected);
+        assert_eq!(v2.len(), 25 + 4 + 2 + 8 + 64 + 32 + 32);
+
+        assert_ne!(v1, v2[..v1.len()]);
+    }
+
+    #[test]
+    fn malformed_mldsa_signature_is_broken() {
+        let id = AgentIdentity::generate("a");
+        let cases = [
+            (
+                HexBytes("ab".repeat(PQ_SIGNATURE_LEN - 1)),
+                "ML-DSA signature length",
+            ),
+            (
+                HexBytes("ab".repeat(PQ_SIGNATURE_LEN + 1)),
+                "ML-DSA signature length",
+            ),
+            (HexBytes(String::new()), "ML-DSA signature length"),
+            (HexBytes("a\u{e9}a".into()), "ML-DSA signature hex decode"),
+            (
+                HexBytes("zz".repeat(PQ_SIGNATURE_LEN)),
+                "ML-DSA signature hex decode",
+            ),
+        ];
+        for (bad, expected) in cases {
+            let (mut event, log, h) = v2_event_and_twin_log(2, &id);
+            let SessionEvent::Attestation { pq_signature, .. } = &mut event else {
+                unreachable!()
+            };
+            *pq_signature = Some(bad);
+            log.append(&h, TrustLevel::System, event).unwrap();
+            let reason = broken_reason(
+                verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap(),
+            );
+            assert!(reason.contains(expected), "got {reason}");
+        }
+    }
+
+    /// ML-DSA signing is randomized: two signatures by one key over
+    /// one message differ, and both verify.
+    #[test]
+    fn mldsa_signatures_over_one_message_differ_and_verify() {
+        let id = AgentIdentity::generate("a");
+        let a = id.sign_pq(b"message").unwrap();
+        let b = id.sign_pq(b"message").unwrap();
+        assert_eq!(a.len(), PQ_SIGNATURE_LEN);
+        assert_ne!(a, b);
+        let public = id.pq_public_key_bytes();
+        crate::identity::verify_pq(&public, b"message", &a).unwrap();
+        crate::identity::verify_pq(&public, b"message", &b).unwrap();
+        assert!(crate::identity::verify_pq(&public, b"other", &a).is_err());
     }
 
     // Note: chain tampering detection is exercised exhaustively in
@@ -7835,11 +8517,12 @@ mod attestation_tests {
         }
 
         // Attestation still verifies.
-        let result = verify_session_attestations(&log, &h, &id.verifying_key()).unwrap();
+        let result = verify_session_attestations(&log, &h, &id.attestation_keys()).unwrap();
         assert_eq!(
             result,
             AttestationVerifyResult::Ok {
                 attestations_verified: 1,
+                attestations_hybrid: 1,
                 chain_rows_verified: 4,
             }
         );
@@ -8097,11 +8780,12 @@ mod auto_attest {
         agent.maybe_attest().await.unwrap();
 
         let h = log.handle_for(SessionId::new("auto-attest"));
-        let result = verify_session_attestations(&*log, &h, &id_clone.verifying_key()).unwrap();
+        let result = verify_session_attestations(&*log, &h, &id_clone.attestation_keys()).unwrap();
         assert_eq!(
             result,
             AttestationVerifyResult::Ok {
                 attestations_verified: 1,
+                attestations_hybrid: 1,
                 chain_rows_verified: 2,
             }
         );

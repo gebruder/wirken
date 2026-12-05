@@ -1064,7 +1064,8 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     // That shell can read and rewrite every trust file under the data
     // directory: `tool_policy.json`, `sandbox.json`, `org.url`,
     // `org-config-pubkey.pub`, `audit.db`, `vault.db`,
-    // `agents/<id>/identity.key`, `audit-alarms.log`. A change to any
+    // `agents/<id>/identity.key`, `agents/<id>/identity-mldsa65.key`,
+    // `audit-alarms.log`. A change to any
     // of those files takes effect at the next gateway start. This is
     // the documented operator-controlled trust boundary, not a bug,
     // but operators running with `exec=Off` should know which files
@@ -1075,7 +1076,8 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
             "sandbox mode is Off — `exec` tool shells out at the wirken UID and can \
              read or rewrite trust files under the data dir: tool_policy.json, \
              sandbox.json, org.url, org-config-pubkey.pub, audit.db, vault.db, \
-             agents/<id>/identity.key, audit-alarms.log. See README and \
+             agents/<id>/identity.key, agents/<id>/identity-mldsa65.key, \
+             audit-alarms.log. See README and \
              docs/security-properties.md."
         );
     }
