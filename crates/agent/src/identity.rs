@@ -319,9 +319,6 @@ fn load_or_create_pq(dir: &Path) -> Result<Arc<PqdsaKeyPair>, AgentError> {
     Ok(key)
 }
 
-/// Default directory for an agent's identity files inside a wirken
-/// data directory. Mirrors `GatewayConfig::agent_workspace` etc. so
-/// callers can compute the path without depending on `wirken-gateway`.
 /// Load an agent's public key, without creating anything.
 ///
 /// The verification counterpart to [`AgentIdentity::load_or_create`].
@@ -402,6 +399,9 @@ pub fn load_attestation_keys(
     }))
 }
 
+/// Default directory for an agent's identity files inside a wirken
+/// data directory. Mirrors `GatewayConfig::agent_workspace` etc. so
+/// callers can compute the path without depending on `wirken-gateway`.
 pub fn identity_dir(data_dir: &Path, agent_id: &str) -> PathBuf {
     data_dir.join("agents").join(agent_id)
 }
