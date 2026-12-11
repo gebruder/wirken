@@ -129,4 +129,57 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(server.only().group, Some(NamedGroup::X25519));
     }
+
+    /// Live: on the process default, the Tinfoil SDK attests its
+    /// enclave and reaches it over the connection it pins. With
+    /// `WIRKEN_LIVE_TINFOIL_KEY` set the listing must succeed; with no
+    /// key the enclave's own refusal of the request is the answer, and
+    /// an attestation or connection failure is not. Prints the group a
+    /// handshake on the same provider negotiates with the enclave.
+    #[tokio::test]
+    #[ignore = "live: needs the network and the Tinfoil enclave"]
+    async fn live_tinfoil_is_attested_on_the_process_default() {
+        use wirken_agent::llm::{LlmClient, LlmConfig};
+        let _ = default_provider(false).install_default();
+        let installed = CryptoProvider::get_default().expect("installed above");
+        assert_eq!(groups(installed)[0], NamedGroup::X25519MLKEM768);
+
+        let config = LlmConfig::tinfoil("live");
+        let host = config
+            .base_url
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let key = std::env::var("WIRKEN_LIVE_TINFOIL_KEY").unwrap_or_default();
+        let client = LlmClient::new(config).expect("the client builds");
+        match client.tinfoil_models(&key).await {
+            Ok(models) => println!("tinfoil: attested, listed {} models", models.len()),
+            Err(wirken_agent::error::AgentError::Llm(status))
+                if key.is_empty() && status.starts_with("HTTP 4") =>
+            {
+                println!(
+                    "tinfoil: attested, the enclave answered {status} to a request with no key"
+                )
+            }
+            Err(e) => panic!("tinfoil on the process default: {e}"),
+        }
+
+        let tls = wirken_agent::model_tls::client_config(Vec::new()).unwrap();
+        let stream = tokio::net::TcpStream::connect((host.as_str(), 443))
+            .await
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from(host.clone()).unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name, stream)
+            .await
+            .unwrap();
+        let group = stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        println!("tinfoil: {host} negotiated {group:?} on this provider's groups");
+    }
 }
