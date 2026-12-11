@@ -13,16 +13,30 @@
 //! Moving one is a change of TLS stack under that adapter, held until
 //! the adapter has passed a live round-trip against its service.
 
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, ring};
+
+/// The key exchange groups an adapter process offers, in order. Fixed
+/// here, as ring's own default had them through rustls 0.23.46, so a
+/// rustls release that reorders its default does not change what an
+/// adapter offers.
+pub static ADAPTER_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    ring::kx_group::X25519,
+    ring::kx_group::SECP256R1,
+    ring::kx_group::SECP384R1,
+];
 
 /// The provider a process takes as its default: the model-traffic
-/// provider, or ring for an adapter process.
+/// provider, or ring with [`ADAPTER_KX_GROUPS`] for an adapter process.
 pub fn default_provider(adapter: bool) -> CryptoProvider {
     if adapter {
         // Removal condition: the adapter this process runs has passed
         // a live round-trip on the model-traffic provider.
         #[allow(deprecated)]
-        return rustls::crypto::ring::default_provider();
+        let ring = ring::default_provider();
+        return CryptoProvider {
+            kx_groups: ADAPTER_KX_GROUPS.to_vec(),
+            ..ring
+        };
     }
     (*wirken_agent::model_tls::provider()).clone()
 }
@@ -83,6 +97,7 @@ mod tests {
     }
 
     /// An adapter process: the default offers classical groups only,
+    /// X25519 first whatever order this rustls gives ring's own list,
     /// and a client on it negotiates X25519 with a peer that has the
     /// hybrid.
     #[tokio::test]

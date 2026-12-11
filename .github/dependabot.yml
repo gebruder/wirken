@@ -72,12 +72,6 @@ updates:
       # through; remove this entry in the commit that adapts to 9.
       - dependency-name: "zip"
         update-types: ["version-update:semver-major"]
-      # rustls 0.23.48 deprecates `crypto::ring::default_provider`,
-      # which crates/cli/src/main.rs installs as the process default,
-      # and the workspace denies warnings. Remove this entry in the
-      # commit that moves the process default off ring.
-      - dependency-name: "rustls"
-        versions: [">0.23.46"]
       # rustls-platform-verifier is the certificate verifier under
       # reqwest 0.13 as well as crates/agent/src/model_tls.rs, so a bump
       # changes verification for the Google Chat, iMessage, Matrix, Teams
