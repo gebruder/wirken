@@ -138,8 +138,12 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
           /opt/gvisor/runsc --version
-      - name: Pull the sandbox image
-        run: docker pull debian:bookworm-slim
+      - name: Pull the images the live tests run in
+        run: |
+          for image in debian:bookworm-slim curlimages/curl:latest node:22-slim \
+            golang:1.26-alpine python:3.12-slim; do
+            docker pull "$image"
+          done
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -148,25 +152,6 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-gvisor-${{ hashFiles('**/Cargo.lock') }}
-      # The agent's suite, so each of its live tests runs here with the
-      # image and the runtime present, or fails the job with its
-      # `skipping:` line. Left out: the egress tests, which need
-      # curlimages/curl; the `whoami` test, which needs node:22-slim and
-      # golang:1.26-alpine; and the test that needs a host with no Docker.
-      - name: Agent tests, the live ones run
-        env:
-          WIRKEN_TEST_REQUIRE_RUNSC: "1"
-        run: |
-          set -o pipefail
-          cargo test -p wirken-agent -- --nocapture \
-            --skip sandbox_egress_live \
-            --skip whoami_names_the_sandbox_user_in_its_container \
-            --skip sandbox_refuses_host_fallback_when_unavailable \
-            2>&1 | tee "$RUNNER_TEMP/gvisor.log"
-          grep -q 'a_gvisor_exec_records_gvisor \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
-          grep -q 'a_gvisor_exec_runs_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
-          grep -q 'a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
-          ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
       # The egress sidecar and the loopback relay run this binary inside
       # the server's image, so it is linked statically.
       - name: Build the static binary the sidecar and the relay run
@@ -175,6 +160,32 @@ jobs:
         run: |
           cargo build -p wirken-cli --bin wirken \
             --target x86_64-unknown-linux-gnu --target-dir target/static
+      # The agent's suite, so each of its live tests runs here with the
+      # images, the runtime and the sidecar binary present, or fails the
+      # job with its `skipping:` line. Left out: the test that needs a
+      # host with no Docker.
+      - name: Agent tests, the live ones run
+        env:
+          WIRKEN_TEST_REQUIRE_RUNSC: "1"
+        run: |
+          set -o pipefail
+          export WIRKEN_SIDECAR_BINARY="$PWD/target/static/x86_64-unknown-linux-gnu/debug/wirken"
+          cargo test -p wirken-agent -- --nocapture \
+            --skip sandbox_egress_live \
+            --skip sandbox_refuses_host_fallback_when_unavailable \
+            2>&1 | tee "$RUNNER_TEMP/gvisor.log"
+          grep -q 'a_gvisor_exec_records_gvisor \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'a_gvisor_exec_runs_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'whoami_names_the_sandbox_user_in_its_container \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
+          # The egress tests count the daemon's networks, so they run
+          # one at a time, where a `skipping:` line follows its test's
+          # name on the same line.
+          cargo test -p wirken-agent --lib sandbox_egress_live -- --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/gvisor-egress.log"
+          grep -q 'test result: ok. 13 passed' "$RUNNER_TEMP/gvisor-egress.log"
+          ! grep -q 'skipping:' "$RUNNER_TEMP/gvisor-egress.log"
       # The whole suite, so each live test runs here with the image, the
       # runtime and the sidecar binary present, or fails the job with
       # its `skipping:` line.
@@ -188,17 +199,20 @@ jobs:
           grep -q 'a_gvisor_server_starts_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_injected_server_holds_a_placeholder_and_its_request_carries_the_credential \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor-mcp.log"
-      # The CLI's tests that start a container on debian:bookworm-slim.
+      # The CLI's tests that start a container.
       - name: CLI tests that start a container
         run: |
           set -o pipefail
           cargo test -p wirken-cli --bin wirken the_default_sandbox_image_is_reported_without_git_or_cargo \
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cli-live.log"
           cargo test -p wirken-cli --test lyrik_cited_commands --test lyrik_exec_envelope \
-            --test run_stops_on_a_signal -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
+            --test lyrik_evidence_states --test run_stops_on_a_signal \
+            -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
           grep -q 'the_default_sandbox_image_is_reported_without_git_or_cargo \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_cited_command_with_no_exec_row_is_marked_not_executed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'a_signed_off_walk_runs_exec_inside_the_envelope_without_asking \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_harness_that_runs_the_cited_function_is_observed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_harness_that_only_parses_the_source_is_static_confirmed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           grep -q 'sigkill_of_the_gateway_stops_the_proxy_and_removes_its_containers \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/cli-live.log"
 
