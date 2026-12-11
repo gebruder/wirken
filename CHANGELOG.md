@@ -12,6 +12,10 @@ tagged.
 
 ### Operator notes
 
+- Skill frontmatter no longer takes a quoted scalar for a boolean field:
+  `disable-model-invocation: "true"` refuses the skill, where it loaded as
+  `true`. Write `true` or `false` unquoted, and re-sign a signed skill
+  (`a_quoted_boolean_does_not_load_as_a_bool`).
 - A provider's price list holds only at its own API. Privatemode, saved as
   `openai` with its proxy's URL, runs again under a budget with a USD
   ceiling: since 3.6.6 a block budget refused its calls. Its calls pass

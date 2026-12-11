@@ -5,8 +5,9 @@
 ///
 /// Booleans are `true` and `false` only: a YAML 1.1 `yes`, `no`, `on`
 /// or `off` stays a string, so it fails a bool field rather than
-/// loading as one. A duplicate mapping key is an error, so a second
-/// `allow:` in a permissions block cannot replace the first.
+/// loading as one, and so does a quoted `"true"`. A duplicate mapping
+/// key is an error, so a second `allow:` in a permissions block cannot
+/// replace the first.
 pub fn from_str<'de, T: serde::Deserialize<'de>>(s: &'de str) -> Result<T, serde_saphyr::Error> {
     serde_saphyr::from_str_with_options(
         s,
@@ -26,6 +27,17 @@ mod tests {
     #[test]
     fn a_yaml_1_1_boolean_does_not_load_as_a_bool() {
         for word in ["yes", "no", "on", "off", "Yes", "NO"] {
+            let yaml = format!("name: x\ndisable-model-invocation: {word}\n");
+            assert!(
+                from_str::<SkillFrontmatter>(&yaml).is_err(),
+                "`{word}` loaded as a bool"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_boolean_does_not_load_as_a_bool() {
+        for word in ["\"true\"", "'false'"] {
             let yaml = format!("name: x\ndisable-model-invocation: {word}\n");
             assert!(
                 from_str::<SkillFrontmatter>(&yaml).is_err(),
