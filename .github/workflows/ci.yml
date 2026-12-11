@@ -148,11 +148,21 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-gvisor-${{ hashFiles('**/Cargo.lock') }}
-      - name: Sandbox tests that run under runsc
+      # The agent's suite, so each of its live tests runs here with the
+      # image and the runtime present, or fails the job with its
+      # `skipping:` line. Left out: the egress tests, which need
+      # curlimages/curl; the `whoami` test, which needs node:22-slim and
+      # golang:1.26-alpine; and the test that needs a host with no Docker.
+      - name: Agent tests, the live ones run
         env:
           WIRKEN_TEST_REQUIRE_RUNSC: "1"
         run: |
-          cargo test -p wirken-agent gvisor -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gvisor.log"
+          set -o pipefail
+          cargo test -p wirken-agent -- --nocapture \
+            --skip sandbox_egress_live \
+            --skip whoami_names_the_sandbox_user_in_its_container \
+            --skip sandbox_refuses_host_fallback_when_unavailable \
+            2>&1 | tee "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_records_gvisor \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_runs_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
@@ -178,6 +188,19 @@ jobs:
           grep -q 'a_gvisor_server_starts_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_injected_server_holds_a_placeholder_and_its_request_carries_the_credential \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor-mcp.log"
+      # The CLI's tests that start a container on debian:bookworm-slim.
+      - name: CLI tests that start a container
+        run: |
+          set -o pipefail
+          cargo test -p wirken-cli --bin wirken the_default_sandbox_image_is_reported_without_git_or_cargo \
+            -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cli-live.log"
+          cargo test -p wirken-cli --test lyrik_cited_commands --test lyrik_exec_envelope \
+            --test run_stops_on_a_signal -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/cli-live.log"
+          grep -q 'the_default_sandbox_image_is_reported_without_git_or_cargo \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_cited_command_with_no_exec_row_is_marked_not_executed \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'a_signed_off_walk_runs_exec_inside_the_envelope_without_asking \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          grep -q 'sigkill_of_the_gateway_stops_the_proxy_and_removes_its_containers \.\.\. ok' "$RUNNER_TEMP/cli-live.log"
+          ! grep -q '^skipping:' "$RUNNER_TEMP/cli-live.log"
 
   archive:
     name: Archive under Object Lock
