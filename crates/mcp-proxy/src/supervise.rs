@@ -825,18 +825,22 @@ mod tests {
     #[cfg_attr(miri, ignore = "talks to the container runtime; miri has no I/O")]
     #[tokio::test]
     async fn a_contained_server_that_exits_is_restarted_live() {
-        let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
-            return;
+        let docker = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                eprintln!("skipping: Docker is not available on this host");
+                return;
+            }
         };
-        if docker.ping().await.is_err()
-            || docker
-                .inspect_image(
-                    "debian:bookworm-slim",
-                    None::<bollard::query_parameters::InspectImageOptions>,
-                )
-                .await
-                .is_err()
+        if docker
+            .inspect_image(
+                "debian:bookworm-slim",
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_err()
         {
+            eprintln!("skipping: debian:bookworm-slim is not pulled on this host");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

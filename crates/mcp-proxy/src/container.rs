@@ -2010,16 +2010,27 @@ mod live_tests {
 
     const IMAGE: &str = "debian:bookworm-slim";
 
+    /// The daemon, where it answers and holds [`IMAGE`]; elsewhere
+    /// `None` with a `skipping:` line.
     async fn docker() -> Option<Docker> {
-        let docker = Docker::connect_with_local_defaults().ok()?;
-        docker.ping().await.ok()?;
-        docker
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                eprintln!("skipping: Docker is not available on this host");
+                return None;
+            }
+        };
+        if docker
             .inspect_image(
                 IMAGE,
                 None::<bollard::query_parameters::InspectImageOptions>,
             )
             .await
-            .ok()?;
+            .is_err()
+        {
+            eprintln!("skipping: {IMAGE} is not pulled on this host");
+            return None;
+        }
         Some(docker)
     }
 
@@ -2377,17 +2388,20 @@ read rest"#;
     /// `None` with a `skipping:` line. With [`REQUIRE_RUNSC_ENV`] set
     /// to `1`, a host that cannot run the test fails it.
     async fn gvisor_docker() -> Option<Docker> {
-        let missing = match docker().await {
-            None => "Docker is not available or debian:bookworm-slim is not pulled on this host",
-            Some(docker) => match RuntimeFacts::probe(&docker).await {
-                Ok(facts) if facts.runsc => return Some(docker),
-                _ => "runsc is not registered as a Docker runtime on this host",
-            },
+        let required = std::env::var(REQUIRE_RUNSC_ENV).as_deref() == Ok("1");
+        let Some(docker) = docker().await else {
+            assert!(
+                !required,
+                "{REQUIRE_RUNSC_ENV}=1 and Docker is not available or {IMAGE} is not pulled"
+            );
+            return None;
         };
-        assert!(
-            std::env::var(REQUIRE_RUNSC_ENV).as_deref() != Ok("1"),
-            "{REQUIRE_RUNSC_ENV}=1 and {missing}"
-        );
+        match RuntimeFacts::probe(&docker).await {
+            Ok(facts) if facts.runsc => return Some(docker),
+            _ => {}
+        }
+        let missing = "runsc is not registered as a Docker runtime on this host";
+        assert!(!required, "{REQUIRE_RUNSC_ENV}=1 and {missing}");
         eprintln!("skipping: {missing}");
         None
     }

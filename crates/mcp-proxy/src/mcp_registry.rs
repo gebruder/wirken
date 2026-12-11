@@ -1834,15 +1834,24 @@ mod start_tests {
 
     #[cfg(unix)]
     async fn docker_with(image: &str) -> Option<bollard::Docker> {
-        let docker = bollard::Docker::connect_with_local_defaults().ok()?;
-        docker.ping().await.ok()?;
-        docker
+        let docker = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                eprintln!("skipping: Docker is not available on this host");
+                return None;
+            }
+        };
+        if docker
             .inspect_image(
                 image,
                 None::<bollard::query_parameters::InspectImageOptions>,
             )
             .await
-            .ok()?;
+            .is_err()
+        {
+            eprintln!("skipping: {image} is not pulled on this host");
+            return None;
+        }
         Some(docker)
     }
 
