@@ -26,7 +26,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-platform-verifier = ">=0.6.0, <0.8.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 toml = "1.1"
 tracing = { workspace = true }
 thiserror = { workspace = true }
