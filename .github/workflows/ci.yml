@@ -171,21 +171,15 @@ jobs:
           set -o pipefail
           export WIRKEN_SIDECAR_BINARY="$PWD/target/static/x86_64-unknown-linux-gnu/debug/wirken"
           cargo test -p wirken-agent -- --nocapture \
-            --skip sandbox_egress_live \
             --skip sandbox_refuses_host_fallback_when_unavailable \
             2>&1 | tee "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_records_gvisor \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_runs_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'a_gvisor_exec_makes_a_user_namespace_and_mounts_in_it \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           grep -q 'whoami_names_the_sandbox_user_in_its_container \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'allowed_domain_connects_end_to_end \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
+          grep -q 'teardown_leaves_no_orphans \.\.\. ok' "$RUNNER_TEMP/gvisor.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor.log"
-          # The egress tests count the daemon's networks, so they run
-          # one at a time, where a `skipping:` line follows its test's
-          # name on the same line.
-          cargo test -p wirken-agent --lib sandbox_egress_live -- --nocapture --test-threads=1 \
-            2>&1 | tee "$RUNNER_TEMP/gvisor-egress.log"
-          grep -q 'test result: ok. 13 passed' "$RUNNER_TEMP/gvisor-egress.log"
-          ! grep -q 'skipping:' "$RUNNER_TEMP/gvisor-egress.log"
       # The whole suite, so each live test runs here with the image, the
       # runtime and the sidecar binary present, or fails the job with
       # its `skipping:` line.

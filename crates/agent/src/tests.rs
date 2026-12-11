@@ -14361,7 +14361,7 @@ mod obo_identity {
 
 #[cfg(test)]
 mod sandbox_egress_live {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
 
     use tempfile::TempDir;
@@ -14381,6 +14381,10 @@ mod sandbox_egress_live {
 
     struct Harness {
         sandbox: DockerSandbox,
+        /// This harness's own [`SandboxConfig::instance`]: the label on
+        /// every network and container its sandbox creates, and on no
+        /// other test's.
+        instance: String,
         ctx: SandboxEgressContext,
         log: Arc<dyn SessionLog>,
         handle: wirken_audit::SessionHandle<wirken_audit::OwnSession>,
@@ -14411,10 +14415,17 @@ mod sandbox_egress_live {
             );
             return None;
         }
+        static HARNESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let instance = format!(
+            "egress-live-{}-{}",
+            std::process::id(),
+            HARNESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let sandbox = match DockerSandbox::new(SandboxConfig {
             mode: SandboxMode::ExecOnly,
             image: image.to_string(),
             sidecar_binary: Some(sidecar),
+            instance: instance.clone(),
             ..Default::default()
         }) {
             Ok(s) => s,
@@ -14440,6 +14451,7 @@ mod sandbox_egress_live {
         };
         Some(Harness {
             sandbox,
+            instance,
             ctx,
             log,
             handle,
@@ -14694,21 +14706,31 @@ mod sandbox_egress_live {
         }
     }
 
-    /// Count leftover egress objects, so teardown can be asserted.
-    async fn egress_leftovers() -> (Vec<String>, Vec<String>) {
+    /// The names of the egress networks and the sidecars that carry
+    /// `instance`'s label: one harness's own, whatever other tests have
+    /// on the daemon beside them.
+    async fn own_egress(instance: &str) -> (BTreeSet<String>, BTreeSet<String>) {
         use bollard::Docker;
         let d = Docker::connect_with_local_defaults().unwrap();
+        let label = || {
+            HashMap::from([(
+                "label".to_string(),
+                vec![format!("{}={instance}", crate::sandbox::LABEL_INSTANCE)],
+            )])
+        };
         let nets = d
-            .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
+            .list_networks(Some(bollard::query_parameters::ListNetworksOptions {
+                filters: Some(label()),
+            }))
             .await
             .unwrap_or_default()
             .into_iter()
             .filter_map(|n| n.name)
-            .filter(|n| n.starts_with("wirken-egress"))
             .collect();
-        let cs = d
+        let sidecars = d
             .list_containers(Some(bollard::query_parameters::ListContainersOptions {
                 all: true,
+                filters: Some(label()),
                 ..Default::default()
             }))
             .await
@@ -14718,7 +14740,28 @@ mod sandbox_egress_live {
             .flatten()
             .filter(|n| n.contains("wirken-egress-sidecar"))
             .collect();
-        (nets, cs)
+        (nets, sidecars)
+    }
+
+    /// Run `command` on `h`, and return with its result the networks
+    /// and sidecars of `h`'s own seen on the daemon while it ran.
+    async fn exec_watched(
+        h: &Harness,
+        command: &str,
+    ) -> (crate::tool::ToolResult, BTreeSet<String>, BTreeSet<String>) {
+        let exec = h.sandbox.exec(command, h.tmp.path(), Some(&h.ctx));
+        tokio::pin!(exec);
+        let (mut nets, mut sidecars) = (BTreeSet::new(), BTreeSet::new());
+        let result = loop {
+            tokio::select! {
+                result = &mut exec => break result.expect("exec"),
+                (n, s) = own_egress(&h.instance) => {
+                    nets.extend(n);
+                    sidecars.extend(s);
+                }
+            }
+        };
+        (result, nets, sidecars)
     }
 
     /// The positive half: an allowed domain resolves
@@ -14986,27 +15029,19 @@ mod sandbox_egress_live {
         let Some(h) = harness(SandboxEgressPolicy::denied(), CURL_IMAGE).await else {
             return;
         };
-        let (nets_before, cs_before) = egress_leftovers().await;
-        let r = h
-            .sandbox
-            .exec("echo ran=1; echo hello", h.tmp.path(), Some(&h.ctx))
-            .await
-            .expect("exec");
+        let (r, nets, sidecars) = exec_watched(&h, "echo ran=1; sleep 1; echo hello").await;
         assert!(
             r.output.contains("hello"),
             "exec must still run: {}",
             r.output
         );
-        let (nets_after, cs_after) = egress_leftovers().await;
-        assert_eq!(
-            nets_before.len(),
-            nets_after.len(),
-            "tier none must not create an egress network"
+        assert!(
+            nets.is_empty(),
+            "tier none must not create an egress network: {nets:?}"
         );
-        assert_eq!(
-            cs_before.len(),
-            cs_after.len(),
-            "tier none must not create a sidecar"
+        assert!(
+            sidecars.is_empty(),
+            "tier none must not create a sidecar: {sidecars:?}"
         );
     }
 
@@ -15042,27 +15077,24 @@ mod sandbox_egress_live {
         let Some(h) = harness(allowlist(&["example.com"]), CURL_IMAGE).await else {
             return;
         };
-        let (nets_before, cs_before) = egress_leftovers().await;
-        let _ = h
-            .sandbox
-            .exec("echo ran=1; echo done", h.tmp.path(), Some(&h.ctx))
-            .await
-            .expect("exec");
-        let (nets_after, cs_after) = egress_leftovers().await;
-        assert_eq!(
-            nets_before, nets_after,
-            "both egress networks must be removed on exit"
+        let (_, nets, sidecars) = exec_watched(&h, "echo ran=1; sleep 1; echo done").await;
+        // What there is to remove was there while the command ran.
+        assert_eq!(nets.len(), 2, "{nets:?}");
+        assert_eq!(sidecars.len(), 1, "{sidecars:?}");
+        let (nets_after, sidecars_after) = own_egress(&h.instance).await;
+        assert!(
+            nets_after.is_empty(),
+            "both egress networks must be removed on exit: {nets_after:?}"
         );
-        assert_eq!(
-            cs_before, cs_after,
-            "the sidecar container must be removed on exit"
+        assert!(
+            sidecars_after.is_empty(),
+            "the sidecar container must be removed on exit: {sidecars_after:?}"
         );
-        let stray: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with("wirken-egress-"))
+        // The socket directory takes the internal network's name.
+        let stray: Vec<_> = nets
+            .iter()
+            .map(|name| std::env::temp_dir().join(name))
+            .filter(|dir| dir.exists())
             .collect();
         assert!(stray.is_empty(), "socket dirs left behind: {stray:?}");
     }
