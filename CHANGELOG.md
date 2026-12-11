@@ -69,6 +69,16 @@ tagged.
   `a_priced_provider_runs_counted_or_not_at_all_under_a_usd_ceiling`,
   `a_key_run_is_refused_when_its_cost_ceiling_could_not_count_it`).
 
+### Fixed
+
+- `exec` in a container writes the workspace where the operator's uid is not
+  1000. The command runs as the operator's uid and gid in place of a fixed
+  `1000:1000`, and as `1000:1000` for an operator who is root, so it is never
+  root in the container. What it can write is unchanged: the workspace and
+  `/tmp` ([sandbox-properties.md](docs/sandbox-properties.md);
+  `exec_writes_a_workspace_owned_by_a_uid_other_than_1000`,
+  `the_sandbox_user_is_the_operator_and_never_root`).
+
 ## [3.6.6] - 2026-12-02
 
 ### Operator notes

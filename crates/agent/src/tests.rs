@@ -6071,10 +6071,11 @@ async fn an_exec_returns_both_streams_with_no_daemon_log() {
     assert!(long.output.ends_with("... (truncated)"));
 }
 
-/// The sandbox's uid has a name in its container. On the default image,
-/// which names nothing at 1000, `whoami` and `id` answer `wirken`; an
-/// image that names its own user at 1000 keeps that name. The uid is
-/// still 1000 and the root still read-only.
+/// The sandbox's uid has a name in its container. Run as 1000, where
+/// the images differ: on the default image, which names nothing there,
+/// `whoami` and `id` answer `wirken`; an image that names its own user
+/// at 1000 keeps that name. The uid is still 1000 and the root still
+/// read-only.
 #[tokio::test]
 async fn whoami_names_the_sandbox_user_in_its_container() {
     use crate::sandbox::{DockerSandbox, SandboxConfig, SandboxMode, detect_image, detect_runtime};
@@ -6085,6 +6086,13 @@ async fn whoami_names_the_sandbox_user_in_its_container() {
     }
     let script = "whoami; id -un; id -gn; id -u; id -g; touch /etc/x 2>/dev/null || echo read-only";
     let tmp = TempDir::new().unwrap();
+    // The workspace is this process's, and 1000 need not be: let it in.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        tmp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     for (image, name) in [
         ("debian:bookworm-slim", "wirken"),
         ("node:22-slim", "node"),
@@ -6100,6 +6108,7 @@ async fn whoami_names_the_sandbox_user_in_its_container() {
             ..Default::default()
         })
         .expect("sandbox");
+        sandbox.run_as(1000, 1000);
         for _ in 0..2 {
             let r = sandbox.exec(script, tmp.path(), None).await.expect("exec");
             assert!(r.success, "{image}: {}", r.output);
@@ -6245,15 +6254,6 @@ async fn a_scoped_exec_cannot_write_the_workspace_or_see_a_masked_directory() {
     std::fs::create_dir_all(tmp.path().join("staging/other")).unwrap();
     std::fs::write(tmp.path().join("staging/other/secret.json"), "{}").unwrap();
     std::fs::write(tmp.path().join("a.c"), "int x;\n").unwrap();
-    // The container runs as another user, as a walk's does.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in ["", "staging", "staging/own", "staging/other"] {
-            std::fs::set_permissions(tmp.path().join(dir), std::fs::Permissions::from_mode(0o777))
-                .unwrap();
-        }
-    }
     let sandbox = DockerSandbox::new(SandboxConfig {
         mode: SandboxMode::ExecOnly,
         workspace_scope: Some(WorkspaceScope {
@@ -6638,6 +6638,89 @@ async fn sandbox_blocks_write_to_rootfs_but_allows_workspace_and_tmp() {
     assert!(
         r.output.contains("tmp_ok=1"),
         "write to /tmp tmpfs must succeed, got: {}",
+        r.output
+    );
+}
+
+/// A directory handed to another uid and gid by a container that runs
+/// as root, which is how a test gets one without being root itself.
+/// Handed back when dropped, so the directory above it can be removed.
+#[cfg(unix)]
+struct OwnedByAnother(std::path::PathBuf);
+
+#[cfg(unix)]
+impl OwnedByAnother {
+    fn chown(dir: &std::path::Path, owner: &str) -> bool {
+        std::process::Command::new("docker")
+            .args(["run", "--rm", "--network", "none", "-v"])
+            .arg(format!("{}:/d", dir.display()))
+            .args(["debian:bookworm-slim", "chown", "-R", owner, "/d"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn new(dir: &std::path::Path, uid: u32, gid: u32) -> Option<Self> {
+        Self::chown(dir, &format!("{uid}:{gid}")).then(|| Self(dir.to_path_buf()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedByAnother {
+    fn drop(&mut self) {
+        let (uid, gid) = wirken_sandbox::operator_ids();
+        Self::chown(&self.0, &format!("{uid}:{gid}"));
+    }
+}
+
+/// `exec` writes its workspace and `/tmp`, and nothing else, at a uid
+/// that is not 1000: the workspace here belongs to 4242 alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_writes_a_workspace_owned_by_a_uid_other_than_1000() {
+    use crate::sandbox::{DockerSandbox, SandboxConfig, SandboxMode, detect_image, detect_runtime};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if detect_runtime().await.is_none() {
+        eprintln!("skipping: Docker is not available on this host");
+        return;
+    }
+    if !detect_image("debian:bookworm-slim").await {
+        eprintln!("skipping: debian:bookworm-slim is not pulled on this host");
+        return;
+    }
+    const OTHER: u32 = 4242;
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(_owned) = OwnedByAnother::new(&workspace, OTHER, OTHER) else {
+        eprintln!("skipping: no docker command to hand the workspace to another uid");
+        return;
+    };
+    assert_eq!(std::fs::metadata(&workspace).unwrap().uid(), OTHER);
+
+    let sandbox = DockerSandbox::new(SandboxConfig {
+        mode: SandboxMode::ExecOnly,
+        ..Default::default()
+    })
+    .expect("sandbox");
+    sandbox.run_as(OTHER, OTHER);
+    let r = sandbox
+        .exec(
+            "set +e; id -u; id -g; whoami; \
+             echo hi > /workspace/ok.txt && echo ws_ok=1 || echo ws_ok=0; \
+             echo hi > /tmp/ok.txt && echo tmp_ok=1 || echo tmp_ok=0; \
+             touch /etc/x 2>/dev/null && echo root_ok=1 || echo root_ok=0",
+            &workspace,
+            None,
+        )
+        .await
+        .expect("exec");
+    assert_eq!(
+        r.output, "4242\n4242\nwirken\nws_ok=1\ntmp_ok=1\nroot_ok=0\n",
+        "{}",
         r.output
     );
 }
@@ -16938,12 +17021,6 @@ mod exec_children_die_with_the_call {
         })
         .expect("sandbox");
         let tmp = TempDir::new().unwrap();
-        // The container runs as 1000:1000; let it write the beats.
-        std::fs::set_permissions(
-            tmp.path(),
-            std::os::unix::fs::PermissionsExt::from_mode(0o777),
-        )
-        .unwrap();
         let result = sandbox
             .exec(&command(ALL), tmp.path(), None)
             .await

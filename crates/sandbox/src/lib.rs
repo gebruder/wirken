@@ -454,16 +454,22 @@ pub fn operator_user(rootless: bool) -> String {
     if rootless {
         return "0:0".to_string();
     }
+    let (uid, gid) = operator_ids();
+    format!("{uid}:{gid}")
+}
+
+/// The operator's effective uid and gid, and 1000 for each where the
+/// platform has neither.
+pub fn operator_ids() -> (u32, u32) {
     #[cfg(unix)]
     {
         // SAFETY: `geteuid` and `getegid` are always-safe FFI;
         // documented as never failing.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        format!("{uid}:{gid}")
+        unsafe { (libc::geteuid(), libc::getegid()) }
     }
     #[cfg(not(unix))]
     {
-        "1000:1000".to_string()
+        (1000, 1000)
     }
 }
 

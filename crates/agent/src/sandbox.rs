@@ -26,7 +26,7 @@ use wirken_sandbox::egress_net::{EgressRoute, SidecarSpec};
 
 use crate::error::AgentError;
 use crate::sandbox_egress::SandboxEgressContext;
-use crate::sandbox_identity::SANDBOX_ID;
+use crate::sandbox_identity::SandboxUser;
 use crate::tool::ToolResult;
 
 const DEFAULT_IMAGE: &str = "debian:bookworm-slim";
@@ -607,6 +607,9 @@ pub struct DockerSandbox {
     identity: tokio::sync::Mutex<IdentityFiles>,
     #[cfg(test)]
     create_pause: Mutex<Option<CreatePause>>,
+    /// A user a test runs `exec` as in place of the operator.
+    #[cfg(test)]
+    run_as: Mutex<Option<SandboxUser>>,
 }
 
 /// Where a test holds a create: before the request is sent, or after
@@ -660,7 +663,25 @@ impl DockerSandbox {
             identity: tokio::sync::Mutex::new(IdentityFiles::default()),
             #[cfg(test)]
             create_pause: Mutex::new(None),
+            #[cfg(test)]
+            run_as: Mutex::new(None),
         })
+    }
+
+    /// The user `exec` runs as: the operator, and never root.
+    fn user(&self) -> SandboxUser {
+        #[cfg(test)]
+        if let Some(user) = *self.run_as.lock().unwrap_or_else(PoisonError::into_inner) {
+            return user;
+        }
+        SandboxUser::of_operator()
+    }
+
+    /// Run `exec` as `uid:gid`, as it runs for an operator with those.
+    #[cfg(test)]
+    pub(crate) fn run_as(&self, uid: u32, gid: u32) {
+        *self.run_as.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(SandboxUser::for_ids(uid, gid));
     }
 
     /// Create a container so that a cancel at any point in the create
@@ -738,7 +759,8 @@ impl DockerSandbox {
         match self.try_identity_binds().await {
             Ok(binds) => binds,
             Err(e) => {
-                tracing::warn!("exec sandbox: uid {SANDBOX_ID} is left without a name: {e}");
+                let uid = self.user().uid;
+                tracing::warn!("exec sandbox: uid {uid} is left without a name: {e}");
                 Vec::new()
             }
         }
@@ -755,14 +777,23 @@ impl DockerSandbox {
             .await
             .map_err(|e| format!("inspect {}: {e}", self.config.image))?;
         let id = image.id.ok_or("the image has no id")?;
+        let user = self.user();
         let mut cache = self.identity.lock().await;
         if let Some(binds) = cache.binds.get(&id) {
             return Ok(binds.clone());
         }
         let [passwd, group] = self.read_image_files(["/etc/passwd", "/etc/group"]).await?;
         let files = [
-            ("passwd", passwd.as_deref().and_then(with_sandbox_user)),
-            ("group", group.as_deref().and_then(with_sandbox_group)),
+            (
+                "passwd",
+                passwd.as_deref().and_then(|p| with_sandbox_user(p, user)),
+            ),
+            (
+                "group",
+                group
+                    .as_deref()
+                    .and_then(|g| with_sandbox_group(g, user.gid)),
+            ),
         ];
         let mut binds = Vec::new();
         for (name, content) in files {
@@ -783,7 +814,8 @@ impl DockerSandbox {
             let short: String = id.trim_start_matches("sha256:").chars().take(12).collect();
             let path = dir.join(format!("{short}-{name}"));
             std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
-            // Read by the container's uid, which is not this process's.
+            // Read by the container's user, which need not be this
+            // process's: an operator who is root runs it as another.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1040,7 +1072,10 @@ impl DockerSandbox {
             entrypoint,
             cmd: Some(cmd),
             working_dir: Some("/workspace".into()),
-            user: Some(format!("{SANDBOX_ID}:{SANDBOX_ID}")),
+            user: Some({
+                let user = self.user();
+                format!("{}:{}", user.uid, user.gid)
+            }),
             env,
             host_config: Some({
                 let mut host = build_host_config(&self.config, &workspace_str, decision);

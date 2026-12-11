@@ -231,7 +231,7 @@ The sandbox's only reachable peer is the sidecar, and the sidecar is the only th
 ```mermaid
 graph LR
     subgraph internal["per-exec internal network (exactly two members, no route off the host)"]
-        Sandbox["exec sandbox<br/>uid 1000, no resolver"]
+        Sandbox["exec sandbox<br/>operator's uid, no resolver"]
         Sidecar["egress sidecar<br/>holds no policy"]
     end
 
