@@ -2784,18 +2784,19 @@ mod tests {
             group_through_the_listener((*model).clone()).await,
             Some(NamedGroup::X25519MLKEM768)
         );
-        assert_eq!(
-            group_through_the_listener(rustls::crypto::ring::default_provider()).await,
-            Some(NamedGroup::X25519)
-        );
-        for classical in [
+        let classical = [
             NamedGroup::X25519,
             NamedGroup::secp256r1,
             NamedGroup::secp384r1,
-        ] {
+        ];
+        assert_eq!(
+            group_through_the_listener(limited_to(&model, &classical)).await,
+            Some(NamedGroup::X25519)
+        );
+        for group in classical {
             assert_eq!(
-                group_through_the_listener(limited_to(&model, &[classical])).await,
-                Some(classical)
+                group_through_the_listener(limited_to(&model, &[group])).await,
+                Some(group)
             );
         }
     }
@@ -2805,7 +2806,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_offering_the_hybrid_is_served() {
         use rustls::pki_types::pem::PemObject as _;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::commands::process_tls::default_provider(false).install_default();
         let (upstream, got) = provider(json_reply("{\"ok\":true}")).await;
         let rig = rig(vec![("local", "custom", upstream, None)]).await;
         let (_, value) = rig.issue("laptop", &["local"]);
@@ -2835,59 +2836,13 @@ mod tests {
         assert_eq!(got.lock().unwrap().len(), 1);
     }
 
-    /// Building the model-traffic clients and the listener's acceptor
-    /// installs nothing: the process default is still the ring
-    /// provider, and a client built on it offers no hybrid.
-    #[tokio::test]
-    async fn the_process_default_provider_stays_ring() {
-        use crate::commands::model_tls_test_server::Server;
-        use rustls::NamedGroup;
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let server = Server::start(
-            (*wirken_agent::model_tls::provider()).clone(),
-            &[b"http/1.1"],
-            "{}",
-        );
-        let dir = tempfile::tempdir().unwrap();
-        tls_acceptor(&certificate(dir.path(), "listener")).unwrap();
-        wirken_agent::llm::LlmClient::new(wirken_agent::llm::LlmConfig::custom(
-            &server.url("/v1"),
-            "m",
-        ))
-        .unwrap();
-        wirken_agent::model_tls::client_builder()
-            .unwrap()
-            .build()
-            .unwrap();
-
-        let default = rustls::crypto::CryptoProvider::get_default().expect("installed above");
-        let groups: Vec<NamedGroup> = default.kx_groups.iter().map(|g| g.name()).collect();
-        assert_eq!(
-            groups,
-            [
-                NamedGroup::X25519,
-                NamedGroup::secp256r1,
-                NamedGroup::secp384r1
-            ]
-        );
-
-        let on_the_default = reqwest::Client::builder()
-            .tls_certs_only([reqwest::Certificate::from_der(&server.root).unwrap()])
-            .build()
-            .unwrap();
-        let response = on_the_default.get(server.url("/")).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(server.only().group, Some(NamedGroup::X25519));
-    }
-
     /// With a certificate configured the listener speaks TLS and only
     /// TLS: a client that trusts the certificate gets its call
     /// forwarded, one that does not trust it sends nothing, and a
     /// plain-HTTP request to the same port gets no answer.
     #[tokio::test]
     async fn a_listener_with_a_certificate_serves_tls_and_nothing_else() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::commands::process_tls::default_provider(false).install_default();
         let (upstream, got) = provider(json_reply("{\"ok\":true}")).await;
         let rig = rig(vec![("local", "custom", upstream, None)]).await;
         let (token, value) = rig.issue("laptop", &["local"]);

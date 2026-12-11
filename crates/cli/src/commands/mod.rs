@@ -48,6 +48,7 @@ pub mod permission;
 pub mod persona;
 pub mod plan_sign_in;
 pub mod preset;
+pub mod process_tls;
 pub mod provider_pick;
 pub mod proxy;
 pub mod proxy_archive;

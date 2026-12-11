@@ -2149,17 +2149,22 @@ fn exit_quietly_on_closed_output() {
     }));
 }
 
+/// Whether this process is a channel adapter's, which keeps its own
+/// default TLS provider ([`commands::process_tls`]).
+fn runs_an_adapter(cli: &Cli) -> bool {
+    matches!(cli.command, Commands::Adapter { .. })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("failed to install rustls crypto provider");
     // Every session this process opens names the build on its opening
     // chain head.
     wirken_audit::set_build_identity(build_info::audit_identity());
 
     exit_quietly_on_closed_output();
     let cli = Cli::parse();
+    // Before anything opens a connection.
+    commands::process_tls::install(runs_an_adapter(&cli));
 
     // The default filter applies to every crate whose name starts
     // with `wirken` (the EnvFilter target-match is a prefix, so
@@ -3079,6 +3084,25 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("clap parse failed")
+    }
+
+    /// Only `wirken adapter <channel>` runs an adapter, and so only it
+    /// keeps the adapter's default TLS provider.
+    #[test]
+    fn only_the_adapter_command_runs_an_adapter() {
+        for channel in ["slack", "matrix", "discord"] {
+            let cli = Cli::try_parse_from(["wirken", "adapter", channel]).unwrap();
+            assert!(runs_an_adapter(&cli), "{channel}");
+        }
+        for other in [
+            vec!["wirken", "run"],
+            vec!["wirken", "status"],
+            vec!["wirken", "mcp-proxy"],
+            vec!["wirken", "doctor"],
+        ] {
+            let cli = Cli::try_parse_from(other.clone()).unwrap();
+            assert!(!runs_an_adapter(&cli), "{other:?}");
+        }
     }
 
     /// Bare `wirken` still prints help and fails: the chat is a

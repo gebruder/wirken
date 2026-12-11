@@ -1,0 +1,117 @@
+//! The rustls provider a `wirken` process installs as its default.
+//!
+//! Every connection that is not handed a provider of its own takes the
+//! process default: Tinfoil, SIEM forwarding, MCP servers over HTTP,
+//! the `http_request` tool, the proxy's identity provider fetches,
+//! organization config, the skill registry and Zirkel's feeds. For
+//! every command but `adapter` that default is the model-traffic
+//! provider, [`wirken_agent::model_tls::provider`]: aws-lc-rs, offering
+//! X25519MLKEM768 first.
+//!
+//! A channel adapter runs as its own process, `wirken adapter
+//! <channel>`, and keeps the ring provider and its classical groups.
+//! Moving one is a change of TLS stack under that adapter, held until
+//! the adapter has passed a live round-trip against its service.
+
+use rustls::crypto::CryptoProvider;
+
+/// The provider a process takes as its default: the model-traffic
+/// provider, or ring for an adapter process.
+pub fn default_provider(adapter: bool) -> CryptoProvider {
+    if adapter {
+        // Removal condition: the adapter this process runs has passed
+        // a live round-trip on the model-traffic provider.
+        #[allow(deprecated)]
+        return rustls::crypto::ring::default_provider();
+    }
+    (*wirken_agent::model_tls::provider()).clone()
+}
+
+/// Install [`default_provider`] for this process.
+pub fn install(adapter: bool) {
+    default_provider(adapter)
+        .install_default()
+        .expect("failed to install rustls crypto provider");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::model_tls_test_server::Server;
+    use rustls::NamedGroup;
+    use std::sync::Arc;
+
+    fn groups(provider: &CryptoProvider) -> Vec<NamedGroup> {
+        provider.kx_groups.iter().map(|g| g.name()).collect()
+    }
+
+    /// A server that takes the hybrid from a client that offers it.
+    fn hybrid_server() -> Server {
+        Server::start(
+            (*wirken_agent::model_tls::provider()).clone(),
+            &[b"http/1.1"],
+            "{}",
+        )
+    }
+
+    /// Every process but an adapter: the default offers the hybrid
+    /// first, and a client built with no provider of its own
+    /// negotiates it with a peer that has it.
+    #[tokio::test]
+    async fn the_process_default_offers_the_hybrid_first() {
+        let expected = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ];
+        assert_eq!(groups(&default_provider(false)), expected);
+        // Every test in this binary that installs a default installs
+        // this one, so whichever ran first, this is what is installed.
+        let _ = default_provider(false).install_default();
+        let installed = CryptoProvider::get_default().expect("installed above");
+        assert_eq!(groups(installed), expected);
+
+        let server = hybrid_server();
+        let on_the_default = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_der(&server.root).unwrap()])
+            .build()
+            .unwrap();
+        let response = on_the_default.get(server.url("/")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.only().group, Some(NamedGroup::X25519MLKEM768));
+    }
+
+    /// An adapter process: the default offers classical groups only,
+    /// and a client on it negotiates X25519 with a peer that has the
+    /// hybrid.
+    #[tokio::test]
+    async fn an_adapter_process_offers_classical_only() {
+        let adapter = default_provider(true);
+        assert_eq!(
+            groups(&adapter),
+            [
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+
+        let server = hybrid_server();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server.root.clone()).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(adapter))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(config)
+            .build()
+            .unwrap();
+        let response = client.get(server.url("/")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.only().group, Some(NamedGroup::X25519));
+    }
+}

@@ -173,10 +173,20 @@ async fn a_peer_with_a_nist_curve_only_is_reached_after_a_retry() {
     }
 }
 
-/// A peer on the ring provider, as a classical-only server is.
+/// A peer with every classical group and no hybrid, as a classical-only
+/// server is.
 #[tokio::test]
-async fn a_peer_on_another_provider_is_reached() {
-    let server = Server::start(rustls::crypto::ring::default_provider(), HTTP1, CHAT_REPLY);
+async fn a_classical_only_peer_is_reached() {
+    let classical = [
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+    let server = Server::start(
+        limited_to(&model_tls::provider(), &classical),
+        HTTP1,
+        CHAT_REPLY,
+    );
     assert_eq!(get(&server).await.unwrap().status(), 200);
     assert_eq!(server.only().group, Some(NamedGroup::X25519));
 }
