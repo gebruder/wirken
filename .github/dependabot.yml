@@ -78,6 +78,13 @@ updates:
       # commit that moves the process default off ring.
       - dependency-name: "rustls"
         versions: [">0.23.46"]
+      # rustls-platform-verifier is the certificate verifier under
+      # reqwest 0.13 as well as crates/agent/src/model_tls.rs, so a bump
+      # changes verification for the Google Chat, iMessage, Matrix, Teams
+      # and WhatsApp adapters. Remove this entry in the commit that moves
+      # it, once each of those adapters has passed a live round-trip.
+      - dependency-name: "rustls-platform-verifier"
+        versions: [">=0.7"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
