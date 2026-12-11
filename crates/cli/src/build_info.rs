@@ -41,6 +41,12 @@ pub fn status_text(now: wirken_time::Timestamp) -> String {
     )
 }
 
+/// How far ahead of this host's clock a commit may be and still count
+/// as just made: two hosts' clocks differ by seconds as a matter of
+/// course. A commit further ahead than this says the clock here is
+/// wrong.
+const CLOCK_TOLERANCE: wirken_time::SignedDuration = wirken_time::SignedDuration::from_mins(5);
+
 fn status_lines(
     version: &str,
     commit: &str,
@@ -52,12 +58,17 @@ fn status_lines(
 ) -> String {
     let age = match commit_time {
         Some(t) => {
-            let days = now.duration_since(t).as_hours() / 24;
-            let age = match days {
-                d if d < 0 => "in the future; check this host's clock".to_string(),
-                0 => "less than a day old".to_string(),
-                1 => "1 day old".to_string(),
-                d => format!("{d} days old"),
+            // The sign is read from the whole duration: in whole days,
+            // a commit up to a day ahead is day 0.
+            let elapsed = now.duration_since(t);
+            let age = if elapsed < -CLOCK_TOLERANCE {
+                "in the future; check this host's clock".to_string()
+            } else {
+                match elapsed.as_hours() / 24 {
+                    1 => "1 day old".to_string(),
+                    d if d > 1 => format!("{d} days old"),
+                    _ => "less than a day old".to_string(),
+                }
             };
             format!("{}, {age}", t.strftime("%Y-%m-%d"))
         }
@@ -193,6 +204,32 @@ mod tests {
         );
         let skew = status_lines("2.3.0", "a", "clean", "t", Some(now), t, "/b");
         assert!(skew.contains("in the future"), "{skew}");
+    }
+
+    /// A commit ahead of this host's clock by more than the tolerance
+    /// is in the future, however little more; one inside it is fresh.
+    #[test]
+    fn a_commit_ahead_of_the_clock_is_in_the_future_past_the_tolerance() {
+        let now = wirken_time::from_unix_secs(1_760_000_000).unwrap();
+        let ahead = |by: wirken_time::SignedDuration| {
+            status_lines("2.3.0", "a", "clean", "t", Some(now + by), now, "/b")
+        };
+        let second = wirken_time::SignedDuration::from_secs(1);
+        for inside in [second, CLOCK_TOLERANCE - second, CLOCK_TOLERANCE] {
+            let text = ahead(inside);
+            assert!(text.contains("less than a day old"), "{inside:?}: {text}");
+        }
+        for outside in [
+            CLOCK_TOLERANCE + second,
+            wirken_time::SignedDuration::from_hours(23),
+            wirken_time::SignedDuration::from_hours(12 * 24),
+        ] {
+            let text = ahead(outside);
+            assert!(
+                text.contains("in the future; check this host's clock"),
+                "{outside:?}: {text}"
+            );
+        }
     }
 
     #[test]

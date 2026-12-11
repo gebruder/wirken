@@ -74,6 +74,10 @@ tagged.
 
 ### Fixed
 
+- `wirken status` reports a commit more than five minutes ahead of this
+  host's clock as in the future. One less than a day ahead read as less than
+  a day old (`a_commit_ahead_of_the_clock_is_in_the_future_past_the_tolerance`).
+  Found by @Manoj7ar in #332.
 - `exec` in a container writes the workspace where the operator's uid is not
   1000. The command runs as the operator's uid and gid in place of a fixed
   `1000:1000`, and as `1000:1000` for an operator who is root, so it is never
