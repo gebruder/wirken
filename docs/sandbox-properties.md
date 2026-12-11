@@ -262,7 +262,7 @@ belongs to the egress sidecar container, not to the exec sandbox:
 | `binds` | `<workspace>:/workspace:rw` | `sandbox.rs:901` - only the agent workspace is mounted, RW. Where the image names no user or group at the sandbox's uid and gid, `/etc/passwd` and `/etc/group` are also bound read-only: the image's own files, read from a container that is never started, with a `wirken` entry added there (`sandbox_identity.rs`). |
 | `memory` | 512 MB by default | `MEMORY_LIMIT`, `crates/sandbox/src/lib.rs`; `memory_mb` in `sandbox.json` sets it. |
 | `pids_limit` | 256 by default | `PIDS_LIMIT`, `crates/sandbox/src/lib.rs`; fork-bomb cap; `pids_limit` in `sandbox.json` sets it. |
-| `user` | the operator's `uid:gid` | `sandbox.rs:1075` - the operator's own uid and gid, so the command writes the workspace the operator owns; 1000 in place of 0, so it is never root. `whoami` and `id` name it: the image's own user at that uid, else `wirken`. |
+| `user` | the operator's `uid:gid` | `sandbox.rs:1075` - the operator's own uid and gid, so the command writes the workspace the operator owns. When the operator is root the sandbox runs as `1000:1000`, so it is never root, and a workspace only root can write is not writable from the sandbox. `whoami` and `id` name it: the image's own user at that uid, else `wirken`. |
 | `auto_remove` | `false` | `lib.rs:162` - removed explicitly after log collection (`ExecResources`, `sandbox.rs:560`) so output is never lost to a teardown race. |
 | timeout | 300 s by default | Wall-clock cap; the container is killed and removed on timeout; `timeout_secs` in `sandbox.json` sets it. |
 
