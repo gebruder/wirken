@@ -165,12 +165,16 @@ jobs:
         run: |
           cargo build -p wirken-cli --bin wirken \
             --target x86_64-unknown-linux-gnu --target-dir target/static
-      - name: MCP server containers that start under runsc
+      # The whole suite, so each live test runs here with the image, the
+      # runtime and the sidecar binary present, or fails the job with
+      # its `skipping:` line.
+      - name: MCP proxy tests, the live ones run
         env:
           WIRKEN_TEST_REQUIRE_RUNSC: "1"
         run: |
+          set -o pipefail
           export WIRKEN_SIDECAR_BINARY="$PWD/target/static/x86_64-unknown-linux-gnu/debug/wirken"
-          cargo test -p wirken-mcp-proxy gvisor -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gvisor-mcp.log"
+          cargo test -p wirken-mcp-proxy -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_server_starts_on_the_runsc_kernel \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           grep -q 'a_gvisor_injected_server_holds_a_placeholder_and_its_request_carries_the_credential \.\.\. ok' "$RUNNER_TEMP/gvisor-mcp.log"
           ! grep -q '^skipping:' "$RUNNER_TEMP/gvisor-mcp.log"
