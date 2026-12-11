@@ -6091,7 +6091,7 @@ async fn whoami_names_the_sandbox_user_in_its_container() {
         ("golang:1.26-alpine", "wirken"),
     ] {
         if !detect_image(image).await {
-            eprintln!("skipping {image}: not pulled on this host");
+            eprintln!("skipping: {image} is not pulled on this host");
             continue;
         }
         let sandbox = DockerSandbox::new(SandboxConfig {

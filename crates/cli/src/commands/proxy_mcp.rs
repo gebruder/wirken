@@ -2047,6 +2047,7 @@ mod tests {
                 Instant::now().checked_sub(SESSION_LIFETIME + Duration::from_secs(1))
             else {
                 // A host up for less than a day cannot go back that far.
+                eprintln!("skipping: this host has been up for less than a session's lifetime");
                 return;
             };
             sessions.insert(

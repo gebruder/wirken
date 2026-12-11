@@ -227,6 +227,11 @@ fn sigkill_of_the_gateway_stops_the_proxy_and_removes_its_containers() {
     )
     .unwrap();
     let contained = docker_has_stub_image();
+    if !contained {
+        eprintln!(
+            "skipping: Docker or {STUB_IMAGE} is not available on this host; only the proxy is checked"
+        );
+    }
     if contained {
         let config = serde_json::json!({
             "servers": {
