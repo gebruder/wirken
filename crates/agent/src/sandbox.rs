@@ -748,7 +748,10 @@ impl DockerSandbox {
         use crate::sandbox_identity::{with_sandbox_group, with_sandbox_user};
         let image = self
             .client
-            .inspect_image(&self.config.image)
+            .inspect_image(
+                &self.config.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
             .await
             .map_err(|e| format!("inspect {}: {e}", self.config.image))?;
         let id = image.id.ok_or("the image has no id")?;
@@ -1615,7 +1618,13 @@ pub async fn detect_image(image: &str) -> bool {
     let Ok(docker) = Docker::connect_with_local_defaults() else {
         return false;
     };
-    docker.inspect_image(image).await.is_ok()
+    docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+        .is_ok()
 }
 
 /// Detect if gVisor (runsc) is available as a Docker runtime.

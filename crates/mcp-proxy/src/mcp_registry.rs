@@ -1024,15 +1024,21 @@ pub(crate) async fn start_stdio(
             ));
         }
     };
-    let image = docker.inspect_image(&plan.image).await.map_err(|_| {
-        StartError::refused(
-            REFUSED_IMAGE_UNAVAILABLE,
-            format!(
-                "image {} is not on this host and the proxy does not pull; run `docker pull {}`",
-                plan.image, plan.image
-            ),
+    let image = docker
+        .inspect_image(
+            &plan.image,
+            None::<bollard::query_parameters::InspectImageOptions>,
         )
-    })?;
+        .await
+        .map_err(|_| {
+            StartError::refused(
+                REFUSED_IMAGE_UNAVAILABLE,
+                format!(
+                    "image {} is not on this host and the proxy does not pull; run `docker pull {}`",
+                    plan.image, plan.image
+                ),
+            )
+        })?;
     if plan.needs_route() {
         host.ready_sidecar_binary()
             .map_err(|why| StartError::refused(REFUSED_SANDBOX_UNAVAILABLE, why))?;
@@ -1830,7 +1836,13 @@ mod start_tests {
     async fn docker_with(image: &str) -> Option<bollard::Docker> {
         let docker = bollard::Docker::connect_with_local_defaults().ok()?;
         docker.ping().await.ok()?;
-        docker.inspect_image(image).await.ok()?;
+        docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .ok()?;
         Some(docker)
     }
 

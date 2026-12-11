@@ -1152,13 +1152,21 @@ pub async fn run(request: RunRequest) -> Result<i32> {
     }
     let mut plan = plan(&request, &data_dir, &config, &home)?;
     let image = match &containers {
-        Some((_, docker, _, _)) => Some(docker.inspect_image(&plan.image).await.map_err(|_| {
-            anyhow::anyhow!(
-                "image {} is not on this host, and a run does not pull; run docker pull {}",
-                plan.image,
-                plan.image
-            )
-        })?),
+        Some((_, docker, _, _)) => Some(
+            docker
+                .inspect_image(
+                    &plan.image,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "image {} is not on this host, and a run does not pull; run docker pull {}",
+                        plan.image,
+                        plan.image
+                    )
+                })?,
+        ),
         None => None,
     };
 

@@ -829,7 +829,13 @@ mod tests {
             return;
         };
         if docker.ping().await.is_err()
-            || docker.inspect_image("debian:bookworm-slim").await.is_err()
+            || docker
+                .inspect_image(
+                    "debian:bookworm-slim",
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_err()
         {
             return;
         }

@@ -2013,7 +2013,13 @@ mod live_tests {
     async fn docker() -> Option<Docker> {
         let docker = Docker::connect_with_local_defaults().ok()?;
         docker.ping().await.ok()?;
-        docker.inspect_image(IMAGE).await.ok()?;
+        docker
+            .inspect_image(
+                IMAGE,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .ok()?;
         Some(docker)
     }
 
