@@ -12,6 +12,9 @@ tagged.
 
 ### Operator notes
 
+- Files `exec` writes in a container are owned by the operator's uid and gid
+  on a host where that uid is not 1000
+  ([sandbox-properties.md](docs/sandbox-properties.md)).
 - Skill frontmatter no longer takes a quoted scalar for a boolean field:
   `disable-model-invocation: "true"` refuses the skill, where it loaded as
   `true`. Write `true` or `false` unquoted, and re-sign a signed skill
