@@ -72,6 +72,12 @@ updates:
       # through; remove this entry in the commit that adapts to 9.
       - dependency-name: "zip"
         update-types: ["version-update:semver-major"]
+      # rustls 0.23.48 deprecates `crypto::ring::default_provider`,
+      # which crates/cli/src/main.rs installs as the process default,
+      # and the workspace denies warnings. Remove this entry in the
+      # commit that moves the process default off ring.
+      - dependency-name: "rustls"
+        versions: [">0.23.46"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
