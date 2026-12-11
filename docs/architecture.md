@@ -340,15 +340,25 @@ key shares for both the hybrid and X25519, so a peer that takes X25519
 answers without an extra round trip; that message is about 1.5 KB, where it
 was about 0.25 KB.
 
-These connections use their own TLS provider, aws-lc-rs. Everything else
-keeps the process default, ring, and offers classical groups only:
+These connections are handed their TLS provider, aws-lc-rs with that list.
+The same provider is the process default of every `wirken` process except a
+channel adapter's (`crates/cli/src/commands/process_tls.rs`), so each of
+these also offers X25519MLKEM768 first, negotiated when the peer supports
+it:
 
-- **Tinfoil.** The one inference path still classical. Its SDK builds the
-  attested, pinned connection itself and takes no TLS configuration from
-  Wirken.
-- Channel adapters, SIEM forwarding, MCP servers over HTTP and their OAuth,
-  the `http_request` tool, the proxy's identity provider fetches,
-  organization config, the skill registry and Zirkel's feeds.
+- **Tinfoil.** Its SDK builds the attested, pinned connection itself, from
+  the process default.
+- SIEM forwarding, MCP servers over HTTP and their OAuth, the `http_request`
+  tool, the proxy's identity provider fetches, organization config, the
+  skill registry and Zirkel's feeds.
+
+These offer classical groups only:
+
+- **Channel adapters.** Each runs as its own process, which keeps the ring
+  provider and offers X25519, secp256r1 and secp384r1.
+- **Discord's gateway websocket**, on rustls 0.22, which has no hybrid
+  group.
+- **Telegram**, on native-tls and OpenSSL.
 
 Ollama and Privatemode's local proxy are reached over plain HTTP on
 loopback, so there is no handshake on Wirken's side.
@@ -471,8 +481,8 @@ Versions are pinned in the workspace `Cargo.toml` and the crate manifests and ar
 | Logging | `tracing` | Span-based, async-aware |
 | Channel SDKs | `teloxide`, `serenity`, `slack-morphism` | Per-platform bot APIs |
 
-**TLS via `rustls`.** The process default provider is ring; the
-model-traffic connections use aws-lc-rs
+**TLS via `rustls`.** The process default provider is aws-lc-rs with the
+model-traffic key exchange groups; a channel adapter's process keeps ring
 ([Key exchange](#6-llm-integration)). OpenSSL is present as a transitive dependency of some
 channel SDKs, configured `vendored` so it compiles from source: no system
 headers at build time and no dynamic linking against the host OpenSSL.

@@ -2,8 +2,10 @@
 //! listener, and the clients to inference providers, plan sign-in,
 //! model listing and archive upload.
 //!
-//! These connections use the provider built here, not the process
-//! default: aws-lc-rs, with the key exchange groups in [`KX_GROUPS`].
+//! These connections are handed the provider built here, whatever the
+//! process default is: aws-lc-rs, with the key exchange groups in
+//! [`KX_GROUPS`]. `wirken` also installs it as the default of every
+//! process but a channel adapter's.
 //! The hybrid X25519MLKEM768 is first, so a client offers it and a
 //! listener takes it from a client that offers it. A peer without it
 //! negotiates one of the others.
@@ -32,8 +34,8 @@ pub static KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     aws_lc_rs::kx_group::SECP384R1,
 ];
 
-/// The provider for model-traffic connections. Not installed as the
-/// process default.
+/// The provider for model-traffic connections. Each is handed it;
+/// nothing here installs it as the process default.
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: KX_GROUPS.to_vec(),
