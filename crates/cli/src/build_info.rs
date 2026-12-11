@@ -52,12 +52,15 @@ fn status_lines(
 ) -> String {
     let age = match commit_time {
         Some(t) => {
-            let days = now.duration_since(t).as_hours() / 24;
-            let age = match days {
-                d if d < 0 => "in the future; check this host's clock".to_string(),
-                0 => "less than a day old".to_string(),
-                1 => "1 day old".to_string(),
-                d => format!("{d} days old"),
+            let elapsed = now.duration_since(t);
+            let age = if elapsed.is_negative() {
+                "in the future; check this host's clock".to_string()
+            } else {
+                match elapsed.as_hours() / 24 {
+                    0 => "less than a day old".to_string(),
+                    1 => "1 day old".to_string(),
+                    d => format!("{d} days old"),
+                }
             };
             format!("{}, {age}", t.strftime("%Y-%m-%d"))
         }
@@ -193,6 +196,17 @@ mod tests {
         );
         let skew = status_lines("2.3.0", "a", "clean", "t", Some(now), t, "/b");
         assert!(skew.contains("in the future"), "{skew}");
+    }
+
+    #[test]
+    fn status_warns_when_the_commit_is_less_than_a_day_in_the_future() {
+        let now = wirken_time::from_unix_secs(1_760_000_000).unwrap();
+        let commit = now + wirken_time::SignedDuration::from_secs(1);
+        let text = status_lines("2.3.0", "abc1234", "clean", "t", Some(commit), now, "/b");
+        assert!(
+            text.contains("in the future; check this host's clock"),
+            "{text}"
+        );
     }
 
     #[test]
