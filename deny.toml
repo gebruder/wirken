@@ -65,7 +65,7 @@ ignore = [
     #   wirken-agent -> tinfoil v0.1.1 (git) -> rsa
     # sev pulls rsa only under its `crypto_nossl` feature, the
     # pure-Rust SEV-SNP certificate-chain verifier tinfoil enables.
-    { id = "RUSTSEC-2023-0071", reason = "The Marvin Attack is a timing sidechannel in RSA private-key operations (decryption and signing). Only public-key verification is reachable here: sev's crypto_nossl path uses rsa::RsaPublicKey with rsa::pss::VerifyingKey and rsa::signature::Verifier to check the SEV-SNP certificate chain, and tinfoil uses RsaPublicKey with Pkcs1v15Sign the same way. RsaPrivateKey, pss::SigningKey, pkcs1v15::SigningKey, Pkcs1v15Encrypt, Oaep and decrypt appear in zero files across both trees. The rsa crate has no patched release. Revisit if sev or tinfoil grows a private-key operation, or when rsa ships a constant-time implementation." },
+    { id = "RUSTSEC-2023-0071", reason = "The Marvin Attack is a timing sidechannel in RSA private-key operations (decryption and signing). Only public-key verification is reachable here: sev's crypto_nossl path uses rsa::RsaPublicKey with rsa::pss::VerifyingKey and rsa::signature::Verifier to check the SEV-SNP certificate chain, and tinfoil uses RsaPublicKey with Pkcs1v15Sign the same way. RsaPrivateKey, pss::SigningKey, pkcs1v15::SigningKey, Pkcs1v15Encrypt, Oaep and decrypt appear in zero files across both trees. The patched release is rsa 0.10.0, and no release of either dependent takes it: sev through 9.0.0 and tinfoil through v0.3.1 require rsa 0.9. Revisit if sev or tinfoil grows a private-key operation, or when the pinned tinfoil and its sev move to rsa 0.10." },
 
     # crypto-bigint 0.5.5, reached only by:
     #   elliptic-curve 0.13.8 -> ecdsa 0.16.9 / primeorder 0.13.6
