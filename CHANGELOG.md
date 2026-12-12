@@ -78,6 +78,10 @@ tagged.
 
 ### Fixed
 
+- A channel adapter or the MCP proxy starts when a file its confinement
+  rules list is removed before the rules are applied, as a journal in the
+  data directory is. The start failed with `landlock <path>: failed to open`
+  (`a_path_removed_while_the_ruleset_is_built_is_left_out`).
 - `wirken status` reports a commit more than five minutes ahead of this
   host's clock as in the future. One less than a day ahead read as less than
   a day old (`a_commit_ahead_of_the_clock_is_in_the_future_past_the_tolerance`).

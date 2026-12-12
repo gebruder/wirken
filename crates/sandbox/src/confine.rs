@@ -83,10 +83,32 @@ pub enum Network {
     Proxied,
 }
 
-/// A path that exists, so the ruleset can open it. Paths that do not are
-/// left out rather than refused: `/lib64` is not on every system.
-fn existing(paths: &[PathBuf]) -> impl Iterator<Item = &PathBuf> {
-    paths.iter().filter(|p| p.exists())
+/// `path` opened for a rule, and whether it is a directory, or `None`
+/// where it does not exist. A path that is not there is left out rather
+/// than refused: `/lib64` is not on every system, and a file listed a
+/// moment ago, a journal in the data directory or another process's
+/// temporary directory, may be gone by now. The open is the check, and
+/// what was opened is what is asked about, so nothing changes between
+/// the two.
+fn opened(path: &Path) -> Result<Option<(PathFd, bool)>, String> {
+    use std::os::fd::AsFd as _;
+    let failed = |e: &dyn std::fmt::Display| format!("landlock {}: {e}", path.display());
+    let fd = match PathFd::new(path) {
+        Ok(fd) => fd,
+        Err(landlock::PathFdError::OpenCall { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(failed(&e)),
+    };
+    let is_dir = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .map_err(|e| failed(&e))?
+        .is_dir();
+    Ok(Some((fd, is_dir)))
 }
 
 /// The Landlock ruleset for `rules`, created and not yet applied.
@@ -112,19 +134,19 @@ fn ruleset(rules: &Rules) -> Result<landlock::RulesetCreated, String> {
             .map_err(|e| format!("landlock: {e}"))?;
     }
     let mut created = ruleset.create().map_err(|e| format!("landlock: {e}"))?;
-    // A file takes only the rights that apply to a file.
-    let for_path = |path: &Path, access: landlock::BitFlags<AccessFs>| {
-        if path.is_dir() {
-            access
-        } else {
-            access & AccessFs::from_file(ABI::V3)
-        }
-    };
     for (paths, access) in [(&rules.read_exec, read_exec), (&rules.read_write, all)] {
-        for path in existing(paths) {
-            let fd = PathFd::new(path).map_err(|e| format!("landlock {}: {e}", path.display()))?;
+        for path in paths {
+            let Some((fd, is_dir)) = opened(path)? else {
+                continue;
+            };
+            // A file takes only the rights that apply to a file.
+            let access = if is_dir {
+                access
+            } else {
+                access & AccessFs::from_file(ABI::V3)
+            };
             created = created
-                .add_rule(PathBeneath::new(fd, for_path(path, access)))
+                .add_rule(PathBeneath::new(fd, access))
                 .map_err(|e| format!("landlock {}: {e}", path.display()))?;
         }
     }
@@ -1114,6 +1136,45 @@ pub fn beneath_except(root: &Path, excluded: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path that is removed while the ruleset is being built is left
+    /// out, as one that was never there is. Directories are made and
+    /// removed beside the build, as a data directory's journals and
+    /// another process's temporary directories are.
+    #[test]
+    fn a_path_removed_while_the_ruleset_is_built_is_left_out() {
+        if abi() < REQUIRED_ABI {
+            eprintln!("skipping: the kernel offers Landlock ABI {}", abi());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let churned: Vec<PathBuf> = (0..32)
+            .map(|i| tmp.path().join(format!("churned-{i}")))
+            .collect();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let (churned, stop) = (churned.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for dir in &churned {
+                        let _ = std::fs::create_dir(dir);
+                        let _ = std::fs::remove_dir(dir);
+                    }
+                }
+            })
+        };
+        let rules = Rules {
+            read_exec: vec![kept],
+            read_write: churned,
+            network: Network::Admitted,
+        };
+        let built: Result<(), String> = (0..3000).try_for_each(|_| ruleset(&rules).map(|_| ()));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        churn.join().unwrap();
+        built.expect("a path that went away is left out");
+    }
 
     /// On a kernel with the ABI, a child confined to read the system
     /// and write one directory can do that and nothing more: a file
