@@ -94,6 +94,44 @@ tagged.
   `exec_writes_a_workspace_owned_by_a_uid_other_than_1000`,
   `the_sandbox_user_is_the_operator_and_never_root`).
 
+### Security
+
+- serde_json 1.0.157 in the lockfile, in place of 1.0.154, which
+  RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 name: a
+  `RawValue` read from a map without validation, a stack overflow on nested
+  input, and an error message that is not UTF-8 for a map with a boolean key.
+
+### Dependencies
+
+- serde, serde_core and serde_derive 1.0.230 in the lockfile, in place of the
+  yanked 1.0.229.
+- bollard 0.22.0, from #327. `inspect_image` takes an options argument, passed
+  empty at its seven call sites. Its soak is the tests that start containers
+  in wirken-agent, wirken-mcp-proxy and wirken-cli, which the `Sandbox under
+  runsc` job runs with their images present.
+- serde-saphyr 3.0.0, from #328, with the change to quoted booleans in the
+  operator notes. The frontmatter tests in `crates/agent/src/yaml.rs` are its
+  soak.
+- windows-sys 0.101.0 in wirken-ipc and console 0.16.8, from #327. The
+  named-pipe test in the `Windows Smoke` workflow is its soak.
+- rustls 0.23.48, from #327. It reorders the ring provider's key exchange
+  groups; a channel adapter's list is fixed in the source and offers X25519
+  first as before (`an_adapter_process_offers_classical_only`).
+- sha2 0.11.3, capnp 0.28.6, capnpc 0.28.3, dialoguer 0.12.1, hyper 1.13.1,
+  jiff 1.1.1 and unicode-segmentation 1.14.0 in the lockfile, from #327,
+  #328, #333 and #334.
+- GitHub Actions: `softprops/action-gh-release` v3.0.5 in the release
+  workflow, from #326.
+
+### Deferred
+
+- Dependabot alerts #29 and #30, against rsa 0.9.10 (RUSTSEC-2023-0071),
+  stay open. The fix is rsa 0.10.0, which no release of sev or tinfoil takes;
+  only public-key verification is reachable here, as `deny.toml` records.
+- rustls-platform-verifier 0.7.1, from #328, is held until the Google Chat,
+  iMessage, Matrix, Teams and WhatsApp adapters have each passed a live
+  round-trip on it.
+
 ## [3.6.6] - 2026-12-02
 
 ### Operator notes
