@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.7] - 2026-12-12
+
 ### Operator notes
 
 - Files `exec` writes in a container are owned by the operator's uid and gid
