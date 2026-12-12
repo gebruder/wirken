@@ -431,6 +431,104 @@ mod tests {
         assert!(d.join("mcp-scratch").is_dir());
     }
 
+    /// The MCP proxy makes no entry beside the vault or a key file. A
+    /// directory that holds one is granted entry by entry and never
+    /// itself, so the proxy holds no right to create, link, rename or
+    /// remove in it, and cannot leave a link there for the next start
+    /// to list.
+    #[tokio::test]
+    async fn the_mcp_proxy_makes_no_entry_beside_the_vault_or_a_key() {
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI {
+            eprintln!(
+                "skipping: no Landlock ABI {}",
+                wirken_sandbox::confine::REQUIRED_ABI
+            );
+            return;
+        }
+        let tmp = data_dir();
+        let d = tmp.path().canonicalize().unwrap();
+        let rules = mcp_proxy_rules(&d, Path::new("/bin/sh"));
+        let d = d.display();
+        let attempts = [
+            // A link, in each directory that holds a key.
+            format!("ln -s {d}/vault.db {d}/planted"),
+            format!("ln -s {d}/agents/a/identity.key {d}/agents/a/planted"),
+            format!("ln -s {d}/audit/audit-signing.key {d}/audit/planted"),
+            format!("ln -s {d}/agents/a {d}/agents/planted"),
+            // A file, a rename and a removal there.
+            format!("touch {d}/made"),
+            format!("mv {d}/audit.db {d}/moved"),
+            format!("mv {d}/sockets {d}/sockets-moved"),
+            format!("rm {d}/audit.db"),
+            // The vault under another name where the proxy does write.
+            format!("ln {d}/vault.db {d}/sockets/hard"),
+            format!("mv {d}/vault.db {d}/sockets/vault.db"),
+        ];
+        let script: String = attempts
+            .iter()
+            .map(|a| format!("{a} 2>/dev/null && echo yes || echo no;"))
+            .collect();
+        let out = run(&rules, &script).await;
+        let done: Vec<&str> = out.split_whitespace().collect();
+        assert_eq!(done, vec!["no"; attempts.len()], "{attempts:#?}");
+        // And it does make one where it writes.
+        let out = run(
+            &rules,
+            &format!("ln -s {d}/vault.db {d}/sockets/inner && echo yes || echo no"),
+        )
+        .await;
+        assert_eq!(out.trim(), "yes");
+    }
+
+    /// A link to the vault, to a key file or to a directory that holds
+    /// one grants nothing: one found beside them when the rules are
+    /// listed is left out, and one inside a directory the proxy writes
+    /// leads to a file no rule covers.
+    #[tokio::test]
+    async fn a_link_to_the_vault_or_a_key_grants_nothing() {
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI {
+            eprintln!(
+                "skipping: no Landlock ABI {}",
+                wirken_sandbox::confine::REQUIRED_ABI
+            );
+            return;
+        }
+        let tmp = data_dir();
+        let d = tmp.path().canonicalize().unwrap();
+        let link = |target: &str, at: &str| {
+            std::os::unix::fs::symlink(d.join(target), d.join(at)).unwrap();
+            d.join(at)
+        };
+        let links = [
+            link("vault.db", "to-vault"),
+            link("keychain", "to-keychain").join("device-key.age"),
+            link("agents/a/identity.key", "agents/a/to-key"),
+            link("agents/a", "agents/to-agent").join("identity.key"),
+            link("audit", "to-audit").join("audit-signing.key"),
+            link("vault.db", "sockets/inner"),
+            link("operator/operator.key", "sockets/operator"),
+        ];
+        let rules = mcp_proxy_rules(&d, Path::new("/bin/sh"));
+        let keys = [
+            d.join("vault.db"),
+            d.join("keychain/device-key.age"),
+            d.join("operator/operator.key"),
+            d.join("audit/audit-signing.key"),
+            d.join("agents/a/identity.key"),
+            d.join("agents/a/identity-mldsa65.key"),
+            d.join("signing-key.hex"),
+        ];
+        let script = format!("{}{}", reads(&links), reads(&keys));
+        let out = run(&rules, &script).await;
+        assert_eq!(
+            out.split_whitespace().collect::<Vec<_>>(),
+            vec!["no"; links.len() + keys.len()]
+        );
+        // What the proxy is granted is still read.
+        let out = run(&rules, &reads(&[d.join("audit.db")])).await;
+        assert_eq!(out.trim(), "yes");
+    }
+
     /// The host's Unix sockets a confined adapter or MCP proxy could
     /// otherwise reach at the operator's uid, those that exist here.
     fn host_sockets() -> Vec<PathBuf> {
