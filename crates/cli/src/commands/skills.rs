@@ -722,7 +722,7 @@ fn missing_index_message(url: &str) -> String {
     }
 }
 
-async fn fetch_index() -> Result<SkillIndex> {
+pub(crate) async fn fetch_index() -> Result<SkillIndex> {
     let url = std::env::var("WIRKEN_SKILLS_INDEX").unwrap_or_else(|_| DEFAULT_INDEX_URL.into());
 
     let http = reqwest::Client::new();

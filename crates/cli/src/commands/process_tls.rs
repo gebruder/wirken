@@ -166,20 +166,97 @@ mod tests {
             Err(e) => panic!("tinfoil on the process default: {e}"),
         }
 
+        let group = negotiated_group(&host).await;
+        println!("tinfoil: {host} negotiated {group:?} on this provider's groups");
+    }
+
+    /// The group a handshake with `host` negotiates on the process
+    /// default's provider and groups.
+    async fn negotiated_group(host: &str) -> Option<NamedGroup> {
         let tls = wirken_agent::model_tls::client_config(Vec::new()).unwrap();
-        let stream = tokio::net::TcpStream::connect((host.as_str(), 443))
-            .await
-            .unwrap();
-        let name = rustls::pki_types::ServerName::try_from(host.clone()).unwrap();
+        let stream = tokio::net::TcpStream::connect((host, 443)).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(name, stream)
             .await
-            .unwrap();
-        let group = stream
+            .unwrap_or_else(|e| panic!("handshake with {host}: {e}"));
+        stream
             .get_ref()
             .1
             .negotiated_key_exchange_group()
-            .map(|g| g.name());
-        println!("tinfoil: {host} negotiated {group:?} on this provider's groups");
+            .map(|g| g.name())
+    }
+
+    fn host_of(url: &str) -> String {
+        url::Url::parse(url)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Live: on the process default, the skill registry's index is
+    /// fetched from the address Wirken ships with. An index, or the
+    /// host's answer that none is published there, is a fetch that
+    /// reached it; a connection failure is not.
+    #[tokio::test]
+    #[ignore = "live: needs the network and the skill index host"]
+    async fn live_skill_index_is_fetched_on_the_process_default() {
+        let _ = default_provider(false).install_default();
+        assert!(
+            std::env::var_os("WIRKEN_SKILLS_INDEX").is_none(),
+            "WIRKEN_SKILLS_INDEX is set; this reads the shipped address"
+        );
+        match crate::commands::skills::fetch_index().await {
+            Ok(index) => println!("skill index: fetched, {} skills", index.skills.len()),
+            Err(e) if e.to_string().starts_with("No skill index at ") => {
+                println!("skill index: reached, the host answered: {e}")
+            }
+            Err(e) => panic!("skill index on the process default: {e:#}"),
+        }
+        let host = "raw.githubusercontent.com";
+        let group = negotiated_group(host).await;
+        println!("skill index: {host} negotiated {group:?} on this provider's groups");
+    }
+
+    /// Live: on the process default, the Federal Register source in
+    /// the sources Zirkel ships with is fetched and parsed by its
+    /// fetcher, through the client `wirken zirkel run` fetches with.
+    #[tokio::test]
+    #[ignore = "live: needs the network and federalregister.gov"]
+    async fn live_zirkel_feed_is_fetched_on_the_process_default() {
+        use wirken_agent::egress::EgressClient;
+        use wirken_agent::rate_limit::RateLimitConfig;
+        use wirken_zirkel::fetcher::{Fetcher, SourceConfig};
+        use wirken_zirkel::fetcher_federal_register::{FederalRegisterFetcher, METHOD};
+        let _ = default_provider(false).install_default();
+
+        // The shipped entry whose method is this fetcher's.
+        let sources = include_str!("../../../../preset/zirkel/sources.toml");
+        let entry = sources
+            .split("[[source]]")
+            .find(|entry| entry.contains(&format!("method = \"{METHOD}\"")))
+            .expect("the shipped sources name a Federal Register source");
+        let endpoint = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("endpoint = \""))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("the source has an endpoint")
+            .to_string();
+
+        let http = EgressClient::with_rate_limit(RateLimitConfig::unrestricted_for_tests());
+        let source = SourceConfig {
+            name: "federal-register".into(),
+            endpoint: endpoint.clone(),
+        };
+        let items = FederalRegisterFetcher
+            .fetch(&http, &source)
+            .await
+            .unwrap_or_else(|e| panic!("zirkel feed on the process default: {e}"));
+        assert!(!items.is_empty(), "the feed parsed to no items");
+        println!("zirkel feed: fetched, {} items", items.len());
+        let host = host_of(&endpoint);
+        let group = negotiated_group(&host).await;
+        println!("zirkel feed: {host} negotiated {group:?} on this provider's groups");
     }
 }
