@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use wirken_audit::{
-    BudgetAction, BudgetModelTime, LeakSurface, OwnSession, PhaseExitReason, SessionEvent,
-    SessionHandle, SessionId, SessionLog, SkillDeniedReason, ToolCallRecord, TrustLevel,
+    BudgetAction, BudgetModelTime, BudgetTokens, LeakSurface, OwnSession, PhaseExitReason,
+    SessionEvent, SessionHandle, SessionId, SessionLog, SkillDeniedReason, ToolCallRecord,
+    TrustLevel,
 };
 
 use crate::context::ContextEngine;
@@ -33,6 +34,10 @@ const BUDGET_BLOCK_MESSAGE: &str = "This agent has reached its configured spendi
 /// [`BUDGET_BLOCK_MESSAGE`] for the model-time ceiling. As generic: no
 /// figures, which ride the `BudgetExceeded` row.
 const BUDGET_MODEL_TIME_BLOCK_MESSAGE: &str = "This agent has reached its configured model-time limit for the current window and cannot \
+     make further model calls until the window resets.";
+
+/// [`BUDGET_BLOCK_MESSAGE`] for the cumulative token ceiling.
+const BUDGET_TOKENS_BLOCK_MESSAGE: &str = "This agent has reached its configured token limit for the current window and cannot \
      make further model calls until the window resets.";
 
 /// Times one model call and charges it to the model-time ledger when
@@ -548,6 +553,8 @@ pub struct Agent {
     /// watches, checked synchronously before every model call and
     /// before `LlmRequest` is written.
     active_turn_stop: Option<crate::stop::TurnStop>,
+    /// Optional wall-clock ceiling for a single top-level turn.
+    max_turn_runtime: Option<std::time::Duration>,
 }
 
 /// What a user gets in place of an answer when their message carried a
@@ -950,6 +957,7 @@ impl Agent {
             unmediated_denial_reason: None,
             approval_bypass: None,
             active_turn_stop: None,
+            max_turn_runtime: None,
         })
     }
 
@@ -1078,6 +1086,7 @@ impl Agent {
             unmediated_denial_reason: None,
             approval_bypass: None,
             active_turn_stop: None,
+            max_turn_runtime: None,
         })
     }
 
@@ -2349,6 +2358,7 @@ impl Agent {
                     tool,
                     model_time,
                     None,
+                    None,
                 )?;
                 Ok(Some(
                     if model_time.is_some() {
@@ -2404,6 +2414,7 @@ impl Agent {
                 budget.window.label(),
                 BudgetAction::Blocked,
                 tool,
+                None,
                 None,
                 None,
             )?;
@@ -2469,6 +2480,7 @@ impl Agent {
                     BudgetAction::Blocked,
                     tool,
                     None,
+                    None,
                     Some(uncounted),
                 )?;
                 return Err(AgentError::Llm(format!(
@@ -2486,6 +2498,7 @@ impl Agent {
                     window.label(),
                     BudgetAction::Alerted,
                     tool,
+                    None,
                     None,
                     Some(uncounted),
                 )?;
@@ -2516,6 +2529,22 @@ impl Agent {
             }
         };
 
+        let tokens_state = match budget.ceiling_tokens.filter(|_| tool.is_none()) {
+            None => None,
+            Some(ceiling_tokens) => match guard.window_tokens(self.budget_key(), window_start) {
+                Ok(used) => Some((used, ceiling_tokens)),
+                Err(e) => {
+                    drop(guard);
+                    return self.budget_unavailable(
+                        tool,
+                        budget,
+                        window,
+                        &format!("ledger read failed: {e}"),
+                    );
+                }
+            },
+        };
+
         let usd_reached = budget
             .ceiling_usd_micros
             .filter(|ceiling| spend >= *ceiling);
@@ -2525,7 +2554,13 @@ impl Agent {
                 window_model_seconds: millis / 1_000,
                 ceiling_model_seconds,
             });
-        if usd_reached.is_none() && model_time_reached.is_none() {
+        let tokens_reached = tokens_state
+            .filter(|(used, ceiling)| *used >= *ceiling)
+            .map(|(window_tokens, ceiling_tokens)| BudgetTokens {
+                window_tokens,
+                ceiling_tokens,
+            });
+        if usd_reached.is_none() && model_time_reached.is_none() && tokens_reached.is_none() {
             return Ok(None);
         }
         let ceiling_usd_micros = budget.ceiling_usd_micros.unwrap_or(0);
@@ -2534,13 +2569,14 @@ impl Agent {
         match budget.mode {
             BudgetMode::Block => {
                 drop(guard);
-                // One refusal, one row. The USD ceiling is named when
-                // it was reached, as before; otherwise the row is the
-                // model-time one.
-                let model_time = if usd_reached.is_some() {
-                    None
+                // One refusal, one row. Priority: USD, then model time,
+                // then cumulative tokens.
+                let (model_time, tokens) = if usd_reached.is_some() {
+                    (None, None)
+                } else if model_time_reached.is_some() {
+                    (model_time_reached, None)
                 } else {
-                    model_time_reached
+                    (None, tokens_reached)
                 };
                 self.emit_budget_exceeded(
                     spend,
@@ -2549,11 +2585,14 @@ impl Agent {
                     BudgetAction::Blocked,
                     tool,
                     model_time,
+                    tokens,
                     None,
                 )?;
                 Ok(Some(
                     if model_time.is_some() {
                         BUDGET_MODEL_TIME_BLOCK_MESSAGE
+                    } else if tokens.is_some() {
+                        BUDGET_TOKENS_BLOCK_MESSAGE
                     } else {
                         BUDGET_BLOCK_MESSAGE
                     }
@@ -2572,6 +2611,11 @@ impl Agent {
                         .try_mark_model_time_alerted(self.budget_key(), window_start)
                         .unwrap_or(true)
                 });
+                let tokens_first = tokens_reached.filter(|_| {
+                    guard
+                        .try_mark_tokens_alerted(self.budget_key(), window_start)
+                        .unwrap_or(true)
+                });
                 drop(guard);
                 if usd_first {
                     self.emit_budget_exceeded(
@@ -2580,6 +2624,7 @@ impl Agent {
                         window.label(),
                         BudgetAction::Alerted,
                         tool,
+                        None,
                         None,
                         None,
                     )?;
@@ -2593,6 +2638,19 @@ impl Agent {
                         tool,
                         model_time_first,
                         None,
+                        None,
+                    )?;
+                }
+                if tokens_first.is_some() {
+                    self.emit_budget_exceeded(
+                        spend,
+                        ceiling_usd_micros,
+                        window.label(),
+                        BudgetAction::Alerted,
+                        tool,
+                        None,
+                        tokens_first,
+                        None,
                     )?;
                 }
                 Ok(None)
@@ -2602,8 +2660,8 @@ impl Agent {
     }
 
     /// Append a `BudgetExceeded` audit row. Trust level `System`, same
-    /// as permission-denial rows. `model_time` is set when the ceiling
-    /// the row reports is the model-time one.
+    /// as permission-denial rows. `model_time` / `tokens` is set when
+    /// the ceiling the row reports is that one.
     #[allow(clippy::too_many_arguments)]
     fn emit_budget_exceeded(
         &self,
@@ -2613,6 +2671,7 @@ impl Agent {
         action: BudgetAction,
         tool: Option<&str>,
         model_time: Option<BudgetModelTime>,
+        tokens: Option<BudgetTokens>,
         uncounted: Option<wirken_audit::BudgetUncounted>,
     ) -> Result<(), AgentError> {
         self.log_event(
@@ -2626,6 +2685,7 @@ impl Agent {
                 action,
                 tool: tool.map(str::to_string),
                 model_time,
+                tokens,
                 uncounted,
             },
         )
@@ -2836,8 +2896,43 @@ impl Agent {
         budget: Option<AgentBudget>,
         store: Option<Arc<std::sync::Mutex<BudgetStore>>>,
     ) {
+        self.max_turn_runtime = budget
+            .and_then(|b| b.max_turn_runtime_secs)
+            .map(std::time::Duration::from_secs);
         self.budget = budget;
         self.budget_ledger = store;
+    }
+
+    /// Set a wall-clock ceiling for a single top-level turn.
+    pub fn set_max_turn_runtime(&mut self, limit: Option<std::time::Duration>) {
+        self.max_turn_runtime = limit;
+    }
+
+    /// Record input + output tokens reported by the provider against
+    /// the active window's token ledger.
+    fn charge_tokens(&self, usage: Option<crate::llm::Usage>) {
+        let Some(budget) = self.budget.filter(|b| b.is_active()) else {
+            return;
+        };
+        if budget.ceiling_tokens.is_none() {
+            return;
+        }
+        let Some(usage) = usage else {
+            return;
+        };
+        let total = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+        if total == 0 {
+            return;
+        }
+        let Some(store) = self.budget_ledger.clone() else {
+            return;
+        };
+        let window_start = budget.window.window_start(now_unix_secs());
+        if let Ok(guard) = store.lock()
+            && let Err(e) = guard.add_tokens(self.budget_key(), window_start, total)
+        {
+            tracing::error!("agent {} token ledger write failed: {e}", self.id);
+        }
     }
 
     /// Name where this agent's budget is configured, for the error that
@@ -3221,6 +3316,7 @@ impl Agent {
                 );
                 self.log_event(TrustLevel::System, row)?;
                 self.charge_budget(total_cost_usd_micros);
+                self.charge_tokens(usage);
                 Ok((response, usage))
             }
             Err(e) => Err(self.fail_llm_request(&request_id, started, e)),
@@ -3801,23 +3897,45 @@ impl Agent {
         self.active_turn_stop = agent_id.clone().map(|id| {
             crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
         });
-        let result = match self.plan_child.clone() {
-            Some(child) => {
-                crate::stop::until_stopped(
-                    agent_id,
-                    Some(self.session_handle.id().to_string()),
-                    self.process_message_turn_by_child(child, user_message, inbound_id, inbound),
-                )
-                .await
+        let turn_limit = self.max_turn_runtime;
+        let run = async {
+            match self.plan_child.clone() {
+                Some(child) => {
+                    crate::stop::until_stopped(
+                        agent_id,
+                        Some(self.session_handle.id().to_string()),
+                        self.process_message_turn_by_child(
+                            child,
+                            user_message,
+                            inbound_id,
+                            inbound,
+                        ),
+                    )
+                    .await
+                }
+                None => {
+                    crate::stop::until_stopped(
+                        agent_id,
+                        Some(self.session_handle.id().to_string()),
+                        self.process_message_turn(
+                            user_message,
+                            inbound_id,
+                            max_rounds_budget,
+                            inbound,
+                        ),
+                    )
+                    .await
+                }
             }
-            None => {
-                crate::stop::until_stopped(
-                    agent_id,
-                    Some(self.session_handle.id().to_string()),
-                    self.process_message_turn(user_message, inbound_id, max_rounds_budget, inbound),
-                )
-                .await
-            }
+        };
+        let result = match turn_limit {
+            Some(limit) => tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+                Err(AgentError::TurnCancelled {
+                    cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
+                    approvals_denied: 0,
+                })
+            }),
+            None => run.await,
         };
         self.active_turn_stop = None;
         self.close_ended_turn(&result);
@@ -4064,6 +4182,7 @@ impl Agent {
                 },
             )?;
             self.charge_budget(total_cost_usd_micros);
+            self.charge_tokens(usage);
 
             match response {
                 LlmResponse::Text(text) => {
@@ -4246,12 +4365,21 @@ impl Agent {
         self.active_turn_stop = agent_id.clone().map(|id| {
             crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
         });
-        let result = crate::stop::until_stopped(
+        let turn_limit = self.max_turn_runtime;
+        let run = crate::stop::until_stopped(
             agent_id,
             Some(self.session_handle.id().to_string()),
             self.process_message_stream_turn(user_message, inbound_id, tx, inbound),
-        )
-        .await;
+        );
+        let result = match turn_limit {
+            Some(limit) => tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+                Err(AgentError::TurnCancelled {
+                    cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
+                    approvals_denied: 0,
+                })
+            }),
+            None => run.await,
+        };
         self.active_turn_stop = None;
         self.close_ended_turn(&result);
         // Same turn-end auto-exit as the non-streaming path. See
@@ -4519,6 +4647,7 @@ impl Agent {
                 },
             )?;
             self.charge_budget(total_cost_usd_micros);
+            self.charge_tokens(usage);
 
             match response {
                 LlmResponse::Text(text) => {

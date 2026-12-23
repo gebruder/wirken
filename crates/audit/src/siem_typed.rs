@@ -980,6 +980,7 @@ mod tests {
             action: crate::session_log::BudgetAction::Blocked,
             tool: None,
             model_time: None,
+            tokens: None,
             uncounted: None,
         };
         assert!(should_forward(&ev, &cfg));
@@ -1052,6 +1053,7 @@ mod tests {
                 window_model_seconds: 3_605,
                 ceiling_model_seconds: 3_600,
             }),
+            tokens: None,
             uncounted: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
@@ -1072,6 +1074,7 @@ mod tests {
             before,
             SessionEvent::BudgetExceeded {
                 model_time: None,
+                tokens: None,
                 uncounted: None,
                 ..
             }
@@ -1089,6 +1092,7 @@ mod tests {
             action: crate::session_log::BudgetAction::Alerted,
             tool: None,
             model_time: None,
+            tokens: None,
             uncounted: None,
         };
         let json = serde_json::to_string(&ev).unwrap();

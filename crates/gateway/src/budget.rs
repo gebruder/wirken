@@ -91,13 +91,13 @@ impl BudgetWindow {
 /// A per-agent budget: a ceiling over a window, plus the enforcement
 /// mode. Configured in `budget.json`; the effective budget is resolved
 /// by [`BudgetConfig::resolve`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AgentBudget {
     #[serde(default)]
     pub mode: BudgetMode,
     /// Window ceiling in USD micros. Ignored when `mode` is `Off`.
     /// Absent means no USD ceiling, which an active budget may be
-    /// only when it sets [`Self::ceiling_model_seconds`].
+    /// only when it sets another ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling_usd_micros: Option<u64>,
     /// Window ceiling on model time: the wall-clock seconds the
@@ -105,6 +105,17 @@ pub struct AgentBudget {
     /// no model-time ceiling. Ignored when `mode` is `Off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling_model_seconds: Option<u64>,
+    /// Window ceiling on cumulative tokens (input + output tokens
+    /// reported by the provider). Works for plan-mode and unpriced
+    /// calls. Absent means no token ceiling. Ignored when `mode` is
+    /// `Off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_tokens: Option<u64>,
+    /// Wall-clock ceiling for a single top-level turn, in seconds.
+    /// Ends the turn with a recorded `TurnCancelled` row when elapsed.
+    /// Must be positive when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turn_runtime_secs: Option<u64>,
     #[serde(default)]
     pub window: BudgetWindow,
 }
@@ -121,16 +132,23 @@ impl AgentBudget {
         self.ceiling_model_seconds.map(|s| s.saturating_mul(1_000))
     }
 
-    /// An active budget has to cap something. One with neither ceiling
+    /// An active budget has to cap something. One with no ceiling
     /// would read as enforcement and enforce nothing.
     fn check(&self, name: &str) -> Result<(), GatewayError> {
+        if self.max_turn_runtime_secs == Some(0) {
+            return Err(GatewayError::Config(format!(
+                "{name} sets max_turn_runtime_secs to 0; it must be a positive number of seconds"
+            )));
+        }
         if self.is_active()
             && self.ceiling_usd_micros.is_none()
             && self.ceiling_model_seconds.is_none()
+            && self.ceiling_tokens.is_none()
+            && self.max_turn_runtime_secs.is_none()
         {
             return Err(GatewayError::Config(format!(
-                "{name} is in {} mode and sets neither ceiling_usd_micros nor \
-                 ceiling_model_seconds",
+                "{name} is in {} mode and sets none of ceiling_usd_micros, \
+                 ceiling_model_seconds, ceiling_tokens, or max_turn_runtime_secs",
                 match self.mode {
                     BudgetMode::Alert => "alert",
                     _ => "block",
@@ -288,6 +306,8 @@ const SCHEMA: &str = "
 const ADDED_COLUMNS: &[&str] = &[
     "model_millis INTEGER NOT NULL DEFAULT 0",
     "model_time_alerted INTEGER NOT NULL DEFAULT 0",
+    "tokens INTEGER NOT NULL DEFAULT 0",
+    "tokens_alerted INTEGER NOT NULL DEFAULT 0",
 ];
 
 impl BudgetStore {
@@ -382,6 +402,60 @@ impl BudgetStore {
         Ok(changed > 0)
     }
 
+    /// Accumulated tokens for the agent in the window. Absent row reads as 0.
+    pub fn window_tokens(&self, agent_id: &str, window_start: i64) -> Result<u64, GatewayError> {
+        let tokens: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT tokens FROM agent_spend WHERE agent_id = ?1 AND window_start = ?2",
+                params![agent_id, window_start],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(tokens.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Add `tokens` to the agent's window, creating the row if absent.
+    pub fn add_tokens(
+        &self,
+        agent_id: &str,
+        window_start: i64,
+        tokens: u64,
+    ) -> Result<(), GatewayError> {
+        self.conn.execute(
+            "INSERT INTO agent_spend (agent_id, window_start, tokens)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id, window_start)
+             DO UPDATE SET tokens = tokens + excluded.tokens",
+            params![
+                agent_id,
+                window_start,
+                i64::try_from(tokens).unwrap_or(i64::MAX)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::try_mark_alerted`] for the token ceiling, which alerts
+    /// once per window on its own flag.
+    pub fn try_mark_tokens_alerted(
+        &self,
+        agent_id: &str,
+        window_start: i64,
+    ) -> Result<bool, GatewayError> {
+        self.conn.execute(
+            "INSERT INTO agent_spend (agent_id, window_start) VALUES (?1, ?2)
+             ON CONFLICT(agent_id, window_start) DO NOTHING",
+            params![agent_id, window_start],
+        )?;
+        let changed = self.conn.execute(
+            "UPDATE agent_spend SET tokens_alerted = 1
+             WHERE agent_id = ?1 AND window_start = ?2 AND tokens_alerted = 0",
+            params![agent_id, window_start],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Accumulated spend (USD micros) for the agent in the window.
     /// Absent row reads as 0.
     pub fn window_spend(&self, agent_id: &str, window_start: i64) -> Result<u64, GatewayError> {
@@ -445,8 +519,8 @@ mod tests {
         AgentBudget {
             mode,
             ceiling_usd_micros: Some(ceiling),
-            ceiling_model_seconds: None,
             window: BudgetWindow::Day,
+            ..Default::default()
         }
     }
 

@@ -255,6 +255,15 @@ pub struct BudgetModelTime {
     pub ceiling_model_seconds: u64,
 }
 
+/// The cumulative token figures on a [`SessionEvent::BudgetExceeded`]
+/// row that reports the token ceiling: tokens accumulated in the window
+/// at gate time, and the configured limit.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BudgetTokens {
+    pub window_tokens: u64,
+    pub ceiling_tokens: u64,
+}
+
 /// Why an approval attempt was refused on authority grounds.
 ///
 /// Distinct failures that a single "unauthorized" label would flatten.
@@ -1276,6 +1285,11 @@ pub enum SessionEvent {
         /// reads and serializes as it did before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_time: Option<BudgetModelTime>,
+        /// Present when the ceiling this row reports is the cumulative
+        /// token one. The USD fields carry the window's USD spend and
+        /// ceiling beside it (`0` where none is set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<BudgetTokens>,
         /// Present when the row reports a model call that could not be
         /// counted against the USD ceiling, not a ceiling reached: its
         /// model has no price, or is priced in a currency with no USD

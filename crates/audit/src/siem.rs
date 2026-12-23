@@ -2626,6 +2626,7 @@ mod identity_tests {
                     action: BudgetAction::Blocked,
                     tool: None,
                     model_time: None,
+                    tokens: None,
                     uncounted: None,
                 },
                 None,

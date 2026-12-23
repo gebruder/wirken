@@ -5508,8 +5508,8 @@ mod subagent_bound_at_wake {
             AgentBudget {
                 mode: BudgetMode::Block,
                 ceiling_usd_micros: Some(500_000),
-                ceiling_model_seconds: None,
                 window: BudgetWindow::Day,
+                ..Default::default()
             },
         )]);
         if let Some(child) = child {
@@ -5589,9 +5589,9 @@ mod subagent_bound_at_wake {
                     "parent".to_string(),
                     AgentBudget {
                         mode: BudgetMode::Block,
-                        ceiling_usd_micros: None,
                         ceiling_model_seconds: Some(60),
                         window: BudgetWindow::Day,
+                        ..Default::default()
                     },
                 )]),
                 ..Default::default()
@@ -5633,8 +5633,8 @@ mod subagent_bound_at_wake {
             Some(AgentBudget {
                 mode: BudgetMode::Off,
                 ceiling_usd_micros: Some(0),
-                ceiling_model_seconds: None,
                 window: BudgetWindow::Day,
+                ..Default::default()
             }),
         );
         let session = child_session(0);
@@ -13960,8 +13960,8 @@ mod budget_enforcement {
         AgentBudget {
             mode,
             ceiling_usd_micros: Some(ceiling),
-            ceiling_model_seconds: None,
             window: BudgetWindow::Day,
+            ..Default::default()
         }
     }
 
@@ -14546,9 +14546,9 @@ mod budget_enforcement {
     fn model_time_budget(mode: BudgetMode, seconds: u64) -> AgentBudget {
         AgentBudget {
             mode,
-            ceiling_usd_micros: None,
             ceiling_model_seconds: Some(seconds),
             window: BudgetWindow::Day,
+            ..Default::default()
         }
     }
 
@@ -14959,6 +14959,7 @@ mod budget_enforcement {
             ceiling_usd_micros: Some(500_000),
             ceiling_model_seconds: Some(60),
             window: BudgetWindow::Day,
+            ..Default::default()
         };
         let seeded = |spend: u64, millis: u64| {
             let store = BudgetStore::open_in_memory().unwrap();
@@ -24432,5 +24433,134 @@ mod stop_before_next_model_call {
             0,
             "compaction must not send an HTTP request after stop"
         );
+    }
+
+    #[tokio::test]
+    async fn token_ceiling_alerts_once_and_blocks_at_limit() {
+        use wirken_gateway::budget::{
+            AgentBudget, BudgetConfig, BudgetMode, BudgetStore, BudgetWindow, load_budget_config,
+            now_unix_secs,
+        };
+
+        // Malformed values fail load_budget_config.
+        let tmp_cfg = TempDir::new().unwrap();
+        let bad = tmp_cfg.path().join("budget.json");
+        std::fs::write(
+            &bad,
+            r#"{"default":{"mode":"block","ceiling_tokens":"not-a-number"}}"#,
+        )
+        .unwrap();
+        assert!(load_budget_config(&bad).is_err());
+        std::fs::write(
+            &bad,
+            r#"{"default":{"mode":"block","max_turn_runtime_secs":0}}"#,
+        )
+        .unwrap();
+        assert!(load_budget_config(&bad).is_err());
+        std::fs::write(&bad, r#"{"default":{"mode":"block","ceiling_tokens":100}}"#).unwrap();
+        let loaded: BudgetConfig = load_budget_config(&bad).unwrap();
+        assert_eq!(loaded.default.unwrap().ceiling_tokens, Some(100));
+
+        let store = Arc::new(std::sync::Mutex::new(
+            BudgetStore::open_in_memory().unwrap(),
+        ));
+        let ws = BudgetWindow::Day.window_start(now_unix_secs());
+        store
+            .lock()
+            .unwrap()
+            .add_tokens("tok-agent", ws, 100)
+            .unwrap();
+
+        let (base_url, _hits, server) = counting_stub(vec![]).await;
+        let (_tmp, log, _perms, mut agent) = build_agent("tok-agent", "tok-agent/t/1", base_url);
+
+        // Alert mode emits once and lets the call proceed.
+        agent.set_budget(
+            Some(AgentBudget {
+                mode: BudgetMode::Alert,
+                ceiling_tokens: Some(100),
+                window: BudgetWindow::Day,
+                ..Default::default()
+            }),
+            Some(store.clone()),
+        );
+        assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+        assert!(agent.test_check_budget_for_tool(None).unwrap().is_none());
+        let alerted = events_for(&log, "tok-agent/t/1")
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEvent::BudgetExceeded {
+                        action: wirken_audit::BudgetAction::Alerted,
+                        tokens: Some(t),
+                        ..
+                    } if t.window_tokens == 100 && t.ceiling_tokens == 100
+                )
+            })
+            .count();
+        assert_eq!(alerted, 1, "alert mode must emit once per window");
+
+        // Block mode refuses with a recorded BudgetExceeded row carrying tokens.
+        agent.set_budget(
+            Some(AgentBudget {
+                mode: BudgetMode::Block,
+                ceiling_tokens: Some(100),
+                window: BudgetWindow::Day,
+                ..Default::default()
+            }),
+            Some(store),
+        );
+        let msg = agent
+            .test_check_budget_for_tool(None)
+            .unwrap()
+            .expect("must block at token ceiling");
+        assert!(msg.contains("token limit"), "{msg}");
+        assert!(events_for(&log, "tok-agent/t/1").iter().any(|e| matches!(
+            e,
+            SessionEvent::BudgetExceeded {
+                action: wirken_audit::BudgetAction::Blocked,
+                tokens: Some(t),
+                ..
+            } if t.window_tokens == 100 && t.ceiling_tokens == 100
+        )));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn top_level_turn_wall_clock_ceiling_ends_turn_and_records_row() {
+        let agent_id = "turn-timeout-agent";
+        let session = "turn-timeout-agent/t/1";
+        let (base_url, _hits, server) = counting_stub(tool_then_reply()).await;
+        let (_tmp, log, _perms, mut agent) = build_agent(agent_id, session, base_url);
+        agent.set_max_turn_runtime(Some(std::time::Duration::from_millis(80)));
+
+        struct HangGate;
+        #[async_trait]
+        impl ApprovalGate for HangGate {
+            async fn request_approval(&self, _ctx: &PermissionDenialContext) -> ApprovalOutcome {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                ApprovalOutcome::Timeout
+            }
+            fn source(&self) -> ApprovalSource {
+                ApprovalSource::Cli
+            }
+        }
+        agent.set_approval_gate(Arc::new(HangGate));
+
+        let err = agent
+            .process_message("hang", "m-timeout".into())
+            .await
+            .err()
+            .expect("turn must time out");
+        assert!(
+            matches!(err, AgentError::TurnCancelled { ref cancelled_by, .. } if cancelled_by.starts_with("turn_timeout:")),
+            "{err:?}"
+        );
+        server.abort();
+        assert!(events_for(&log, session).iter().any(|e| matches!(
+            e,
+            SessionEvent::TurnCancelled { cancelled_by, .. } if cancelled_by.starts_with("turn_timeout:")
+        )));
     }
 }

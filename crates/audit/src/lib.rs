@@ -34,11 +34,11 @@ pub use otel_exporter::{FederatedIdentity, OtelConfig, OtelError, StaticFederate
 pub use otel_projector::{OtelProjector, Span, SpanId, SpanKind, SpanStatus, TraceId};
 pub use session_log::{
     ADAPTER_LIFECYCLE_SESSION, AdapterDisconnectReason, AdapterRestartCause, ApprovalRefusalReason,
-    ApprovalScopeKind, ApprovalSource, BilledCost, BudgetAction, BudgetModelTime, BudgetUncounted,
-    BuildIdentity, CREDENTIALS_SESSION, ChainHeadReason, ChildCheck, ChildCheckStatus,
-    ChildToolServer, CrossCheckDisagreement, CrossCheckStatus, DenialSource, EgressDecision,
-    ExecLocation, GATEWAY_HEADS_SESSION, GrantExpiryDetection, HashHex, HexBytes, HookDecision,
-    HookKind, HookSignatureStatus, HttpFetchOutcome, INBOUND_SENDERS_SESSION,
+    ApprovalScopeKind, ApprovalSource, BilledCost, BudgetAction, BudgetModelTime, BudgetTokens,
+    BudgetUncounted, BuildIdentity, CREDENTIALS_SESSION, ChainHeadReason, ChildCheck,
+    ChildCheckStatus, ChildToolServer, CrossCheckDisagreement, CrossCheckStatus, DenialSource,
+    EgressDecision, ExecLocation, GATEWAY_HEADS_SESSION, GrantExpiryDetection, HashHex, HexBytes,
+    HookDecision, HookKind, HookSignatureStatus, HttpFetchOutcome, INBOUND_SENDERS_SESSION,
     ImportedSearchOutcome, InboundRefusalReason, InstructionFile, LIVE_RELOAD_SESSION, LeakSurface,
     LlmCallPurpose, MCP_CREDENTIAL_SESSION, McpCallRefusal, McpInjectRefusal,
     McpServerRestartCause, OPERATOR_APPROVERS_SESSION, OPERATOR_COMMANDS_SESSION,
