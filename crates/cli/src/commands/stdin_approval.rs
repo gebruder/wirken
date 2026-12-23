@@ -143,12 +143,15 @@ impl StdinApprovalGate {
         // final response so a pipeline consumer (`wirken ask | jq`)
         // sees only the response, not interleaved approval prompts.
         global_stdin_reader()
-            .ask_with(self.timeout, || async {
-                let mut stderr = tokio::io::stderr();
-                if let Err(e) = stderr.write_all(prompt.as_bytes()).await {
-                    tracing::warn!("approval-prompt stderr write failed: {e}");
+            .ask_prompt(self.timeout, prompt, |shown| {
+                let shown = shown.to_string();
+                async move {
+                    let mut stderr = tokio::io::stderr();
+                    if let Err(e) = stderr.write_all(shown.as_bytes()).await {
+                        tracing::warn!("approval-prompt stderr write failed: {e}");
+                    }
+                    let _ = stderr.flush().await;
                 }
-                let _ = stderr.flush().await;
             })
             .await
     }
@@ -165,8 +168,14 @@ struct Waiter {
 }
 
 struct ReaderState {
-    next_id: u64,
+    next_prompt_number: u64,
+    next_waiter_id: u64,
     waiter: Option<Waiter>,
+    /// True while the reader thread is inside `read_line`.
+    reading: bool,
+    /// True after a prompt timed out in this process until a later
+    /// prompt is answered (approved, denied, or EOF).
+    confirm_number: bool,
     closed: bool,
 }
 
@@ -180,6 +189,132 @@ impl Drop for WaiterGuard<'_> {
         let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         if guard.waiter.as_ref().is_some_and(|w| w.id == self.id) {
             guard.waiter = None;
+        }
+    }
+}
+
+/// Discard unread terminal input. Safe to call even while the reader
+/// thread is blocked in `read_line`, because it does not lock
+/// `std::io::stdin()`.
+#[cfg(unix)]
+fn flush_terminal_input() {
+    // SAFETY: tcflush reads no pointers and returns -1 (ENOTTY) if
+    // stdin is not a terminal, which is ignored.
+    unsafe {
+        let _ = libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
+}
+
+#[cfg(windows)]
+fn flush_terminal_input() {
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn FlushConsoleInputBuffer(h_console_input: isize) -> i32;
+    }
+    // SAFETY: GetStdHandle takes an integer selector and returns a
+    // handle or 0 / INVALID_HANDLE_VALUE when unavailable.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    // SAFETY: handle is non-null and not INVALID_HANDLE_VALUE;
+    // FlushConsoleInputBuffer returns 0 for non-console handles.
+    unsafe {
+        let _ = FlushConsoleInputBuffer(handle);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn flush_terminal_input() {}
+
+/// Drain bytes already buffered in `std::io::stdin()`'s user-space
+/// `BufReader` without blocking. Called only when the reader thread is
+/// idle so `stdin.lock()` cannot deadlock against an in-flight read.
+#[cfg(unix)]
+fn drain_std_stdin_buffer() {
+    use std::io::BufRead;
+    let fd = libc::STDIN_FILENO;
+    // SAFETY: fcntl(F_GETFL) reads descriptor flags and takes no pointers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return;
+    }
+    struct RestoreFlags {
+        fd: libc::c_int,
+        flags: libc::c_int,
+    }
+    impl Drop for RestoreFlags {
+        fn drop(&mut self) {
+            // SAFETY: restores the descriptor flags just read from the same fd.
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, self.flags);
+            }
+        }
+    }
+    let _restore = if flags & libc::O_NONBLOCK == 0 {
+        // SAFETY: fcntl(F_SETFL) adds O_NONBLOCK to the flags just read.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return;
+        }
+        Some(RestoreFlags { fd, flags })
+    } else {
+        None
+    };
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        match stdin.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => {
+                let len = buf.len();
+                stdin.consume(len);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn drain_std_stdin_buffer() {
+    // Non-blocking drain of std's internal BufReader is implemented via
+    // O_NONBLOCK on Unix; Windows relies on FlushConsoleInputBuffer.
+}
+
+/// Format a prompt and its repeat question. After a prompt has timed
+/// out in this process, the next prompt states that, shows its number,
+/// and accepts approval only as `y <number>`.
+fn format_prompt_for_attempt(prompt: &str, require_number: Option<u64>) -> (String, String) {
+    match require_number {
+        None => (prompt.to_string(), prompt.to_string()),
+        Some(n) => {
+            if let Some(body) = prompt.strip_suffix("approve plan? [y/N]: ") {
+                let q = format!("approve plan #{n}? [y {n}/N]: ");
+                (
+                    format!(
+                        "{body}(a previous approval prompt timed out; type 'y {n}' to approve plan #{n})\n{q}"
+                    ),
+                    q,
+                )
+            } else if let Some(body) = prompt.strip_suffix("approve? [y/N]: ") {
+                let q = format!("approve prompt #{n}? [y {n}/N]: ");
+                (
+                    format!(
+                        "{body}(a previous approval prompt timed out; type 'y {n}' to approve prompt #{n})\n{q}"
+                    ),
+                    q,
+                )
+            } else {
+                let q = format!("approve prompt #{n}? [y {n}/N]: ");
+                (
+                    format!(
+                        "{prompt}\n(a previous approval prompt timed out; type 'y {n}' to approve prompt #{n})\n{q}"
+                    ),
+                    q,
+                )
+            }
         }
     }
 }
@@ -201,23 +336,44 @@ impl Drop for WaiterGuard<'_> {
 ///   no active waiter and is discarded, so a late `y` never answers
 ///   a later prompt;
 /// - a later prompt that opens while the reader is still blocked in
-///   the single `read_line` receives the line typed for it instead
-///   of losing it to an abandoned read;
-/// - the reader waits on a condvar while no prompt is open, so
-///   pre-buffered answers for later prompts are not eagerly drained.
+///   the single `read_line` receives the next line instead of losing
+///   it to an abandoned read;
+/// - before every prompt is printed, unread terminal input is flushed
+///   (`tcflush` `TCIFLUSH` on Unix, `FlushConsoleInputBuffer` on
+///   Windows) and any buffered bytes in `std`'s stdin are drained when
+///   the reader is idle, so a partial `y` or pre-buffered `y\ny\n`
+///   cannot approve a prompt the operator has not seen;
+/// - after any prompt times out in this process, the next prompt says
+///   so, shows its number, and approves only on `y <number>` (a bare
+///   `y` repeats the question; `n` or an empty line denies), returning
+///   to plain `y` once a prompt is answered.
 pub(crate) struct LineReader {
     state: std::sync::Arc<(std::sync::Mutex<ReaderState>, std::sync::Condvar)>,
     turn: tokio::sync::Mutex<()>,
+    flush_always: Box<dyn Fn() + Send + Sync>,
+    flush_if_idle: Box<dyn Fn() + Send + Sync>,
 }
 
 impl LineReader {
+    #[cfg(test)]
     pub(crate) fn spawn_loop(
+        read_line: impl FnMut(&mut String) -> std::io::Result<usize> + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_flush(read_line, || {}, || {})
+    }
+
+    pub(crate) fn spawn_with_flush(
         mut read_line: impl FnMut(&mut String) -> std::io::Result<usize> + Send + 'static,
+        flush_always: impl Fn() + Send + Sync + 'static,
+        flush_if_idle: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let state = std::sync::Arc::new((
             std::sync::Mutex::new(ReaderState {
-                next_id: 1,
+                next_prompt_number: 1,
+                next_waiter_id: 1,
                 waiter: None,
+                reading: false,
+                confirm_number: false,
                 closed: false,
             }),
             std::sync::Condvar::new(),
@@ -237,17 +393,23 @@ impl LineReader {
                         if guard.closed {
                             return;
                         }
+                        guard.reading = true;
                     }
                     line.clear();
                     let result = read_line(&mut line);
                     let (event, close) = match result {
                         Ok(0) => (ReadEvent::Eof, true),
                         Ok(_) => (ReadEvent::Line(std::mem::take(&mut line)), false),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.reading = false;
+                            continue;
+                        }
                         Err(_) => (ReadEvent::Eof, true),
                     };
                     let waiter = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.reading = false;
                         if close {
                             guard.closed = true;
                         }
@@ -268,26 +430,23 @@ impl LineReader {
         Self {
             state,
             turn: tokio::sync::Mutex::new(()),
+            flush_always: Box::new(flush_always),
+            flush_if_idle: Box::new(flush_if_idle),
         }
     }
 
-    pub(crate) async fn ask_with<F, Fut>(
+    pub(crate) async fn ask_prompt<F, Fut>(
         &self,
         timeout: Duration,
-        before_read: F,
+        prompt: &str,
+        mut write_prompt: F,
     ) -> ApprovalOutcome
     where
-        F: FnOnce() -> Fut,
+        F: FnMut(&str) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let _turn = self.turn.lock().await;
-        before_read().await;
-        self.read_one_locked(timeout).await
-    }
-
-    async fn read_one_locked(&self, timeout: Duration) -> ApprovalOutcome {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let id = {
+        let (_prompt_number, require_number, is_idle) = {
             let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
                 return ApprovalOutcome::Denied {
@@ -295,8 +454,71 @@ impl LineReader {
                     actor: None,
                 };
             }
-            let id = guard.next_id;
-            guard.next_id += 1;
+            let number = guard.next_prompt_number;
+            guard.next_prompt_number += 1;
+            let require = guard.confirm_number.then_some(number);
+            (number, require, !guard.reading)
+        };
+
+        (self.flush_always)();
+        if is_idle {
+            (self.flush_if_idle)();
+        }
+
+        let (initial, repeat) = format_prompt_for_attempt(prompt, require_number);
+        write_prompt(&initial).await;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.read_one_event(remaining).await {
+                None => {
+                    self.state
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .confirm_number = true;
+                    return ApprovalOutcome::Timeout;
+                }
+                Some(ReadEvent::Eof) => {
+                    self.state
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .confirm_number = false;
+                    return ApprovalOutcome::Denied {
+                        reason: Some("eof on stdin".into()),
+                        actor: None,
+                    };
+                }
+                Some(ReadEvent::Line(line)) => {
+                    match parse_decision_numbered(&line, require_number) {
+                        ParsedDecision::Outcome(outcome) => {
+                            self.state
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .confirm_number = false;
+                            return outcome;
+                        }
+                        ParsedDecision::NeedsNumber => {
+                            write_prompt(&repeat).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read_one_event(&self, timeout: Duration) -> Option<ReadEvent> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Some(ReadEvent::Eof);
+            }
+            let id = guard.next_waiter_id;
+            guard.next_waiter_id += 1;
             guard.waiter = Some(Waiter { id, tx });
             self.state.1.notify_one();
             id
@@ -306,12 +528,9 @@ impl LineReader {
             id,
         };
         match tokio::time::timeout(timeout, rx).await {
-            Err(_) => ApprovalOutcome::Timeout,
-            Ok(Err(_)) | Ok(Ok(ReadEvent::Eof)) => ApprovalOutcome::Denied {
-                reason: Some("eof on stdin".into()),
-                actor: None,
-            },
-            Ok(Ok(ReadEvent::Line(line))) => parse_decision(&line),
+            Err(_) => None,
+            Ok(Err(_)) | Ok(Ok(ReadEvent::Eof)) => Some(ReadEvent::Eof),
+            Ok(Ok(event)) => Some(event),
         }
     }
 }
@@ -319,7 +538,13 @@ impl LineReader {
 fn global_stdin_reader() -> &'static LineReader {
     use std::io::BufRead;
     static READER: std::sync::OnceLock<LineReader> = std::sync::OnceLock::new();
-    READER.get_or_init(|| LineReader::spawn_loop(|line| std::io::stdin().lock().read_line(line)))
+    READER.get_or_init(|| {
+        LineReader::spawn_with_flush(
+            |line| std::io::stdin().lock().read_line(line),
+            flush_terminal_input,
+            drain_std_stdin_buffer,
+        )
+    })
 }
 
 #[async_trait]
@@ -600,13 +825,29 @@ where
     }
 }
 
+enum ParsedDecision {
+    Outcome(ApprovalOutcome),
+    NeedsNumber,
+}
+
+#[cfg(test)]
 fn parse_decision(line: &str) -> ApprovalOutcome {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return ApprovalOutcome::Denied {
+    match parse_decision_numbered(line, None) {
+        ParsedDecision::Outcome(outcome) => outcome,
+        ParsedDecision::NeedsNumber => ApprovalOutcome::Denied {
             reason: None,
             actor: None,
-        };
+        },
+    }
+}
+
+fn parse_decision_numbered(line: &str, required_number: Option<u64>) -> ParsedDecision {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return ParsedDecision::Outcome(ApprovalOutcome::Denied {
+            reason: None,
+            actor: None,
+        });
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -615,11 +856,22 @@ fn parse_decision(line: &str) -> ApprovalOutcome {
     // than "this terminal session"; leave `actor: None` so the
     // runtime falls back to the surface-derived "stdin" label.
     match head.as_str() {
-        "y" | "yes" => ApprovalOutcome::Approved { actor: None },
-        _ => ApprovalOutcome::Denied {
+        "y" | "yes" => match required_number {
+            None => ParsedDecision::Outcome(ApprovalOutcome::Approved { actor: None }),
+            Some(n) => {
+                let expected = n.to_string();
+                let given = tail.as_deref().and_then(|s| s.split_whitespace().next());
+                if given == Some(expected.as_str()) {
+                    ParsedDecision::Outcome(ApprovalOutcome::Approved { actor: None })
+                } else {
+                    ParsedDecision::NeedsNumber
+                }
+            }
+        },
+        _ => ParsedDecision::Outcome(ApprovalOutcome::Denied {
             reason: tail.filter(|s| !s.is_empty()),
             actor: None,
-        },
+        }),
     }
 }
 
@@ -854,7 +1106,7 @@ mod tests {
         });
 
         let first = reader
-            .ask_with(Duration::from_millis(50), || async {})
+            .ask_prompt(Duration::from_millis(50), "approve? [y/N]: ", |_| async {})
             .await;
         assert_eq!(first, ApprovalOutcome::Timeout);
 
@@ -863,14 +1115,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let second = reader
-            .ask_with(Duration::from_millis(50), || async {})
+            .ask_prompt(Duration::from_millis(50), "approve? [y/N]: ", |_| async {})
             .await;
         assert_eq!(second, ApprovalOutcome::Timeout);
         drop(tx);
     }
 
     #[tokio::test]
-    async fn answer_typed_during_second_prompt_after_first_timeout_is_received() {
+    async fn answer_typed_during_second_prompt_after_first_timeout_requires_number_then_resets() {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let reader = LineReader::spawn_loop(move |line| match rx.recv() {
             Ok(s) => {
@@ -881,28 +1133,62 @@ mod tests {
         });
 
         let first = reader
-            .ask_with(Duration::from_millis(50), || async {})
+            .ask_prompt(Duration::from_millis(50), "approve? [y/N]: ", |_| async {})
             .await;
         assert_eq!(first, ApprovalOutcome::Timeout);
 
         // Reader thread is still blocked in prompt 1's recv(). Prompt 2
-        // opens before the operator types "y\n", so prompt 2 gets it.
+        // requires "y 2"; bare "y" repeats the question without approving
+        // or denying, and "y 2" approves.
         let sender = tx.clone();
         let writer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
             sender.send("y\n".into()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sender.send("y 1\n".into()).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sender.send("y 2\n".into()).unwrap();
         });
-        let second = reader.ask_with(Duration::from_secs(1), || async {}).await;
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let shown_cb = shown.clone();
+        let second = reader
+            .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", move |s| {
+                shown_cb.lock().unwrap().push(s.to_string());
+                async {}
+            })
+            .await;
         writer.await.unwrap();
         assert_eq!(second, ApprovalOutcome::Approved { actor: None });
+        let prompts = shown.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert!(prompts[0].contains("timed out"), "{prompts:?}");
+        assert!(prompts[0].contains("y 2"), "{prompts:?}");
+        assert_eq!(prompts[1], "approve prompt #2? [y 2/N]: ");
+        assert_eq!(prompts[2], "approve prompt #2? [y 2/N]: ");
+
+        // Once a prompt is answered, the next prompt returns to plain "y".
+        let third_sender = tx.clone();
+        let third_shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let third_cb = third_shown.clone();
+        let third = reader
+            .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", move |s| {
+                third_cb.lock().unwrap().push(s.to_string());
+                let tx = third_sender.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = tx.send("y\n".into());
+                });
+                async {}
+            })
+            .await;
+        assert_eq!(third, ApprovalOutcome::Approved { actor: None });
+        assert_eq!(*third_shown.lock().unwrap(), vec!["approve? [y/N]: "]);
         drop(tx);
     }
 
     #[tokio::test]
-    async fn prebuffered_second_answer_is_kept_for_the_next_prompt() {
+    async fn after_timeout_n_and_empty_line_deny_and_reset() {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        tx.send("y\n".into()).unwrap();
-        tx.send("n\n".into()).unwrap();
         let reader = LineReader::spawn_loop(move |line| match rx.recv() {
             Ok(s) => {
                 line.push_str(&s);
@@ -911,19 +1197,123 @@ mod tests {
             Err(_) => Ok(0),
         });
 
-        let first = reader.ask_with(Duration::from_secs(1), || async {}).await;
-        assert_eq!(first, ApprovalOutcome::Approved { actor: None });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let second = reader.ask_with(Duration::from_secs(1), || async {}).await;
         assert_eq!(
-            second,
+            reader
+                .ask_prompt(Duration::from_millis(50), "approve? [y/N]: ", |_| async {})
+                .await,
+            ApprovalOutcome::Timeout
+        );
+        let deny_tx = tx.clone();
+        assert_eq!(
+            reader
+                .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", move |_| {
+                    let tx = deny_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = tx.send("n\n".into());
+                    });
+                    async {}
+                })
+                .await,
             ApprovalOutcome::Denied {
                 reason: None,
                 actor: None,
             }
         );
+
+        // Prompt 3 is back to plain "y" after prompt 2 was denied.
+        let approve_tx = tx.clone();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let shown_cb = shown.clone();
+        assert_eq!(
+            reader
+                .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", move |s| {
+                    shown_cb.lock().unwrap().push(s.to_string());
+                    let tx = approve_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = tx.send("y\n".into());
+                    });
+                    async {}
+                })
+                .await,
+            ApprovalOutcome::Approved { actor: None }
+        );
+        assert_eq!(*shown.lock().unwrap(), vec!["approve? [y/N]: "]);
+
+        // Empty line after timeout also denies.
+        assert_eq!(
+            reader
+                .ask_prompt(Duration::from_millis(50), "approve? [y/N]: ", |_| async {})
+                .await,
+            ApprovalOutcome::Timeout
+        );
+        let empty_tx = tx.clone();
+        assert_eq!(
+            reader
+                .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", move |_| {
+                    let tx = empty_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = tx.send("\n".into());
+                    });
+                    async {}
+                })
+                .await,
+            ApprovalOutcome::Denied {
+                reason: None,
+                actor: None,
+            }
+        );
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn prebuffered_second_answer_is_discarded_before_the_next_prompt() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+            String,
+        >::new()));
+        let pending_read = pending.clone();
+        let pending_flush = pending.clone();
+        let reader = LineReader::spawn_with_flush(
+            move |line| {
+                if let Some(s) = pending_read.lock().unwrap().pop_front() {
+                    line.push_str(&s);
+                    return Ok(s.len());
+                }
+                match rx.recv() {
+                    Ok(s) => {
+                        line.push_str(&s);
+                        Ok(s.len())
+                    }
+                    Err(_) => Ok(0),
+                }
+            },
+            || {},
+            move || {
+                pending_flush.lock().unwrap().clear();
+            },
+        );
+
+        let sender = tx.clone();
+        let pending_send = pending.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Simulate a single read buffering a second "y\n" behind prompt 1's "y\n".
+            pending_send.lock().unwrap().push_back("y\n".into());
+            sender.send("y\n".into()).unwrap();
+        });
+        let first = reader
+            .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", |_| async {})
+            .await;
+        writer.await.unwrap();
+        assert_eq!(first, ApprovalOutcome::Approved { actor: None });
+
+        let second = reader
+            .ask_prompt(Duration::from_millis(60), "approve? [y/N]: ", |_| async {})
+            .await;
+        assert_eq!(second, ApprovalOutcome::Timeout);
         drop(tx);
     }
 
@@ -940,7 +1330,9 @@ mod tests {
         });
 
         for _ in 0..2 {
-            let outcome = reader.ask_with(Duration::from_secs(1), || async {}).await;
+            let outcome = reader
+                .ask_prompt(Duration::from_secs(1), "approve? [y/N]: ", |_| async {})
+                .await;
             assert_eq!(
                 outcome,
                 ApprovalOutcome::Denied {

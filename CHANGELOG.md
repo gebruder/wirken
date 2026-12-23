@@ -166,9 +166,14 @@ tagged.
 - `wirken ask` and `wirken lyrik` exit promptly after an approval prompt
   times out on a terminal, instead of hanging in Tokio's runtime shutdown on
   an abandoned `tokio::io::stdin()` read. One dedicated reader thread reads
-  for the life of the process, discards a line that arrives after its prompt
-  closed, and delivers an answer typed at a later prompt instead of losing
-  it to the earlier timed-out read.
+  for the life of the process and discards a line that arrives after its
+  prompt closed. Before every prompt is printed, unread terminal input is
+  flushed (`tcflush` `TCIFLUSH`, or `FlushConsoleInputBuffer` on Windows) and
+  buffered bytes in `std`'s stdin are drained when the reader is idle. After
+  a prompt times out in the process, the next prompt says so, shows its
+  number, and approves only on `y <number>` (a bare `y` repeats the question;
+  `n` or an empty line denies), returning to plain `y` once a prompt is
+  answered.
 - An agent reading a model's OpenAI-shape stream takes each tool call index
   the provider sends as one call, in the order it first appears, rather than
   making room for that many calls: a stream with a very large index no longer

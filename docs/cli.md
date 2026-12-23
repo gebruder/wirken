@@ -126,6 +126,13 @@ hang on a prompt nobody will answer. `WIRKEN_ASK_APPROVAL_TIMEOUT_S` sets the
 read deadline (default 60). A prompt left unanswered past the deadline is a
 denial: the model is told the action was refused and not executed, and the
 chain records a `PermissionDenied` row with `approval timeout` as its reason.
+Before each prompt is printed, unread terminal input is discarded (and
+anything already buffered in `std`'s stdin when the reader is idle), so a
+partial `y` or extra line typed earlier cannot approve the next prompt. After
+a prompt times out in the process, the next prompt says so, shows its number,
+and approves only on `y <number>`; a bare `y` repeats the question and
+neither approves nor denies, while `n` or an empty line denies. Prompts
+return to a plain `y` once one is answered.
 
 `wirken ask` runs no gateway, so the agent it builds cannot spawn
 sub-agents: a `spawn_subagent` call returns an error saying so, naming
