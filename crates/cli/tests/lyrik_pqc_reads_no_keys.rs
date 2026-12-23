@@ -361,8 +361,10 @@ fn a_run_without_the_class_execs_as_before() {
     for line in [
         format!("certs/server.key=[{KEY_BYTES}]"),
         format!("notes.txt=[{KEY_BYTES}]"),
-        format!(".env=[SECRET={ENV_BYTES}]"),
-        format!("settings.txt=[SECRET={ENV_BYTES}]"),
+        // `.env` and `.env.*` (and symlinks to them) are masked by default
+        // in every container exec unless overridden in sandbox.json.
+        ".env=[]".to_string(),
+        "settings.txt=[]".to_string(),
         format!("history=[{KEY_BYTES}]"),
     ] {
         assert!(out.contains(&line), "missing {line} in:\n{out}");

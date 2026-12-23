@@ -354,6 +354,10 @@ pub struct SandboxConfig {
     pub hide_git: bool,
 }
 
+/// Default file-name globs masked from container `exec` calls unless
+/// overridden by `masked_file_names` in `sandbox.json`.
+pub const DEFAULT_MASKED_FILE_NAMES: &[&str] = &[".env", ".env.*"];
+
 /// Default wall-clock limit on one command.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 

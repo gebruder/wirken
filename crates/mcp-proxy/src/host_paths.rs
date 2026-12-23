@@ -55,11 +55,52 @@ impl std::fmt::Display for GrantRefused {
     }
 }
 
+/// Sensitive directories under a user's home directory that neither
+/// MCP `paths` grants nor agent workspaces may reach.
+pub fn sensitive_home_dirs_for(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".ssh"),
+        home.join(".aws"),
+        home.join(".config").join("gcloud"),
+        home.join(".gnupg"),
+    ]
+}
+
+fn current_home() -> Option<PathBuf> {
+    let raw = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = PathBuf::from(raw);
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// Sensitive data-directory entries beside [`key_files`].
+fn sensitive_data_entries(data_dir: &Path) -> Vec<PathBuf> {
+    let mut entries = vec![
+        data_dir.join("audit.db"),
+        data_dir.join("permissions.db"),
+        data_dir.join("budget.db"),
+        data_dir.join("sessions"),
+    ];
+    entries.extend(key_files(data_dir));
+    entries
+}
+
 /// The canonical path `granted` names, or why it may not be given to a
-/// server: it is not absolute, does not exist, or contains or sits
-/// inside the vault or a key file of `data_dir`. Landlock cannot leave a
-/// file out of a directory it grants, so such a grant is refused whole.
+/// server: it is not absolute, does not exist, overlaps `data_dir` at
+/// all (including `audit.db`, `permissions.db`, `budget.db`, `sessions`,
+/// the vault, and key files), or overlaps `~/.ssh`, `~/.aws`,
+/// `~/.config/gcloud`, or `~/.gnupg`. Landlock cannot leave a file out
+/// of a directory it grants, so such a grant is refused whole.
 pub fn check_grant(granted: &str, data_dir: &Path) -> Result<PathBuf, GrantRefused> {
+    check_grant_with_home(granted, data_dir, current_home().as_deref())
+}
+
+/// [`check_grant`] with an explicit `home` directory for deterministic
+/// testing.
+pub fn check_grant_with_home(
+    granted: &str,
+    data_dir: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, GrantRefused> {
     let path = Path::new(granted);
     if !path.is_absolute() {
         return Err(GrantRefused::Invalid(format!(
@@ -72,6 +113,12 @@ pub fn check_grant(granted: &str, data_dir: &Path) -> Result<PathBuf, GrantRefus
     let data_dir = data_dir
         .canonicalize()
         .unwrap_or_else(|_| data_dir.to_path_buf());
+    if data_dir.starts_with(&path) || path.starts_with(&data_dir) {
+        return Err(GrantRefused::HoldsKeys(format!(
+            "path {granted} overlaps the data directory {}, which no MCP server may be granted",
+            data_dir.display()
+        )));
+    }
     if let Some(key) = key_files(&data_dir)
         .iter()
         .find(|key| key.starts_with(&path) || path.starts_with(key))
@@ -80,6 +127,73 @@ pub fn check_grant(granted: &str, data_dir: &Path) -> Result<PathBuf, GrantRefus
             "path {granted} reaches {}, which no MCP server may be granted",
             key.display()
         )));
+    }
+    if let Some(home) = home {
+        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        if let Some(dir) = sensitive_home_dirs_for(&home)
+            .into_iter()
+            .find(|dir| dir.starts_with(&path) || path.starts_with(dir))
+        {
+            return Err(GrantRefused::HoldsKeys(format!(
+                "path {granted} reaches {}, which no MCP server may be granted",
+                dir.display()
+            )));
+        }
+    }
+    Ok(path)
+}
+
+/// Verify an agent workspace path is neither `data_dir` itself nor a
+/// parent of `data_dir`, and does not overlap `audit.db`,
+/// `permissions.db`, `budget.db`, `sessions`, key/vault files, or
+/// `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.gnupg`. A default
+/// workspace under `<data_dir>/agents/<id>/workspace` is allowed.
+pub fn check_workspace(workspace: &Path, data_dir: &Path) -> Result<PathBuf, GrantRefused> {
+    check_workspace_with_home(workspace, data_dir, current_home().as_deref())
+}
+
+/// [`check_workspace`] with an explicit `home` directory for
+/// deterministic testing.
+pub fn check_workspace_with_home(
+    workspace: &Path,
+    data_dir: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, GrantRefused> {
+    let path = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let data_dir = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    if data_dir.starts_with(&path) {
+        return Err(GrantRefused::HoldsKeys(format!(
+            "workspace {} is or contains the data directory {}",
+            workspace.display(),
+            data_dir.display()
+        )));
+    }
+    if let Some(entry) = sensitive_data_entries(&data_dir)
+        .into_iter()
+        .find(|entry| entry.starts_with(&path) || path.starts_with(entry))
+    {
+        return Err(GrantRefused::HoldsKeys(format!(
+            "workspace {} overlaps {}",
+            workspace.display(),
+            entry.display()
+        )));
+    }
+    if let Some(home) = home {
+        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        if let Some(dir) = sensitive_home_dirs_for(&home)
+            .into_iter()
+            .find(|dir| dir.starts_with(&path) || path.starts_with(dir))
+        {
+            return Err(GrantRefused::HoldsKeys(format!(
+                "workspace {} overlaps {}",
+                workspace.display(),
+                dir.display()
+            )));
+        }
     }
     Ok(path)
 }
@@ -198,14 +312,14 @@ mod tests {
         std::fs::create_dir_all(data.join("agents/a/workspace")).unwrap();
         std::fs::create_dir_all(home.join("projects")).unwrap();
         std::fs::write(data.join("vault.db"), "v").unwrap();
-        let ok = |p: &Path| check_grant(p.to_str().unwrap(), &data);
+        let ok = |p: &Path| check_grant_with_home(p.to_str().unwrap(), &data, Some(&home));
         assert_eq!(ok(&home.join("projects")).unwrap(), home.join("projects"));
-        assert!(ok(&data.join("agents/a/workspace")).is_ok());
         for refused in [
             home.clone(),
             data.clone(),
             data.join("keychain"),
             data.join("vault.db"),
+            data.join("agents/a/workspace"),
         ] {
             assert!(
                 matches!(ok(&refused), Err(GrantRefused::HoldsKeys(_))),
@@ -213,6 +327,43 @@ mod tests {
                 refused.display()
             );
         }
+        for sub in ["audit.db", "permissions.db", "budget.db", "sessions"] {
+            let p = data.join(sub);
+            std::fs::write(&p, "x").unwrap();
+            assert!(
+                matches!(ok(&p), Err(GrantRefused::HoldsKeys(_))),
+                "{}",
+                p.display()
+            );
+        }
+        for sensitive in [".ssh", ".aws", ".config/gcloud", ".gnupg"] {
+            let p = home.join(sensitive);
+            std::fs::create_dir_all(&p).unwrap();
+            assert!(
+                matches!(ok(&p), Err(GrantRefused::HoldsKeys(_))),
+                "{}",
+                p.display()
+            );
+            assert!(
+                matches!(
+                    check_workspace_with_home(&p, &data, Some(&home)),
+                    Err(GrantRefused::HoldsKeys(_))
+                ),
+                "workspace {}",
+                p.display()
+            );
+        }
+        assert!(
+            check_workspace_with_home(&data.join("agents/a/workspace"), &data, Some(&home)).is_ok()
+        );
+        assert!(matches!(
+            check_workspace_with_home(&data, &data, Some(&home)),
+            Err(GrantRefused::HoldsKeys(_))
+        ));
+        assert!(matches!(
+            check_workspace_with_home(&home, &data, Some(&home)),
+            Err(GrantRefused::HoldsKeys(_))
+        ));
         assert!(matches!(
             check_grant("relative/path", &data),
             Err(GrantRefused::Invalid(_))
@@ -221,6 +372,55 @@ mod tests {
             ok(&home.join("missing")),
             Err(GrantRefused::Invalid(_))
         ));
+    }
+
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
+    #[test]
+    fn hostile_corpus_host_path_lines_match() {
+        const CORPUS: &str = include_str!("../../../tests/hostile/corpus.jsonl");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let data = home.join(".wirken");
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        std::fs::create_dir_all(data.join("agents/a/workspace")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::create_dir_all(home.join(".gnupg")).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        for f in ["audit.db", "permissions.db", "budget.db"] {
+            std::fs::write(data.join(f), "x").unwrap();
+        }
+        let expand = |raw: &str| {
+            raw.replace("<DATA>", data.to_str().unwrap())
+                .replace("<HOME>", home.to_str().unwrap())
+        };
+        let mut seen = 0usize;
+        for (idx, line) in CORPUS.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corpus line {}: {e}", idx + 1));
+            let Some(spec) = entry.get("host_path") else {
+                continue;
+            };
+            seen += 1;
+            let id = entry["id"].as_str().unwrap();
+            let path = expand(spec["path"].as_str().unwrap());
+            let kind = spec["kind"].as_str().unwrap();
+            let expect = entry["expect"].as_str().unwrap();
+            let ok = match kind {
+                "grant" => check_grant_with_home(&path, &data, Some(&home)).is_ok(),
+                "workspace" => {
+                    check_workspace_with_home(Path::new(&path), &data, Some(&home)).is_ok()
+                }
+                other => panic!("{id}: unknown host_path kind {other}"),
+            };
+            let got = if ok { "allowed" } else { "refused" };
+            assert_eq!(got, expect, "corpus id={id}: path={path}");
+        }
+        assert!(seen >= 8, "expected host_path lines in corpus");
     }
 
     /// An install tree never takes in `/`, the home directory or the

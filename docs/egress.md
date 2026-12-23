@@ -215,6 +215,9 @@ wirken agents set-egress work --channel slack --mode none
 wirken agents list
 ```
 
+The `exec` egress setting governs sandboxed `exec` only: `web_search` and
+`generate_image` run in the gateway to fixed hosts and are not governed by it.
+
 The channel must already be bound to the agent; egress on an unbound channel would never take effect, so that is refused rather than stored. Unknown modes, IP literals, entries carrying a scheme, port, path, or credentials, `--domains` without `allowlist`, `allowlist` without `--domains`, and mixing `*` with specific hosts are all rejected at config time. This is deliberately stricter than the runtime resolver, which fails closed silently: silence is right in the hot path and wrong at a prompt.
 
 ### Topology

@@ -132,6 +132,7 @@ pub(crate) const SANDBOX_KEYS: &[&str] = &[
     "cgroup_parent",
     "commands",
     "image",
+    "masked_file_names",
     "memory_mb",
     "mode",
     "network",
@@ -269,7 +270,17 @@ pub fn load_sandbox_config(data_dir: &Path) -> anyhow::Result<SandboxConfig> {
 fn sandbox_json_config(data_dir: &Path) -> Result<SandboxConfig, String> {
     let path = data_dir.join("sandbox.json");
     let Some(val) = wirken_agent::sandbox::read_sandbox_json(data_dir)? else {
-        return Ok(SandboxConfig::default());
+        let mut cfg = SandboxConfig::default();
+        if matches!(
+            cfg.mode,
+            SandboxMode::ExecOnly | SandboxMode::GVisor | SandboxMode::Kata
+        ) {
+            cfg.masked_file_names = wirken_agent::sandbox::DEFAULT_MASKED_FILE_NAMES
+                .iter()
+                .map(|g| g.to_string())
+                .collect();
+        }
+        return Ok(cfg);
     };
     // An unknown key warns and is ignored: a file written for a newer
     // build must not stop an older one from starting. The mode is not
@@ -357,6 +368,38 @@ fn sandbox_json_config(data_dir: &Path) -> Result<SandboxConfig, String> {
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| format!("{}: `commands`: {e}", path.display()))?,
     };
+    let masked_file_names = match val.get("masked_file_names") {
+        None | Some(serde_json::Value::Null) => {
+            if matches!(
+                mode,
+                SandboxMode::ExecOnly | SandboxMode::GVisor | SandboxMode::Kata
+            ) {
+                wirken_agent::sandbox::DEFAULT_MASKED_FILE_NAMES
+                    .iter()
+                    .map(|g| g.to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    format!(
+                        "{}: `masked_file_names` entries must be strings, got {v}",
+                        path.display()
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(v) => {
+            return Err(format!(
+                "{}: `masked_file_names` must be an array of strings, got {v}",
+                path.display()
+            ));
+        }
+    };
     Ok(SandboxConfig {
         mode,
         network,
@@ -364,6 +407,7 @@ fn sandbox_json_config(data_dir: &Path) -> Result<SandboxConfig, String> {
         sidecar_binary,
         cgroup_parent,
         command_rules,
+        masked_file_names,
         image,
         memory_bytes,
         pids_limit,
@@ -1587,6 +1631,7 @@ mod tests {
         let every_key = serde_json::json!({
             "mode": "gvisor",
             "image": "example.invalid/sandbox:test",
+            "masked_file_names": ["*.key"],
             "network": true,
             "shell": "sh",
             "sidecar_binary": "/opt/wirken/egress-sidecar",
@@ -1614,6 +1659,11 @@ mod tests {
         assert_eq!(
             cfg.image, "example.invalid/sandbox:test",
             "image is not read"
+        );
+        assert_eq!(
+            cfg.masked_file_names,
+            vec!["*.key".to_string()],
+            "masked_file_names is not read"
         );
         assert!(cfg.network && !default.network, "network is not read");
         assert_ne!(cfg.shell, default.shell, "shell is not read");
@@ -1663,6 +1713,29 @@ mod tests {
         std::fs::write(tmp.path().join("sandbox.json"), r#"{"mode":"gvisor"}"#).unwrap();
         let cfg = load_sandbox_config(tmp.path()).unwrap();
         assert_eq!(cfg.mode, SandboxMode::GVisor);
+        assert_eq!(cfg.masked_file_names, vec![".env", ".env.*"]);
+    }
+
+    #[test]
+    fn load_sandbox_config_allows_overriding_masked_file_names() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("sandbox.json"),
+            r#"{"mode":"gvisor","masked_file_names":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            load_sandbox_config(tmp.path())
+                .unwrap()
+                .masked_file_names
+                .is_empty()
+        );
+        std::fs::write(
+            tmp.path().join("sandbox.json"),
+            r#"{"mode":"gvisor","masked_file_names":"bad"}"#,
+        )
+        .unwrap();
+        assert!(load_sandbox_config(tmp.path()).is_err());
     }
 
     #[test]

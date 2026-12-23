@@ -176,6 +176,8 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     }
 
     let workspace = cfg.data_dir.join("workspace");
+    wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     std::fs::create_dir_all(&workspace)?;
 
     let session_log_concrete = open_signed_session_log(&cfg)?;
@@ -313,6 +315,8 @@ async fn send_with_agent_config(
     };
 
     let workspace = cfg.agent_workspace(&agent_cfg.id);
+    wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     std::fs::create_dir_all(&workspace)?;
 
     let session_log_concrete = open_signed_session_log(cfg)?;
@@ -419,6 +423,8 @@ async fn send_on_plan(
     skills: Vec<wirken_agent::skill::Skill>,
     cfg: &wirken_gateway::config::GatewayConfig,
 ) -> Result<()> {
+    wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     std::fs::create_dir_all(&workspace)?;
     let session_log_concrete = open_signed_session_log(cfg)?;
     let session_log: std::sync::Arc<dyn wirken_audit::SessionLog> = session_log_concrete.clone();

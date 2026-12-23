@@ -168,7 +168,10 @@ pub async fn add(args: AddArgs) -> Result<()> {
         .context(format!("Failed to register agent '{id}'"))?;
 
     // Create per-agent directories
-    std::fs::create_dir_all(cfg.agent_workspace(&id))?;
+    let ws = cfg.agent_workspace(&id);
+    wirken_mcp_proxy::host_paths::check_workspace(&ws, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::create_dir_all(&ws)?;
     std::fs::create_dir_all(cfg.agent_skills_dir(&id))?;
 
     println!();
@@ -319,7 +322,10 @@ async fn add_noninteractive(args: AddArgs) -> Result<()> {
         .register(&agent_config)
         .context(format!("Failed to register agent '{id}'"))?;
 
-    std::fs::create_dir_all(cfg.agent_workspace(&id))?;
+    let ws = cfg.agent_workspace(&id);
+    wirken_mcp_proxy::host_paths::check_workspace(&ws, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::create_dir_all(&ws)?;
     std::fs::create_dir_all(cfg.agent_skills_dir(&id))?;
 
     println!("  Agent '{name}' ({id}) registered.");
@@ -395,7 +401,10 @@ async fn add_plan_noninteractive(
             auth: ProviderAuth::Plan,
         })
         .context(format!("Failed to register agent '{id}'"))?;
-    std::fs::create_dir_all(cfg.agent_workspace(&id))?;
+    let ws = cfg.agent_workspace(&id);
+    wirken_mcp_proxy::host_paths::check_workspace(&ws, &cfg.data_dir)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::create_dir_all(&ws)?;
     std::fs::create_dir_all(cfg.agent_skills_dir(&id))?;
     println!("  Agent '{name}' ({id}) registered.");
     println!("  Model: {model} (plan sign-in '{entry}')");
