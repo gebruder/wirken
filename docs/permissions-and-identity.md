@@ -351,8 +351,8 @@ stopped nothing runs under its id:
   `resume` goes through. WebChat answers 409, and its notice names
   `wirken agents resume <agent>`.
 - A cron firing for it is skipped with a `cron.skipped` row, not deferred.
-- A turn does not start, and a turn already running ends at its next tool
-  call.
+- A turn does not start, and a turn already running ends before its next
+  model call (including compaction summaries) or tool call.
 - A parent's `spawn_subagent` of it returns `Agent stopped: '<id>' was
   stopped by the operator`, the way a denied tool returns `Permission denied`,
   and the parent goes on with its turn.

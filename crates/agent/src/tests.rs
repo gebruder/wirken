@@ -23928,3 +23928,484 @@ fn a_sanitizer_report_printed_late_is_kept_whole() {
     assert!(!report.contains("other"));
     assert_eq!(sanitizer_report("ok\n", "exit 1\n"), None);
 }
+// ---------------------------------------------------------------------------
+// A stopped agent or cancelled turn whose pending approval is denied
+// records the denial and tool result, then stops before writing the next
+// `llm_request` row or sending the next HTTP request to the provider.
+// ---------------------------------------------------------------------------
+mod stop_before_next_model_call {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use wirken_audit::{ApprovalSource, SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+    use wirken_gateway::permissions::PermissionStore;
+
+    use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
+    use crate::error::{AgentError, PermissionDenialContext};
+    use crate::llm::LlmConfig;
+    use crate::runtime::Agent;
+
+    async fn counting_stub(
+        messages: Vec<serde_json::Value>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut next = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_task.clone();
+                let msgs = messages.clone();
+                let idx = next;
+                next += 1;
+                tokio::spawn(async move {
+                    let mut served = idx;
+                    loop {
+                        let mut request = Vec::new();
+                        let mut buf = vec![0u8; 16384];
+                        let mut got_eof = false;
+                        loop {
+                            let Ok(n) = socket.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                got_eof = true;
+                                break;
+                            }
+                            request.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&request);
+                            if let Some(end) = text.find("\r\n\r\n") {
+                                let length = text[..end]
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|v| v.trim().parse::<usize>().unwrap())
+                                    })
+                                    .unwrap_or(0);
+                                if request.len() >= end + 4 + length {
+                                    break;
+                                }
+                            }
+                        }
+                        if got_eof && request.is_empty() {
+                            return;
+                        }
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        let is_stream =
+                            String::from_utf8_lossy(&request).contains("\"stream\":true");
+                        let message = msgs.get(served).cloned().unwrap_or_else(
+                            || serde_json::json!({"role": "assistant", "content": "unexpected"}),
+                        );
+                        served += 1;
+                        let resp = if is_stream {
+                            let body = if let Some(calls) =
+                                message.get("tool_calls").and_then(|v| v.as_array())
+                            {
+                                let mut out = String::new();
+                                for (i, call) in calls.iter().enumerate() {
+                                    let chunk = serde_json::json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [{
+                                                    "index": i,
+                                                    "id": call["id"],
+                                                    "function": call["function"],
+                                                }]
+                                            }
+                                        }]
+                                    });
+                                    out.push_str(&format!("data: {chunk}\n\n"));
+                                }
+                                out.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+                                out.push_str("data: [DONE]\n\n");
+                                out
+                            } else {
+                                let content = message
+                                    .get("content")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let chunk = serde_json::json!({
+                                    "choices": [{"index": 0, "delta": {"content": content}}]
+                                });
+                                format!(
+                                    "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                                )
+                            };
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            let finish = if message.get("tool_calls").is_some() {
+                                "tool_calls"
+                            } else {
+                                "stop"
+                            };
+                            let body = serde_json::json!({
+                                "id": "chatcmpl-test",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": "stub",
+                                "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        if socket.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), hits, task)
+    }
+
+    struct DenyOnStopGate {
+        action: Box<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl ApprovalGate for DenyOnStopGate {
+        async fn request_approval(&self, _ctx: &PermissionDenialContext) -> ApprovalOutcome {
+            (self.action)();
+            ApprovalOutcome::Denied {
+                reason: Some("agent stopped".into()),
+                actor: None,
+            }
+        }
+
+        fn source(&self) -> ApprovalSource {
+            ApprovalSource::Cli
+        }
+    }
+
+    fn tool_then_reply() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_held",
+                    "type": "function",
+                    "function": {"name": "vault_dump_all", "arguments": "{}"},
+                }],
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "should never be requested",
+            }),
+        ]
+    }
+
+    fn build_agent(
+        agent_id: &str,
+        session: &str,
+        base_url: String,
+    ) -> (
+        TempDir,
+        Arc<SqliteSessionLog>,
+        Arc<std::sync::Mutex<PermissionStore>>,
+        Agent,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let perms = Arc::new(std::sync::Mutex::new(
+            PermissionStore::open(&tmp.path().join("perms.db")).unwrap(),
+        ));
+        let mut agent = Agent::new(
+            session.to_string(),
+            tmp.path().to_path_buf(),
+            LlmConfig {
+                provider: "custom".into(),
+                model: "stub".into(),
+                base_url,
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            perms.clone(),
+        )
+        .unwrap();
+        agent.set_agent_id(agent_id);
+        (tmp, log, perms, agent)
+    }
+
+    fn events_for(log: &SqliteSessionLog, session: &str) -> Vec<SessionEvent> {
+        log.get_since(&log.handle_for(SessionId::new(session)), 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_records_the_denial_and_starts_no_next_model_call() {
+        let agent_id = "stop-no-next-call";
+        let session = "stop-no-next-call/test/c1";
+        let (base_url, hits, server) = counting_stub(tool_then_reply()).await;
+        let (_tmp, log, perms, mut agent) = build_agent(agent_id, session, base_url);
+        let perms_for_gate = perms.clone();
+        agent.set_approval_gate(Arc::new(DenyOnStopGate {
+            action: Box::new(move || {
+                perms_for_gate
+                    .lock()
+                    .unwrap()
+                    .stop_agent(agent_id, "op")
+                    .unwrap();
+                crate::stop::cancel_turns(agent_id);
+            }),
+        }));
+
+        let err = agent
+            .process_message("dump it", "m-1".into())
+            .await
+            .err()
+            .expect("expected AgentStopped");
+        assert!(matches!(err, AgentError::AgentStopped { .. }), "{err:?}");
+
+        // Give any stray hyper background task a moment to deliver.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.abort();
+
+        let events = events_for(&log, session);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::PermissionDenied { denial_reason: Some(r), .. } if r == "agent stopped"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::ToolResult { call_id, success: false, .. } if call_id == "call_held"
+        )));
+        let llm_requests = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::LlmRequest { .. }))
+            .count();
+        assert_eq!(
+            llm_requests, 1,
+            "no second llm_request row may be written: {events:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no second HTTP request may reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_runs_no_second_model_call_when_stop_precedes_cancel() {
+        let agent_id = "stop-store-only";
+        let session = "stop-store-only/test/c1";
+        let (base_url, hits, server) = counting_stub(tool_then_reply()).await;
+        let (_tmp, log, perms, mut agent) = build_agent(agent_id, session, base_url);
+        let perms_for_gate = perms.clone();
+        agent.set_approval_gate(Arc::new(DenyOnStopGate {
+            action: Box::new(move || {
+                // Only mark stopped in the store, without calling cancel_turns yet,
+                // mirroring stop_running_agent resolving approvals before cancel_turns.
+                perms_for_gate
+                    .lock()
+                    .unwrap()
+                    .stop_agent(agent_id, "op")
+                    .unwrap();
+            }),
+        }));
+
+        let err = agent
+            .process_message("dump it", "m-1".into())
+            .await
+            .err()
+            .expect("expected AgentStopped");
+        assert!(matches!(err, AgentError::AgentStopped { .. }), "{err:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.abort();
+
+        let events = events_for(&log, session);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::PermissionDenied { denial_reason: Some(r), .. } if r == "agent stopped"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::ToolResult { call_id, success: false, .. } if call_id == "call_held"
+        )));
+        let llm_requests = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::LlmRequest { .. }))
+            .count();
+        assert_eq!(llm_requests, 1, "no second llm_request row may be written");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no second HTTP request may reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_streaming_records_the_denial_and_starts_no_next_model_call() {
+        let agent_id = "stop-stream-no-next";
+        let session = "stop-stream-no-next/test/c1";
+        let (base_url, hits, server) = counting_stub(tool_then_reply()).await;
+        let (_tmp, log, perms, mut agent) = build_agent(agent_id, session, base_url);
+        let perms_for_gate = perms.clone();
+        agent.set_approval_gate(Arc::new(DenyOnStopGate {
+            action: Box::new(move || {
+                perms_for_gate
+                    .lock()
+                    .unwrap()
+                    .stop_agent(agent_id, "op")
+                    .unwrap();
+                crate::stop::cancel_turns(agent_id);
+            }),
+        }));
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let err = agent
+            .process_message_stream_with("dump it", "m-1".into(), tx, Default::default())
+            .await
+            .err()
+            .expect("expected AgentStopped");
+        assert!(matches!(err, AgentError::AgentStopped { .. }), "{err:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.abort();
+
+        let events = events_for(&log, session);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::PermissionDenied { denial_reason: Some(r), .. } if r == "agent stopped"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::ToolResult { call_id, success: false, .. } if call_id == "call_held"
+        )));
+        let llm_requests = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::LlmRequest { .. }))
+            .count();
+        assert_eq!(llm_requests, 1, "no second llm_request row may be written");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no second HTTP request may reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_records_the_denial_and_starts_no_next_model_call() {
+        let agent_id = "cancel-no-next-call";
+        let session = "cancel-no-next-call/webchat/c1";
+        let (base_url, hits, server) = counting_stub(tool_then_reply()).await;
+        let (_tmp, log, _perms, mut agent) = build_agent(agent_id, session, base_url);
+        agent.set_approval_gate(Arc::new(DenyOnStopGate {
+            action: Box::new(move || {
+                crate::stop::cancel_session_turns(
+                    agent_id,
+                    session,
+                    crate::stop::TurnCancel {
+                        cancelled_by: "webchat:tab".into(),
+                        approvals_denied: 1,
+                    },
+                );
+            }),
+        }));
+
+        let err = agent
+            .process_message("dump it", "m-1".into())
+            .await
+            .err()
+            .expect("expected AgentStopped");
+        assert!(
+            matches!(
+                err,
+                AgentError::TurnCancelled { ref cancelled_by, approvals_denied: 1 }
+                    if cancelled_by == "webchat:tab"
+            ),
+            "{err:?}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.abort();
+
+        let events = events_for(&log, session);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::PermissionDenied { denial_reason: Some(r), .. } if r == "agent stopped"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::ToolResult { call_id, success: false, .. } if call_id == "call_held"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::TurnCancelled { cancelled_by, approvals_denied: 1 } if cancelled_by == "webchat:tab"
+        )));
+        let llm_requests = events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::LlmRequest { .. }))
+            .count();
+        assert_eq!(llm_requests, 1, "no second llm_request row may be written");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no second HTTP request may reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_starts_no_compaction_summary_call() {
+        let agent_id = "stop-no-compaction";
+        let session = "stop-no-compaction/test/c1";
+        let (base_url, hits, server) = counting_stub(vec![serde_json::json!({
+            "role": "assistant",
+            "content": "summary",
+        })])
+        .await;
+        let (_tmp, log, perms, mut agent) = build_agent(agent_id, session, base_url);
+        perms.lock().unwrap().stop_agent(agent_id, "op").unwrap();
+
+        let trimmed = vec![crate::context::TrimmedMessage {
+            role: crate::conversation::Role::User,
+            content: "earlier message".into(),
+        }];
+        let err = agent.maybe_summarize_trimmed(&trimmed).await.unwrap_err();
+        assert!(matches!(err, AgentError::AgentStopped { .. }), "{err:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.abort();
+
+        let events = events_for(&log, session);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::LlmRequest { .. })),
+            "compaction must not write an llm_request row after stop"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "compaction must not send an HTTP request after stop"
+        );
+    }
+}

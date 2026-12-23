@@ -134,6 +134,55 @@ impl Drop for SessionListener {
     }
 }
 
+/// Lightweight handle held on [`Agent`](crate::runtime::Agent) for the
+/// life of a turn so the runtime can check synchronously before writing
+/// `LlmRequest` or starting a model call, without waiting for
+/// [`until_stopped`]'s biased select — and without adding a second
+/// `watch::Receiver` that would double `cancel_turns` /
+/// `cancel_session_turns` listener counts.
+pub(crate) struct TurnStop {
+    agent_id: String,
+    start_generation: u64,
+    session_key: Option<SessionKey>,
+}
+
+impl TurnStop {
+    pub(crate) fn subscribe(agent_id: String, session_id: Option<String>) -> Self {
+        let start_generation = *turns_of(&agent_id).borrow();
+        let session_key = session_id.as_deref().map(session_key);
+        Self {
+            agent_id,
+            start_generation,
+            session_key,
+        }
+    }
+
+    /// Check synchronously whether a stop or session cancel has fired
+    /// since this turn started.
+    pub(crate) fn check(&self) -> Result<(), crate::error::AgentError> {
+        let current = *turns_of(&self.agent_id).borrow();
+        if current != self.start_generation {
+            return Err(crate::error::AgentError::AgentStopped {
+                agent_id: self.agent_id.clone(),
+            });
+        }
+        if let Some(key) = &self.session_key {
+            let turns = SESSION_TURNS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = turns.get(key)
+                && let Some(c) = tx.borrow().clone()
+            {
+                return Err(crate::error::AgentError::TurnCancelled {
+                    cancelled_by: c.cancelled_by,
+                    approvals_denied: c.approvals_denied,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Run `turn` until it ends, [`cancel_turns`] is called for
 /// `agent_id`, or [`cancel_session_turns`] is called for the turn's
 /// root session, whichever is first. The first is

@@ -544,6 +544,10 @@ pub struct Agent {
     /// execute_tool invocation, and the next call to the same tool
     /// prompts the gate fresh.
     approval_bypass: Option<wirken_gateway::permissions::Action>,
+    /// Subscription to the active turn's stop and session-cancel
+    /// watches, checked synchronously before every model call and
+    /// before `LlmRequest` is written.
+    active_turn_stop: Option<crate::stop::TurnStop>,
 }
 
 /// What a user gets in place of an answer when their message carried a
@@ -945,6 +949,7 @@ impl Agent {
             approval_gate: None,
             unmediated_denial_reason: None,
             approval_bypass: None,
+            active_turn_stop: None,
         })
     }
 
@@ -1072,6 +1077,7 @@ impl Agent {
             approval_gate: None,
             unmediated_denial_reason: None,
             approval_bypass: None,
+            active_turn_stop: None,
         })
     }
 
@@ -1529,6 +1535,19 @@ impl Agent {
             return Err(AgentError::AgentStopped {
                 agent_id: agent_id.to_string(),
             });
+        }
+        Ok(())
+    }
+
+    /// `Err(AgentStopped)` or `Err(TurnCancelled)` when the agent is
+    /// stopped in the permission store, or `cancel_turns` /
+    /// `cancel_session_turns` has already fired for the active turn.
+    /// Checked synchronously before every `LlmRequest` row and model
+    /// call so a turn woken by a denial never starts another call.
+    pub(super) fn refuse_if_stopped_or_cancelled(&self) -> Result<(), AgentError> {
+        self.refuse_if_stopped()?;
+        if let Some(stop) = &self.active_turn_stop {
+            stop.check()?;
         }
         Ok(())
     }
@@ -3150,6 +3169,10 @@ impl Agent {
             trimmed: false,
         }];
 
+        // Refuse before writing a compaction `LlmRequest` or calling
+        // the provider if the agent was stopped or the turn cancelled.
+        self.refuse_if_stopped_or_cancelled()?;
+
         // This call runs before the turn's budget gate. A plan-mode call
         // under a block budget is refused here as the turn would be.
         if self.llm.config().auth.is_plan() {
@@ -3775,6 +3798,9 @@ impl Agent {
     ) -> Result<ProcessResult, AgentError> {
         self.refuse_if_stopped()?;
         let agent_id = self.agent_id.clone();
+        self.active_turn_stop = agent_id.clone().map(|id| {
+            crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
+        });
         let result = match self.plan_child.clone() {
             Some(child) => {
                 crate::stop::until_stopped(
@@ -3793,6 +3819,7 @@ impl Agent {
                 .await
             }
         };
+        self.active_turn_stop = None;
         self.close_ended_turn(&result);
         // Turn-end auto-exit for any active phase deny overlay. Runs
         // regardless of how the turn ended (Ok, Err, or dedup short-
@@ -3940,6 +3967,10 @@ impl Agent {
             )?;
             self.maybe_summarize_trimmed(&fit_result.trimmed_messages)
                 .await?;
+
+            // Check stop/cancel synchronously before writing LlmRequest
+            // or starting the model call.
+            self.refuse_if_stopped_or_cancelled()?;
 
             // Durably log the LLM call inputs and outputs so
             // `Agent::verify` can reproduce them. The hash
@@ -4135,6 +4166,7 @@ impl Agent {
 
                     // Phase 1: execute regular tool calls sequentially.
                     for call in &regular_calls {
+                        self.refuse_if_stopped_or_cancelled()?;
                         let denied_before = denials.len();
                         let result = self.execute_and_record_tool(call, &mut denials).await?;
                         turn_calls.note(&call.name, &result, denials.len() > denied_before);
@@ -4148,6 +4180,7 @@ impl Agent {
                     // wakes and binds child), then fan out the child
                     // runs.
                     if !spawn_calls.is_empty() {
+                        self.refuse_if_stopped_or_cancelled()?;
                         let results = self.fan_out_spawns(&spawn_calls).await?;
                         for (call, result) in spawn_calls.iter().zip(results) {
                             turn_calls.note(&call.name, &result, false);
@@ -4210,12 +4243,16 @@ impl Agent {
         }
         self.refuse_if_stopped()?;
         let agent_id = self.agent_id.clone();
+        self.active_turn_stop = agent_id.clone().map(|id| {
+            crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
+        });
         let result = crate::stop::until_stopped(
             agent_id,
             Some(self.session_handle.id().to_string()),
             self.process_message_stream_turn(user_message, inbound_id, tx, inbound),
         )
         .await;
+        self.active_turn_stop = None;
         self.close_ended_turn(&result);
         // Same turn-end auto-exit as the non-streaming path. See
         // `process_message_inner` for the rationale.
@@ -4351,6 +4388,10 @@ impl Agent {
             )?;
             self.maybe_summarize_trimmed(&fit_result.trimmed_messages)
                 .await?;
+
+            // Check stop/cancel synchronously before writing LlmRequest
+            // or starting the streaming model call.
+            self.refuse_if_stopped_or_cancelled()?;
 
             // Log LlmRequest after fit() so the hash captures what
             // was actually sent. Same as the
@@ -4566,7 +4607,10 @@ impl Agent {
                                 stop_raw_for_calls.as_deref(),
                                 self.llm.config().max_tokens,
                             ),
-                            None => self.execute_and_record_tool(call, &mut denials).await?,
+                            None => {
+                                self.refuse_if_stopped_or_cancelled()?;
+                                self.execute_and_record_tool(call, &mut denials).await?
+                            }
                         };
                         turn_calls.note(
                             &call.name,

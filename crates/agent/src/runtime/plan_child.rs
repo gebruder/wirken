@@ -1175,6 +1175,7 @@ impl Agent {
         self.last_turn_denials.clear();
         self.last_turn_rounds = 0;
         self.last_turn_exhausted = false;
+        self.refuse_if_stopped_or_cancelled()?;
         if let Some(block_msg) = self.check_budget(None)? {
             return Ok(ProcessResult {
                 response: block_msg,

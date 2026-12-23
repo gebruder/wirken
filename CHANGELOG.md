@@ -157,6 +157,12 @@ tagged.
 
 ### Fixed
 
+- Stopping an agent or cancelling a turn ends it before its next model call
+  (non-streaming, streaming, compaction summary, `plan_child`, and sub-agent
+  turns), before writing another `llm_request` row or sending the request to
+  the provider, while still recording `permission_denied` and `tool_result`
+  for a pending approval denied by the stop. `wirken lyrik` also stops
+  probing per-walk override models once the cost ceiling is reached.
 - `wirken ask` and `wirken lyrik` exit promptly after an approval prompt
   times out on a terminal, instead of hanging in Tokio's runtime shutdown on
   an abandoned `tokio::io::stdin()` read. One dedicated reader thread reads

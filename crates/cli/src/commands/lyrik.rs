@@ -1834,6 +1834,9 @@ async fn dispatch_via_agent_runtime(
         // nothing, so abort before any audit work rather than mid-run.
         let mut probed_models = std::collections::HashSet::from([llm_config.model.clone()]);
         for walk_cfg in walk_configs.values() {
+            if ceiling_hit.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             if !probed_models.insert(walk_cfg.model.clone()) {
                 continue;
             }
