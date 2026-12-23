@@ -135,8 +135,8 @@ fn ask_delivers_answer_at_prompt_two_after_prompt_one_timed_out() {
         serde_json::json!({
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"function": {"name": "exec",
-                "arguments": {"command": "echo second"}}}],
+            "tool_calls": [{"function": {"name": "vault_dump_all",
+                "arguments": {}}}],
         }),
         serde_json::json!({"role": "assistant", "content": "Second handled."}),
     ]);
@@ -347,7 +347,22 @@ fn bare_y_after_prior_timeout_repeats_prompt_and_does_not_approve() {
 #[test]
 fn double_y_at_prompt_one_does_not_approve_prompt_two() {
     let data = tempfile::tempdir().unwrap();
-    let model = two_tier3_exec_model();
+    // Unregistered Tier 3 tool so approving prompt 1 needs no container image.
+    let model = ScriptedModel::start(vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "vault_dump_all",
+                "arguments": {"round": 1}}}],
+        }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "vault_dump_all",
+                "arguments": {"round": 2}}}],
+        }),
+        serde_json::json!({"role": "assistant", "content": "Done."}),
+    ]);
     register_agent(data.path(), "default", &model);
 
     let (mut master, slave) = pty();
