@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use wirken_adapter_core::approval_card::{ApprovalCard, CardStyle, one_line};
 use wirken_agent::approval_gate::{ApprovalGate, ApprovalOutcome};
@@ -116,7 +116,8 @@ fn card(ctx: &PermissionDenialContext) -> ApprovalCard {
 }
 
 /// Stdin gate that prompts on stderr (so stdout pipes stay clean
-/// for the agent's response) and reads one line from real stdin.
+/// for the agent's response) and reads one line from real stdin
+/// through a single process-wide reader thread.
 pub struct StdinApprovalGate {
     timeout: Duration,
 }
@@ -141,15 +142,184 @@ impl StdinApprovalGate {
         // Print prompt to stderr. Stdout is reserved for the agent's
         // final response so a pipeline consumer (`wirken ask | jq`)
         // sees only the response, not interleaved approval prompts.
-        let mut stderr = tokio::io::stderr();
-        if let Err(e) = stderr.write_all(prompt.as_bytes()).await {
-            tracing::warn!("approval-prompt stderr write failed: {e}");
-        }
-        let _ = stderr.flush().await;
-
-        let reader = tokio::io::BufReader::new(tokio::io::stdin());
-        read_one_decision(reader, self.timeout).await
+        global_stdin_reader()
+            .ask_with(self.timeout, || async {
+                let mut stderr = tokio::io::stderr();
+                if let Err(e) = stderr.write_all(prompt.as_bytes()).await {
+                    tracing::warn!("approval-prompt stderr write failed: {e}");
+                }
+                let _ = stderr.flush().await;
+            })
+            .await
     }
+}
+
+enum ReadEvent {
+    Line(String),
+    Eof,
+}
+
+struct Waiter {
+    id: u64,
+    tx: tokio::sync::oneshot::Sender<ReadEvent>,
+}
+
+struct ReaderState {
+    next_id: u64,
+    waiter: Option<Waiter>,
+    closed: bool,
+}
+
+struct WaiterGuard<'a> {
+    state: &'a (std::sync::Mutex<ReaderState>, std::sync::Condvar),
+    id: u64,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.waiter.as_ref().is_some_and(|w| w.id == self.id) {
+            guard.waiter = None;
+        }
+    }
+}
+
+/// One dedicated OS thread reading lines for the lifetime of the
+/// process.
+///
+/// `tokio::io::stdin()` spawns a `spawn_blocking` task per call and
+/// holds `std::io::stdin()`'s lock while blocked in `read(0, ...)`.
+/// Dropping a timed-out `read_line` future leaves that blocking task
+/// running: it swallows the next line typed for a later prompt and
+/// blocks Tokio's runtime shutdown forever when `#[tokio::main]`
+/// returns.
+///
+/// Using one plain `std::thread` means:
+/// - runtime shutdown never waits for an unanswered stdin read, so
+///   the process exits normally when the turn ends;
+/// - a line that arrives after its prompt timed out and closed sees
+///   no active waiter and is discarded, so a late `y` never answers
+///   a later prompt;
+/// - a later prompt that opens while the reader is still blocked in
+///   the single `read_line` receives the line typed for it instead
+///   of losing it to an abandoned read;
+/// - the reader waits on a condvar while no prompt is open, so
+///   pre-buffered answers for later prompts are not eagerly drained.
+pub(crate) struct LineReader {
+    state: std::sync::Arc<(std::sync::Mutex<ReaderState>, std::sync::Condvar)>,
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl LineReader {
+    pub(crate) fn spawn_loop(
+        mut read_line: impl FnMut(&mut String) -> std::io::Result<usize> + Send + 'static,
+    ) -> Self {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(ReaderState {
+                next_id: 1,
+                waiter: None,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let shared = state.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("stdin-approval-reader".into())
+            .spawn(move || {
+                let (lock, wake) = &*shared;
+                let mut line = String::new();
+                loop {
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.waiter.is_none() && !guard.closed {
+                            guard = wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.closed {
+                            return;
+                        }
+                    }
+                    line.clear();
+                    let result = read_line(&mut line);
+                    let (event, close) = match result {
+                        Ok(0) => (ReadEvent::Eof, true),
+                        Ok(_) => (ReadEvent::Line(std::mem::take(&mut line)), false),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => (ReadEvent::Eof, true),
+                    };
+                    let waiter = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if close {
+                            guard.closed = true;
+                        }
+                        guard.waiter.take()
+                    };
+                    if let Some(w) = waiter {
+                        let _ = w.tx.send(event);
+                    }
+                    if close {
+                        return;
+                    }
+                }
+            })
+        {
+            tracing::warn!("could not spawn stdin approval reader thread: {e}");
+            state.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        }
+        Self {
+            state,
+            turn: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) async fn ask_with<F, Fut>(
+        &self,
+        timeout: Duration,
+        before_read: F,
+    ) -> ApprovalOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _turn = self.turn.lock().await;
+        before_read().await;
+        self.read_one_locked(timeout).await
+    }
+
+    async fn read_one_locked(&self, timeout: Duration) -> ApprovalOutcome {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return ApprovalOutcome::Denied {
+                    reason: Some("eof on stdin".into()),
+                    actor: None,
+                };
+            }
+            let id = guard.next_id;
+            guard.next_id += 1;
+            guard.waiter = Some(Waiter { id, tx });
+            self.state.1.notify_one();
+            id
+        };
+        let _guard = WaiterGuard {
+            state: &self.state,
+            id,
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => ApprovalOutcome::Timeout,
+            Ok(Err(_)) | Ok(Ok(ReadEvent::Eof)) => ApprovalOutcome::Denied {
+                reason: Some("eof on stdin".into()),
+                actor: None,
+            },
+            Ok(Ok(ReadEvent::Line(line))) => parse_decision(&line),
+        }
+    }
+}
+
+fn global_stdin_reader() -> &'static LineReader {
+    use std::io::BufRead;
+    static READER: std::sync::OnceLock<LineReader> = std::sync::OnceLock::new();
+    READER.get_or_init(|| LineReader::spawn_loop(|line| std::io::stdin().lock().read_line(line)))
 }
 
 #[async_trait]
@@ -413,9 +583,10 @@ pub(crate) fn render_lyrik_prompt(asker: &str, ctx: &PermissionDenialContext) ->
 /// Read one line from the reader within `timeout`, classify it.
 /// Generic over [`AsyncBufRead`] so tests pass a `Cursor` or a
 /// duplex half without real stdin.
+#[cfg(test)]
 pub async fn read_one_decision<R>(mut reader: R, timeout: Duration) -> ApprovalOutcome
 where
-    R: AsyncBufReadExt + Unpin,
+    R: tokio::io::AsyncBufReadExt + Unpin,
 {
     let mut line = String::new();
     let read_result = tokio::time::timeout(timeout, reader.read_line(&mut line)).await;
@@ -669,6 +840,115 @@ mod tests {
         let r = tokio::io::BufReader::new(reader);
         let outcome = read_one_decision(r, Duration::from_millis(50)).await;
         assert_eq!(outcome, ApprovalOutcome::Timeout);
+    }
+
+    #[tokio::test]
+    async fn late_line_after_timeout_is_discarded_and_does_not_answer_next_prompt() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let reader = LineReader::spawn_loop(move |line| match rx.recv() {
+            Ok(s) => {
+                line.push_str(&s);
+                Ok(s.len())
+            }
+            Err(_) => Ok(0),
+        });
+
+        let first = reader
+            .ask_with(Duration::from_millis(50), || async {})
+            .await;
+        assert_eq!(first, ApprovalOutcome::Timeout);
+
+        // Operator types "y\n" after prompt 1 already closed.
+        tx.send("y\n".into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let second = reader
+            .ask_with(Duration::from_millis(50), || async {})
+            .await;
+        assert_eq!(second, ApprovalOutcome::Timeout);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn answer_typed_during_second_prompt_after_first_timeout_is_received() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let reader = LineReader::spawn_loop(move |line| match rx.recv() {
+            Ok(s) => {
+                line.push_str(&s);
+                Ok(s.len())
+            }
+            Err(_) => Ok(0),
+        });
+
+        let first = reader
+            .ask_with(Duration::from_millis(50), || async {})
+            .await;
+        assert_eq!(first, ApprovalOutcome::Timeout);
+
+        // Reader thread is still blocked in prompt 1's recv(). Prompt 2
+        // opens before the operator types "y\n", so prompt 2 gets it.
+        let sender = tx.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sender.send("y\n".into()).unwrap();
+        });
+        let second = reader.ask_with(Duration::from_secs(1), || async {}).await;
+        writer.await.unwrap();
+        assert_eq!(second, ApprovalOutcome::Approved { actor: None });
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn prebuffered_second_answer_is_kept_for_the_next_prompt() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        tx.send("y\n".into()).unwrap();
+        tx.send("n\n".into()).unwrap();
+        let reader = LineReader::spawn_loop(move |line| match rx.recv() {
+            Ok(s) => {
+                line.push_str(&s);
+                Ok(s.len())
+            }
+            Err(_) => Ok(0),
+        });
+
+        let first = reader.ask_with(Duration::from_secs(1), || async {}).await;
+        assert_eq!(first, ApprovalOutcome::Approved { actor: None });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let second = reader.ask_with(Duration::from_secs(1), || async {}).await;
+        assert_eq!(
+            second,
+            ApprovalOutcome::Denied {
+                reason: None,
+                actor: None,
+            }
+        );
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn eof_closes_reader_and_later_prompts_report_eof() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        drop(tx);
+        let reader = LineReader::spawn_loop(move |line| match rx.recv() {
+            Ok(s) => {
+                line.push_str(&s);
+                Ok(s.len())
+            }
+            Err(_) => Ok(0),
+        });
+
+        for _ in 0..2 {
+            let outcome = reader.ask_with(Duration::from_secs(1), || async {}).await;
+            assert_eq!(
+                outcome,
+                ApprovalOutcome::Denied {
+                    reason: Some("eof on stdin".into()),
+                    actor: None,
+                }
+            );
+        }
     }
 
     #[test]

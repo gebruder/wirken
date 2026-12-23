@@ -157,6 +157,12 @@ tagged.
 
 ### Fixed
 
+- `wirken ask` and `wirken lyrik` exit promptly after an approval prompt
+  times out on a terminal, instead of hanging in Tokio's runtime shutdown on
+  an abandoned `tokio::io::stdin()` read. One dedicated reader thread reads
+  for the life of the process, discards a line that arrives after its prompt
+  closed, and delivers an answer typed at a later prompt instead of losing
+  it to the earlier timed-out read.
 - An agent reading a model's OpenAI-shape stream takes each tool call index
   the provider sends as one call, in the order it first appears, rather than
   making room for that many calls: a stream with a very large index no longer
