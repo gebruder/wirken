@@ -313,6 +313,10 @@ fn parse_corpus(fixtures: &Path) -> Vec<Entry> {
         if entry.get("inbound").is_some() {
             continue;
         }
+        // Replayed by the proxy and host-path suites in their own crates.
+        if entry.get("proxy_request").is_some() || entry.get("host_path").is_some() {
+            continue;
+        }
         let expect_raw = text(&entry, "expect", lineno);
         let expect = Outcome::parse(&expect_raw).unwrap_or_else(|| {
             panic!(

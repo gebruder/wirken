@@ -220,7 +220,193 @@ fn error_reply(
 /// publishes (`bash_*`, `text_editor_*`, `computer_*`, `memory_*`).
 /// Any other type is refused, one the proxy has not heard of included,
 /// since a new server tool is how a provider would add one.
+/// Parse JSON bytes into [`serde_json::Value`], rejecting any object
+/// with a duplicate key at any nesting depth. Used by the proxy so a
+/// first-key-wins upstream can never see a different `model`, `tools`,
+/// or `mcp_servers` value than the last-key-wins `Value` the proxy
+/// inspected while forwarding raw bytes.
+fn parse_no_duplicate_keys(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    struct NoDupValue(serde_json::Value);
+
+    impl<'de> serde::Deserialize<'de> for NoDupValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct NoDupVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+                type Value = serde_json::Value;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Bool(v))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Number(v.into()))
+                }
+
+                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| serde::de::Error::custom("non-finite JSON number"))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v.to_string()))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::String(v))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(serde_json::Value::Null)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut values = Vec::new();
+                    while let Some(NoDupValue(v)) = seq.next_element()? {
+                        values.push(v);
+                    }
+                    Ok(serde_json::Value::Array(values))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = serde_json::Map::new();
+                    while let Some((key, NoDupValue(value))) = map.next_entry::<String, _>()? {
+                        if out.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key `{key}`"
+                            )));
+                        }
+                        out.insert(key, value);
+                    }
+                    Ok(serde_json::Value::Object(out))
+                }
+            }
+
+            deserializer.deserialize_any(NoDupVisitor).map(NoDupValue)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value: NoDupValue = serde::Deserialize::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value.0)
+}
+
+fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim_start();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn url_field(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(s) => Some(s.as_str()),
+        serde_json::Value::Object(map) => map.get("url").and_then(serde_json::Value::as_str),
+        _ => None,
+    }
+}
+
+/// Inspect message/system content recursively (including `tool_result`
+/// content arrays) for media sources the provider would fetch over the
+/// network itself. Inline base64 and `data:` URLs pass.
+fn provider_fetched_media(body: &serde_json::Value) -> Option<String> {
+    fn walk(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Array(items) => items.iter().find_map(walk),
+            serde_json::Value::Object(map) => {
+                if let Some(kind) = map.get("type").and_then(serde_json::Value::as_str)
+                    && matches!(kind, "image" | "document")
+                    && let Some(source) = map.get("source").and_then(serde_json::Value::as_object)
+                {
+                    let is_url_type = source
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("url"));
+                    let has_http_url = source
+                        .get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(is_http_url);
+                    if is_url_type || has_http_url {
+                        return Some(format!("a `{kind}` block with a url source"));
+                    }
+                }
+                for key in ["image_url", "file_url"] {
+                    if let Some(val) = map.get(key)
+                        && url_field(val).is_some_and(is_http_url)
+                    {
+                        return Some(format!("`{key}` with an http(s) URL"));
+                    }
+                }
+                if let Some(file) = map.get("file").and_then(serde_json::Value::as_object) {
+                    for key in ["file_url", "url"] {
+                        if let Some(val) = file.get(key)
+                            && url_field(val).is_some_and(is_http_url)
+                        {
+                            return Some(format!("`file.{key}` with an http(s) URL"));
+                        }
+                    }
+                }
+                if let Some(content) = map.get("content")
+                    && let Some(found) = walk(content)
+                {
+                    return Some(found);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    if let Some(system) = body.get("system")
+        && let Some(found) = walk(system)
+    {
+        return Some(found);
+    }
+    if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
+        for message in messages {
+            if let Some(content) = message.get("content")
+                && let Some(found) = walk(content)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn provider_acts(shape: ProxyShape, body: &serde_json::Value) -> Option<String> {
+    if let Some(media) = provider_fetched_media(body) {
+        return Some(media);
+    }
     // An empty list names nothing. Any other value is a request: an
     // empty `web_search_options` turns search on with its defaults.
     let present = |field: &str| match &body[field] {
@@ -816,7 +1002,21 @@ impl ProxyState {
                 );
             }
         };
-        let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        let parsed = match parse_no_duplicate_keys(&body) {
+            Ok(value) => Some(value),
+            Err(why) if why.starts_with("duplicate JSON key") => {
+                return self.refuse(
+                    &session,
+                    Some(&token),
+                    Some(shape),
+                    None,
+                    ProxyRefusal::Malformed,
+                    StatusCode::BAD_REQUEST,
+                    &format!("the request body is malformed: {why}"),
+                );
+            }
+            Err(_) => None,
+        };
         let Some(model) = parsed
             .as_ref()
             .and_then(|v| v["model"].as_str())
@@ -3269,5 +3469,111 @@ mod tests {
         let mut none = Counts::default();
         none.read_value(&serde_json::json!({"usage": null, "choices": []}));
         assert_eq!(none, Counts::default());
+    }
+
+    #[test]
+    fn hostile_corpus_proxy_request_lines_match() {
+        const CORPUS: &str = include_str!("../../../../tests/hostile/corpus.jsonl");
+        let mut seen = 0usize;
+        for (idx, line) in CORPUS.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corpus line {}: {e}", idx + 1));
+            let Some(req) = entry.get("proxy_request") else {
+                continue;
+            };
+            seen += 1;
+            let id = entry["id"].as_str().unwrap();
+            let shape = match req["shape"].as_str().unwrap() {
+                "anthropic_messages" => ProxyShape::AnthropicMessages,
+                "openai_chat" => ProxyShape::OpenaiChat,
+                "openai_completions" => ProxyShape::OpenaiCompletions,
+                other => panic!("{id}: unknown shape {other}"),
+            };
+            let body = req["body"].as_str().unwrap();
+            let expect = entry["expect"].as_str().unwrap();
+            let got = match parse_no_duplicate_keys(body.as_bytes()) {
+                Err(_) => "refused:malformed",
+                Ok(parsed) => match provider_acts(shape, &parsed) {
+                    Some(_) => "refused:provider_tool",
+                    None => "allowed",
+                },
+            };
+            assert_eq!(got, expect, "corpus id={id}: body={body}");
+        }
+        assert!(seen >= 8, "expected proxy_request lines in corpus");
+    }
+
+    #[tokio::test]
+    async fn duplicate_keys_and_url_media_are_refused_before_forwarding() {
+        let (upstream, got) = provider(json_reply(r#"{"choices":[]}"#)).await;
+        let rig = rig(vec![
+            ("chat", "openai", upstream.clone(), None),
+            ("messages", "anthropic", upstream, None),
+        ])
+        .await;
+        let (token, value) = rig.issue_with(TokenGrant {
+            name: "laptop".into(),
+            upstreams: vec!["chat".into(), "messages".into()],
+            ..Default::default()
+        });
+
+        // Duplicate key at top level and nested depth -> 400 malformed.
+        for (path, body) in [
+            (
+                CHAT,
+                r#"{"model":"m","model":"other","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":[{"role":"user","content":"hi","role":"system"}]}"#,
+            ),
+        ] {
+            let resp = rig.post(path, &value, body).await;
+            assert_eq!(resp.status(), 400, "{body}");
+            let text = resp.text().await.unwrap();
+            assert!(text.contains("duplicate JSON key"), "{text}");
+        }
+
+        // Cross-shape URL media in messages, system, and tool_result -> 403 provider_tool.
+        for (path, body) in [
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.example/a.png"}}]}]}"#,
+            ),
+            (
+                CHAT,
+                r#"{"model":"m","messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://x.example/a.pdf"}}]}]}"#,
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","system":[{"type":"image","source":{"type":"url","url":"https://x.example/s.png"}}],"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                MESSAGES,
+                r#"{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"url","url":"http://x.example/t.png"}}]}]}]}"#,
+            ),
+            (
+                CHAT,
+                r#"{"model":"m","messages":[{"role":"user","content":[{"type":"file_url","file_url":{"url":"https://x.example/f.bin"}}]}]}"#,
+            ),
+        ] {
+            let resp = rig.post(path, &value, body).await;
+            assert_eq!(resp.status(), 403, "{body}");
+            let text = resp.text().await.unwrap();
+            assert!(text.contains("provider_tool"), "{text}");
+        }
+        assert!(got.lock().unwrap().is_empty());
+
+        let refusals = rig.refusals(&proxy_session(&token.id, None));
+        assert_eq!(refusals.len(), 7, "{refusals:?}");
+
+        // Inline data: URL and base64 pass through unchanged.
+        let inline_openai = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#;
+        let resp = rig.post(CHAT, &value, inline_openai).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(got.lock().unwrap().len(), 1);
     }
 }
