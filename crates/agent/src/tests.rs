@@ -16955,6 +16955,31 @@ async fn a_gvisor_exec_runs_on_the_runsc_kernel() {
     assert!(out.contains("ordinary=ok"), "{out}");
 }
 
+#[tokio::test]
+async fn gvisor_boundary_probes_pass() {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use crate::sandbox_probe::{ProbeStatus, run_boundary_probes};
+
+    if !gvisor_host_ready().await {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let results = run_boundary_probes(
+        tmp.path(),
+        SandboxConfig {
+            mode: SandboxMode::GVisor,
+            ..Default::default()
+        },
+        Some("api.openai.com"),
+        443,
+        &["host-secret-probe-value"],
+    )
+    .await;
+    for r in &results {
+        assert_eq!(r.status, ProbeStatus::Pass, "{}: {}", r.name, r.detail);
+    }
+}
+
 /// Under `gvisor` the seccomp profile is sent with the container and
 /// runsc does not apply it to the workload: the two things the profile
 /// refuses under the daemon's default runtime, a user namespace and a

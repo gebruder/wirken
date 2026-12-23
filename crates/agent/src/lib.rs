@@ -40,6 +40,7 @@ pub mod runtime;
 pub mod sandbox;
 pub mod sandbox_egress;
 pub(crate) mod sandbox_identity;
+pub mod sandbox_probe;
 pub mod signal_approval_gate;
 pub mod slack_approval_gate;
 pub use wirken_mcp_proxy::sigv4;

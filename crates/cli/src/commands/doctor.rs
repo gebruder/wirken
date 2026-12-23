@@ -7,7 +7,10 @@ use wirken_mcp_proxy::mcp_config::{McpConfig, McpServerConfig, StdioSandbox};
 use wirken_mcp_proxy::mcp_signing::{McpVerifyResult, bundled_mcp_pubkey, verify_mcp_entry};
 use wirken_vault::probe_keychain;
 
-pub async fn run() -> Result<()> {
+pub async fn run(sandbox: bool) -> Result<()> {
+    if sandbox {
+        return run_sandbox_probes().await;
+    }
     println!();
     println!("  wirken doctor");
     println!("  ─────────────");
@@ -518,4 +521,93 @@ fn print_warn(msg: &str) {
 fn print_fail(msg: &str) {
     println!("FAIL");
     println!("  {msg}");
+}
+
+async fn run_sandbox_probes() -> Result<()> {
+    use wirken_agent::sandbox_probe::{ProbeStatus, run_boundary_probes};
+
+    println!();
+    println!("  wirken doctor --sandbox");
+    println!("  ───────────────────────");
+    println!();
+
+    let cfg = config();
+    let sandbox_cfg = super::load_sandbox_config(&cfg.data_dir)?;
+    println!("  Mode: {}", sandbox_cfg.mode.config_name());
+    println!();
+
+    let (provider_host, provider_port) = provider_host_and_port(&cfg.data_dir);
+    let env_passphrase = std::env::var("WIRKEN_VAULT_PASSPHRASE").ok();
+    let secrets: Vec<&str> = env_passphrase.as_deref().into_iter().collect();
+    let workspace =
+        std::env::temp_dir().join(format!("wirken-sandbox-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&workspace)?;
+    struct CleanDir(std::path::PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = CleanDir(workspace.clone());
+
+    let results = run_boundary_probes(
+        &workspace,
+        sandbox_cfg,
+        provider_host.as_deref(),
+        provider_port,
+        &secrets,
+    )
+    .await;
+
+    let mut failed = 0usize;
+    for r in &results {
+        print_check(r.name, "");
+        match r.status {
+            ProbeStatus::Pass => {
+                println!("PASS");
+                println!("    {}", r.detail);
+            }
+            ProbeStatus::Skip => {
+                println!("SKIP");
+                println!("    {}", r.detail);
+            }
+            ProbeStatus::Fail => {
+                println!("FAIL");
+                println!("    {}", r.detail);
+                failed += 1;
+            }
+        }
+    }
+    println!();
+    if failed > 0 {
+        anyhow::bail!("{failed} sandbox boundary probe(s) failed");
+    }
+    println!("  All sandbox boundary probes passed.");
+    println!();
+    Ok(())
+}
+
+fn provider_host_and_port(data_dir: &std::path::Path) -> (Option<String>, u16) {
+    let Ok(content) = std::fs::read_to_string(data_dir.join("provider.json")) else {
+        return (None, 443);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return (None, 443);
+    };
+    let base_url = json["base_url"].as_str().unwrap_or("");
+    if let Ok(parsed) = url::Url::parse(base_url)
+        && let Some(host) = parsed.host_str()
+    {
+        return (
+            Some(host.to_string()),
+            parsed.port_or_known_default().unwrap_or(443),
+        );
+    }
+    let default_host = match json["provider"].as_str().unwrap_or("") {
+        "anthropic" => Some("api.anthropic.com".to_string()),
+        "openai" => Some("api.openai.com".to_string()),
+        "gemini" => Some("generativelanguage.googleapis.com".to_string()),
+        _ => None,
+    };
+    (default_host, 443)
 }

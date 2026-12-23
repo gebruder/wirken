@@ -232,7 +232,11 @@ enum Commands {
     },
 
     /// Run diagnostics
-    Doctor,
+    Doctor {
+        /// Execute boundary probes inside the configured sandbox mode
+        #[arg(long)]
+        sandbox: bool,
+    },
 
     /// Report this binary's version, commit, and build age from the
     /// commit's timestamp. Makes no network request.
@@ -2984,7 +2988,7 @@ async fn main() -> Result<()> {
         },
         Commands::Ask { message, agent } => commands::agent::send(&message, &agent).await,
         Commands::Import { archive, sealed } => commands::import::run(&archive, sealed).await,
-        Commands::Doctor => commands::doctor::run().await,
+        Commands::Doctor { sandbox } => commands::doctor::run(sandbox).await,
         Commands::Status => {
             print!("{}", build_info::status_text(wirken_time::now()));
             Ok(())
