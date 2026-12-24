@@ -147,6 +147,10 @@ struct Finding {
     /// established it and the record.
     #[serde(default)]
     carried: Option<serde_json::Value>,
+    /// Runner-validated CVSS v4.0 vector and computed base score, or
+    /// explicit `invalid`/`missing` status.
+    #[serde(default)]
+    cvss_v4: Option<super::lyrik_cvss::CvssV4Record>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -532,40 +536,59 @@ fn build_result(f: &Finding, run_id: &str) -> SarifResult {
     let (rung_name, rung_number) = resolve_rung(f.rung.as_ref());
     let deferral_reason = resolve_deferral(f.deferral.as_ref(), f.gate_routed.as_ref());
 
-    let properties = serde_json::json!({
-        "lyrik": {
-            "run_id": run_id,
-            "stable_id": f.stable_id,
-            "id": f.id,
-            "framing": f.framing,
-            "stream": f.stream,
-            "detection_source": f.detection_source,
-            "tier": f.tier,
-            "grade": f.grade,
-            "carried": f.carried,
-            "title": title,
-            "scoring_passes": f.scoring_passes.len(),
-            "rung": { "name": rung_name, "number": rung_number },
-            "deferral": { "reason": deferral_reason },
-            "property_template": f.property_template,
-            "regression_match": f.dedup_match.as_ref().map(|d| serde_json::json!({
-                "tier_used": d.tier_used,
-                "prior_path": d.prior_path,
-            })),
-            "gate_routed": f.gate_routed.as_ref().map(|g| serde_json::json!({
-                "gate": g.gate,
-                "tag": g.tag,
-            })),
-            "patch_localized": f.patch_localized.as_ref().map(|p| serde_json::json!({
-                "hunks": p.hunks.iter().map(|h| serde_json::json!({
-                    "uri": h.uri,
-                    "startLine": h.start_line,
-                    "endLine": h.end_line,
-                })).collect::<Vec<_>>(),
-                "validates_property": p.validates_property,
-            })),
-        }
+    let mut lyrik_props = serde_json::json!({
+        "run_id": run_id,
+        "stable_id": f.stable_id,
+        "id": f.id,
+        "framing": f.framing,
+        "stream": f.stream,
+        "detection_source": f.detection_source,
+        "tier": f.tier,
+        "grade": f.grade,
+        "carried": f.carried,
+        "title": title,
+        "scoring_passes": f.scoring_passes.len(),
+        "rung": { "name": rung_name, "number": rung_number },
+        "deferral": { "reason": deferral_reason },
+        "property_template": f.property_template,
+        "regression_match": f.dedup_match.as_ref().map(|d| serde_json::json!({
+            "tier_used": d.tier_used,
+            "prior_path": d.prior_path,
+        })),
+        "gate_routed": f.gate_routed.as_ref().map(|g| serde_json::json!({
+            "gate": g.gate,
+            "tag": g.tag,
+        })),
+        "patch_localized": f.patch_localized.as_ref().map(|p| serde_json::json!({
+            "hunks": p.hunks.iter().map(|h| serde_json::json!({
+                "uri": h.uri,
+                "startLine": h.start_line,
+                "endLine": h.end_line,
+            })).collect::<Vec<_>>(),
+            "validates_property": p.validates_property,
+        })),
     });
+    let mut top_props = serde_json::Map::new();
+    if let Some(cvss) = &f.cvss_v4 {
+        if let Some(obj) = lyrik_props.as_object_mut()
+            && let Ok(v) = serde_json::to_value(cvss)
+        {
+            obj.insert("cvss_v4".to_string(), v);
+        }
+        // Standard SARIF / GitHub Code Scanning numeric severity is
+        // emitted only when the runner validated the vector and
+        // computed a base score; never guessed for invalid/missing.
+        if cvss.status == "valid"
+            && let Some(score) = cvss.base_score
+        {
+            top_props.insert(
+                "security-severity".to_string(),
+                serde_json::json!(format!("{score:.1}")),
+            );
+        }
+    }
+    top_props.insert("lyrik".to_string(), lyrik_props);
+    let properties = serde_json::Value::Object(top_props);
 
     let fixes = build_fixes(f.patch_localized.as_ref(), f.property_template.as_ref());
 
