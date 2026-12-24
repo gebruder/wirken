@@ -2114,12 +2114,15 @@ fn cases(staging: &Path, walks: &[String]) -> Vec<Case> {
 }
 
 /// One command in a fresh container of the exec sandbox, with `writable`
-/// (relative to the target) the one directory it may write.
+/// (relative to the target) the one directory it may write. Recorded on
+/// `chain` under `step` when a run's session log is attached.
 async fn exec(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
     writable: &Path,
     command: &str,
+    step: &str,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Result<String, String> {
     let config = wirken_agent::sandbox::SandboxConfig {
         workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope {
@@ -2129,12 +2132,9 @@ async fn exec(
         }),
         ..sandbox.clone()
     };
-    let docker = wirken_agent::sandbox::DockerSandbox::new(config).map_err(|e| e.to_string())?;
-    docker
-        .exec(command, target, None)
+    super::lyrik::sandbox_exec(chain, step, config, target, command)
         .await
         .map(|r| r.output)
-        .map_err(|e| e.to_string())
 }
 
 /// How a target builds offline, when the runner knows.
@@ -2259,6 +2259,7 @@ fn header_api(preprocessed: &str, macros: &str) -> HashSet<String> {
 /// there is none. With `asm`, a second build for code the build
 /// generates: a Perl `Configure` keeps its assembly (`no-asm` is not
 /// given), in a directory of its own; a CMake build is the one build.
+#[allow(clippy::too_many_arguments)]
 async fn full_build(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
@@ -2267,6 +2268,7 @@ async fn full_build(
     cache: &mut Option<Result<Build, String>>,
     asm: bool,
     floor_gb: u64,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Result<Build, String> {
     if let Some(c) = cache {
         return c.clone();
@@ -2331,7 +2333,7 @@ async fn full_build(
                 Builder::Cmake => "out/compile_commands.json",
                 Builder::Configure => "out/Makefile",
             };
-            match exec(sandbox, target, rel, &command).await {
+            match exec(sandbox, target, rel, &command, "cexec", chain).await {
                 Ok(o) if o.contains("built=0") && target.join(&b).join(left).is_file() => {
                     let root = target.join(&b);
                     let mut api: HashSet<String> =
@@ -2521,6 +2523,7 @@ async fn generated_by(
     rel: &Path,
     build: &Build,
     file: &str,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Result<Generated, String> {
     let out = target.join(&build.dir).join("out");
     let makefiles: Vec<PathBuf> = match build.builder {
@@ -2560,7 +2563,7 @@ async fn generated_by(
          echo mapped=$?",
         objects.join(" ")
     );
-    let o = exec(sandbox, target, rel, &command).await?;
+    let o = exec(sandbox, target, rel, &command, "cexec", chain).await?;
     let symbols: HashSet<String> = std::fs::read_to_string(out.join("generated.syms"))
         .unwrap_or_default()
         .lines()
@@ -2593,6 +2596,7 @@ async fn compile_flags(
     rel: &Path,
     build: &Build,
     file: &str,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Option<(String, Vec<String>)> {
     let out = target.join(&build.dir).join("out");
     let base = format!("/workspace/{}/out", build.dir.display());
@@ -2641,7 +2645,9 @@ async fn compile_flags(
                  {{ sub(\":$\", \"\", $1); print $1; exit }}' Makefile) && [ -n \"$obj\" ] && \
                  make -n -W '../src/{file}' \"$obj\" | grep -m1 -- ' -c '"
             );
-            let o = exec(sandbox, target, rel, &command).await.ok()?;
+            let o = exec(sandbox, target, rel, &command, "cexec", chain)
+                .await
+                .ok()?;
             let line = o.lines().find(|l| l.contains(" -c "))?;
             let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
             Some((flags_of(&words, &base), Vec::new()))
@@ -2758,6 +2764,7 @@ async fn build_and_run(
     dir: &Path,
     compile: &str,
     link: &str,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Result<(String, String), String> {
     let w = format!("/workspace/{}", dir.display());
     let san = SANITIZE;
@@ -2767,7 +2774,7 @@ async fn build_and_run(
              cc {san} harness.o {extra} {link} -o harness >> compile.err 2>&1; echo compiled=$?"
         )
     };
-    let out = exec(sandbox, target, dir, &build("")).await?;
+    let out = exec(sandbox, target, dir, &build(""), "cexec", chain).await?;
     if !out.contains("compiled=0") {
         let errors =
             std::fs::read_to_string(target.join(dir).join("compile.err")).unwrap_or_default();
@@ -2778,7 +2785,7 @@ async fn build_and_run(
                 "cd {w} && cc -c stubs.c -o stubs.o > /dev/null 2>&1; true; {}",
                 build("stubs.o -Wl,--allow-multiple-definition")
             );
-            let out = exec(sandbox, target, dir, &stubbed).await?;
+            let out = exec(sandbox, target, dir, &stubbed, "cexec", chain).await?;
             if !out.contains("compiled=0") {
                 return Err(first_errors(target, dir));
             }
@@ -2787,8 +2794,8 @@ async fn build_and_run(
         }
     }
     let run = run_command(&w);
-    let first = exec(sandbox, target, dir, &run).await?;
-    let replay = exec(sandbox, target, dir, &run)
+    let first = exec(sandbox, target, dir, &run, "cexec", chain).await?;
+    let replay = exec(sandbox, target, dir, &run, "cexec", chain)
         .await
         .unwrap_or_else(|e| format!("replay: {e}"));
     Ok((first, replay))
@@ -3253,14 +3260,19 @@ async fn run_generated(
     mut ex: Executed,
     driver: &Driver,
     classes: &[String],
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Executed {
     let (dir, options, asm, floor_gb) = (case.dir, case.options, case.asm, case.floor_gb);
     let file = ex.file.clone();
-    let build = match full_build(sandbox, target, rel_dir, options, cache, asm, floor_gb).await {
+    let build = match full_build(
+        sandbox, target, rel_dir, options, cache, asm, floor_gb, chain,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(why) => return ex.not_reproduced(format!("full build: {why}")),
     };
-    let made = match generated_by(sandbox, target, rel_dir, &build, &file).await {
+    let made = match generated_by(sandbox, target, rel_dir, &build, &file, chain).await {
         Ok(g) => g,
         Err(why) => return ex.not_reproduced(format!("full build: {why}")),
     };
@@ -3302,7 +3314,7 @@ async fn run_generated(
         "-Wl,--start-group $(find {w}/out -name '*.a') -Wl,--end-group -lz -lpthread -ldl -lm"
     );
     ex.path = Some("full_build".into());
-    match build_and_run(sandbox, target, dir, &flags, &link).await {
+    match build_and_run(sandbox, target, dir, &flags, &link, chain).await {
         Ok((first, replay)) => {
             ex.rerun = write_generated_rerun(
                 target,
@@ -3326,6 +3338,7 @@ async fn run_generated(
 /// Run every C memory-safety finding's driver and write the results to
 /// `staging/executed.json`. `exec_reason` is why exec cannot run, when it
 /// cannot: every case is then not reproduced with it.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
@@ -3334,6 +3347,7 @@ pub async fn run(
     sites: &[(String, usize)],
     exec_reason: Option<&str>,
     floor_gb: u64,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Vec<Executed> {
     let staging = run_dir.join("staging");
     let rel_dir = run_dir
@@ -3399,6 +3413,7 @@ pub async fn run(
                     ex,
                     &driver,
                     &case.classes,
+                    chain,
                 )
                 .await,
             );
@@ -3432,13 +3447,15 @@ pub async fn run(
             &mut build_cache,
             false,
             floor_gb,
+            chain,
         )
         .await
         {
             Ok(build) => match check_api(&driver, &function, &build.api) {
                 Err(why) => ex.attempts.push(format!("full build: {why}")),
                 Ok(()) => {
-                    match compile_flags(sandbox, target, &rel_dir, &build, &case.file).await {
+                    match compile_flags(sandbox, target, &rel_dir, &build, &case.file, chain).await
+                    {
                         Some((flags, libs)) => {
                             let b = &build.dir;
                             let src = format!(
@@ -3468,7 +3485,7 @@ pub async fn run(
         let mut result = None;
         if let Some((path, src, flags, link)) = attempt.take() {
             let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
-            match build_and_run(sandbox, target, &dir, &flags, &link).await {
+            match build_and_run(sandbox, target, &dir, &flags, &link, chain).await {
                 Ok(r) => {
                     // The fix step's reproduction: this harness, rebuilt
                     // against the cited file of whichever copy it runs in.
@@ -3498,7 +3515,9 @@ pub async fn run(
                     let src = format!("{}{tail}", x.source);
                     let _ = std::fs::write(target.join(&dir).join("harness.c"), &src);
                     let link = sandbox_libraries(&x.libraries);
-                    match build_and_run(sandbox, target, &dir, "", &format!("{link} -lm")).await {
+                    match build_and_run(sandbox, target, &dir, "", &format!("{link} -lm"), chain)
+                        .await
+                    {
                         Ok(r) => {
                             // The function the extraction lifted, as it
                             // found it.
@@ -3543,6 +3562,7 @@ pub async fn remove_builds(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
     run_dir: &Path,
+    chain: Option<&super::lyrik::SandboxChain>,
 ) -> Result<(), String> {
     let Ok(rel) = run_dir.strip_prefix(target) else {
         return Ok(());
@@ -3551,9 +3571,16 @@ pub async fn remove_builds(
     if !target.join(&rel).is_dir() {
         return Ok(());
     }
-    exec(sandbox, target, &rel, &remove_builds_command(&rel))
-        .await
-        .map(|_| ())
+    exec(
+        sandbox,
+        target,
+        &rel,
+        &remove_builds_command(&rel),
+        "cexec_cleanup",
+        chain,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The command [`remove_builds`] runs.
@@ -4022,6 +4049,7 @@ int resize(buffer_st *b, size_t n)
             &[],
             Some("sandbox mode exec-only"),
             0,
+            None,
         )
         .await;
         assert_eq!(out.len(), 1);
@@ -4033,7 +4061,7 @@ int resize(buffer_st *b, size_t n)
                 .unwrap()
                 .contains("exec cannot run")
         );
-        let out = run(&sandbox, tmp.path(), &run_dir, &walks, &[], None, 0).await;
+        let out = run(&sandbox, tmp.path(), &run_dir, &walks, &[], None, 0, None).await;
         assert_eq!(
             out[0].reason.as_deref(),
             Some("the walk staged no driver for it")
@@ -4630,6 +4658,7 @@ int resize(buffer_st *b, size_t n)
             &[("lib/a.c".to_string(), 22)],
             None,
             0,
+            None,
         )
         .await;
         assert_eq!(out.len(), 1);

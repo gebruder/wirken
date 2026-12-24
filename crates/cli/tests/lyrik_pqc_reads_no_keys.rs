@@ -319,7 +319,9 @@ fn exec_output(pqc: bool, run_id: &str) -> Option<(Scene, String)> {
     let shown = signed_off_run(&s, run_id);
     let results: Vec<serde_json::Value> = chain_rows(&s.data, "tool_result")
         .into_iter()
-        .filter(|r| r["tool_name"] == "exec")
+        .filter(|r| {
+            r["tool_name"] == "exec" && !r["call_id"].as_str().unwrap_or("").starts_with("runner-")
+        })
         .collect();
     assert_eq!(results.len(), 1, "{results:#?}\n{shown}");
     assert!(results[0]["sandbox"].is_object(), "{results:#?}");

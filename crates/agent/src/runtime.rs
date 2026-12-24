@@ -7137,15 +7137,22 @@ impl Agent {
                     events_verified += 1;
                 }
                 wirken_audit::SessionEvent::AssistantToolCalls { calls, .. } => {
+                    // Harness- and runner-direct calls are audited on
+                    // the session log without entering the model's
+                    // conversation, so replay does not push them into
+                    // `conv` ahead of later `LlmRequest` hashes.
                     let in_proc: Vec<crate::conversation::ToolCallRequest> = calls
                         .iter()
+                        .filter(|c| !c.id.starts_with("harness-") && !c.id.starts_with("runner-"))
                         .map(|c| crate::conversation::ToolCallRequest {
                             id: c.id.clone(),
                             name: c.name.clone(),
                             arguments: c.arguments.clone(),
                         })
                         .collect();
-                    conv.add_assistant_tool_calls(in_proc);
+                    if !in_proc.is_empty() {
+                        conv.add_assistant_tool_calls(in_proc);
+                    }
                     events_verified += 1;
                 }
                 wirken_audit::SessionEvent::ToolResult {
@@ -7155,7 +7162,9 @@ impl Agent {
                     success,
                     ..
                 } => {
-                    conv.add_tool_result(call_id, tool_name, output);
+                    if !call_id.starts_with("harness-") && !call_id.starts_with("runner-") {
+                        conv.add_tool_result(call_id, tool_name, output);
+                    }
                     if crate::tool::is_deterministic_tool(tool_name) {
                         // A ToolOutputRedacted row at a higher seq for
                         // the same call_id means an operator-configured

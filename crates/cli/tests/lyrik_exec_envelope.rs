@@ -256,13 +256,28 @@ fn a_signed_off_walk_runs_exec_inside_the_envelope_without_asking() {
         "{approved:?}"
     );
     assert_eq!(approved[0]["scope"], "one_shot");
-    assert_eq!(chain_rows(&s.data, "assistant_tool_calls").len(), 1);
+    let tool_calls = chain_rows(&s.data, "assistant_tool_calls");
+    let walk_calls: Vec<&serde_json::Value> = tool_calls
+        .iter()
+        .filter(|r| r["step"].as_str() != Some("sandbox_probe"))
+        .collect();
+    assert_eq!(walk_calls.len(), 1, "{tool_calls:?}");
+    assert!(
+        tool_calls
+            .iter()
+            .any(|r| r["step"].as_str() == Some("sandbox_probe")),
+        "expected sandbox_probe on chain: {tool_calls:?}"
+    );
 
     // And it ran inside the envelope.
     let results = chain_rows(&s.data, "tool_result");
-    assert_eq!(results.len(), 1, "{results:?}");
-    let output = results[0]["output"].as_str().unwrap();
-    assert!(results[0]["sandbox"].is_object(), "{results:?}");
+    let walk_results: Vec<&serde_json::Value> = results
+        .iter()
+        .filter(|r| !r["call_id"].as_str().unwrap_or("").starts_with("runner-"))
+        .collect();
+    assert_eq!(walk_results.len(), 1, "{results:?}");
+    let output = walk_results[0]["output"].as_str().unwrap();
+    assert!(walk_results[0]["sandbox"].is_object(), "{walk_results:?}");
     for line in ["staging_writes=1", "staging_visible=1"] {
         assert!(output.contains(line), "missing {line} in:\n{output}");
     }

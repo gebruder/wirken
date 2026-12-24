@@ -59,13 +59,111 @@ pub(crate) const LYRIK_VERSION: &str = "1.0.1";
 /// `PATH` under sandbox mode off, otherwise the configured sandbox
 /// image, asked through the same sandbox an approved command runs in.
 /// `None` when it cannot be asked, such as no container runtime.
+/// The run's session log, where runner-direct sandbox commands record
+/// what ran and where, in the same `AssistantToolCalls` + `ToolResult`
+/// pair an agent's `exec` writes.
+#[derive(Clone)]
+pub(crate) struct SandboxChain {
+    pub(super) log: Arc<dyn wirken_audit::SessionLog>,
+    pub(super) agent_id: String,
+}
+
+impl SandboxChain {
+    pub(super) fn new(log: Arc<dyn wirken_audit::SessionLog>, agent_id: String) -> Self {
+        Self { log, agent_id }
+    }
+
+    /// Run `command` in `config` against `workspace` and record the
+    /// request and outcome rows on the run's session log under `step`.
+    pub(super) async fn exec(
+        &self,
+        step: &str,
+        config: wirken_agent::sandbox::SandboxConfig,
+        workspace: &Path,
+        command: &str,
+    ) -> std::result::Result<wirken_agent::tool::ToolResult, String> {
+        let handle = self
+            .log
+            .handle_for(wirken_audit::SessionId::new(self.agent_id.clone()));
+        let call_id = format!("runner-{step}-{}", uuid::Uuid::new_v4());
+        let arguments = serde_json::json!({ "command": command }).to_string();
+        let _ = self.log.append(
+            &handle,
+            wirken_audit::TrustLevel::System,
+            wirken_audit::SessionEvent::AssistantToolCalls {
+                calls: vec![wirken_audit::ToolCallRecord {
+                    id: call_id.clone(),
+                    name: "exec".to_string(),
+                    arguments,
+                }],
+                text: Some(format!("Runner-direct sandbox command ({step}).")),
+                reasoning: None,
+                step: Some(step.to_string()),
+                agent_id: self.agent_id.clone(),
+                adapter_id: None,
+                sender_id: None,
+            },
+        );
+        let outcome = match wirken_agent::sandbox::DockerSandbox::new(config) {
+            Ok(docker) => docker
+                .exec(command, workspace, None)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (output, success, sandbox) = match &outcome {
+            Ok(result) => (
+                result.output.clone(),
+                result.success,
+                result.sandbox.clone(),
+            ),
+            Err(e) => (e.clone(), false, None),
+        };
+        let _ = self.log.append(
+            &handle,
+            wirken_audit::TrustLevel::Tool,
+            wirken_audit::SessionEvent::ToolResult {
+                call_id,
+                tool_name: "exec".to_string(),
+                output,
+                success,
+                agent_id: self.agent_id.clone(),
+                adapter_id: None,
+                sender_id: None,
+                sandbox,
+            },
+        );
+        outcome
+    }
+}
+
+/// Run `command` in `config`, recording it on `chain` when present.
+pub(super) async fn sandbox_exec(
+    chain: Option<&SandboxChain>,
+    step: &str,
+    config: wirken_agent::sandbox::SandboxConfig,
+    workspace: &Path,
+    command: &str,
+) -> std::result::Result<wirken_agent::tool::ToolResult, String> {
+    match chain {
+        Some(chain) => chain.exec(step, config, workspace, command).await,
+        None => match wirken_agent::sandbox::DockerSandbox::new(config) {
+            Ok(docker) => docker
+                .exec(command, workspace, None)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
 #[cfg(all(test, unix))]
 async fn binaries_missing_for_exec(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     workspace: &Path,
     binaries: &[String],
 ) -> Option<Vec<String>> {
-    probe_exec_sandbox(sandbox, workspace, binaries)
+    probe_exec_sandbox(sandbox, workspace, binaries, None)
         .await
         .missing
 }
@@ -80,6 +178,7 @@ async fn probe_exec_sandbox(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     workspace: &Path,
     binaries: &[String],
+    chain: Option<&SandboxChain>,
 ) -> super::lyrik_walks::SandboxFacts {
     use super::lyrik_walks::SandboxFacts;
     if sandbox.mode == wirken_agent::sandbox::SandboxMode::Off {
@@ -105,10 +204,7 @@ async fn probe_exec_sandbox(
         workspace_scope: Some(wirken_agent::sandbox::WorkspaceScope::default()),
         ..sandbox.clone()
     };
-    let Ok(docker) = wirken_agent::sandbox::DockerSandbox::new(config) else {
-        return SandboxFacts::default();
-    };
-    let Ok(result) = docker.exec(&probe, workspace, None).await else {
+    let Ok(result) = sandbox_exec(chain, "sandbox_probe", config, workspace, &probe).await else {
         return SandboxFacts::default();
     };
     let lines: Vec<&str> = result.output.lines().map(str::trim).collect();
@@ -145,6 +241,7 @@ async fn preprocess_for_lifetime(
     target: &Path,
     staging: &Path,
     sites: &[super::lyrik_lifetime::Site],
+    chain: Option<&SandboxChain>,
 ) -> (
     std::collections::HashMap<String, super::lyrik_lifetime::GenFn>,
     Vec<serde_json::Value>,
@@ -169,9 +266,6 @@ async fn preprocess_for_lifetime(
         }),
         ..sandbox.clone()
     };
-    let Ok(docker) = wirken_agent::sandbox::DockerSandbox::new(config) else {
-        return (generated, notes);
-    };
     let mut read_line = |f: &str, l: usize| {
         std::fs::read_to_string(target.join(f))
             .ok()
@@ -192,7 +286,14 @@ async fn preprocess_for_lifetime(
              echo preprocessed=$?; cc -M {flags} {file} > {out}.d 2>/dev/null; \
              head -c 300 {out}.err"
         );
-        let result = docker.exec(&command, target, None).await;
+        let result = sandbox_exec(
+            chain,
+            "lifetime_preprocess",
+            config.clone(),
+            target,
+            &command,
+        )
+        .await;
         // A header of the target's own that came from the system include
         // path (its own is generated by the build and missing) would put
         // another version's code in its place.
@@ -2131,10 +2232,12 @@ async fn dispatch_via_agent_runtime(
             .filter_map(|w| std::fs::read_to_string(walks_source_dir.join(w).join("SKILL.md")).ok())
             .collect();
         let sandbox = sandbox_config(&cfg.data_dir)?;
+        let sandbox_chain = SandboxChain::new(session_log.clone(), agent_id.clone());
         target_profile.sandbox = probe_exec_sandbox(
             &sandbox,
             target,
             &super::lyrik_walks::tools_to_probe(&needed, &walk_texts),
+            Some(&sandbox_chain),
         )
         .await;
         audit.emit(
@@ -2161,6 +2264,7 @@ async fn dispatch_via_agent_runtime(
                     .join("staging")
                     .join(super::lyrik_lifetime::LIFETIME_WALK),
                 &lifetime_sites,
+                Some(&sandbox_chain),
             )
             .await;
             audit.emit(
@@ -2632,6 +2736,7 @@ async fn dispatch_via_agent_runtime(
     // A lifetime site whose clearance the runner's check disproved goes
     // to it too, with the review's driver for it: a report that fits
     // makes it a finding; none leaves it unreviewed.
+    let sandbox_chain = SandboxChain::new(session_log.clone(), agent_id.clone());
     let mut executed: Vec<super::lyrik_cexec::Executed> = Vec::new();
     if let Some(wc) = walks_cfg.as_ref() {
         let sites = lifetime_settled
@@ -2646,6 +2751,7 @@ async fn dispatch_via_agent_runtime(
             &sites,
             exec_refusal,
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.build_space_floor_gb(),
+            Some(&sandbox_chain),
         )
         .await;
         let mut staged_from_sites = false;
@@ -3022,6 +3128,7 @@ async fn dispatch_via_agent_runtime(
         &super::load_sandbox_config(&cfg.data_dir)?,
         target,
         &run_dir,
+        Some(&sandbox_chain),
     )
     .await
     {
@@ -4574,7 +4681,14 @@ async fn dispatch_fixes(
         // The root-cause analysis comes first: the runner's trace of the
         // confirmed reproduction for the origin line, and what the walks
         // wrote, handed to the fix agent before it writes a patch.
-        let origin_traced = origin_ran(&sandbox, &target, &run_id, &c).await;
+        let origin_traced = origin_ran(
+            &sandbox,
+            &target,
+            &run_id,
+            &c,
+            Some(&SandboxChain::new(session_log.clone(), agent_id.clone())),
+        )
+        .await;
         let brief =
             lyrik_fix_arms::root_cause_brief(&c.finding, &c.reproduction.observed, origin_traced);
         audit.emit(
@@ -5356,6 +5470,7 @@ async fn dispatch_fixes(
 /// and its result is kept where no agent of the run can write. A
 /// reproduction the tracer cannot follow comes back untraced, with
 /// why.
+#[allow(clippy::too_many_arguments)]
 async fn trace_reproduction(
     sandbox: &wirken_agent::sandbox::SandboxConfig,
     target: &Path,
@@ -5364,6 +5479,7 @@ async fn trace_reproduction(
     walk: &str,
     stable_id: &str,
     command: &str,
+    chain: Option<&SandboxChain>,
 ) -> super::lyrik_trace::Execution {
     use super::lyrik_trace::Execution;
     let staging = format!(".lyrik/state/runs/{run_id}/staging/{walk}");
@@ -5383,6 +5499,8 @@ async fn trace_reproduction(
         command,
         &cited_file,
         cited_line,
+        "trace",
+        chain,
     )
     .await
 }
@@ -5399,6 +5517,8 @@ async fn trace_line(
     command: &str,
     cited_file: &str,
     cited_line: u64,
+    step: &str,
+    chain: Option<&SandboxChain>,
 ) -> super::lyrik_trace::Execution {
     use super::lyrik_trace::Execution;
     let staging = format!(".lyrik/state/runs/{run_id}/staging/{walk}");
@@ -5429,17 +5549,8 @@ async fn trace_line(
         ..sandbox.clone()
     };
     let nonce = format!("lyrik-trace-{}", uuid::Uuid::new_v4());
-    let traced = match wirken_agent::sandbox::DockerSandbox::new(config) {
-        Ok(docker) => docker
-            .exec(
-                &super::lyrik_trace::tracer_command(&nonce, &cited_file, cited_line, &script),
-                target,
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+    let tracer_cmd = super::lyrik_trace::tracer_command(&nonce, &cited_file, cited_line, &script);
+    let traced = sandbox_exec(chain, step, config, target, &tracer_cmd).await;
     match traced {
         Ok(result) => super::lyrik_trace::parse_traced(
             &result.output,
@@ -5462,6 +5573,7 @@ async fn origin_ran(
     target: &Path,
     run_id: &str,
     confirmed: &lyrik_fix::Confirmed,
+    chain: Option<&SandboxChain>,
 ) -> bool {
     let Some(origin) = lyrik_fix_arms::site(&confirmed.finding, "origin") else {
         return false;
@@ -5495,6 +5607,8 @@ async fn origin_ran(
         command,
         &origin.file,
         line,
+        "trace_origin",
+        chain,
     )
     .await
     .executed_lines
@@ -5721,8 +5835,16 @@ async fn dispatch_replays(
         let ran_a_command =
             reproduced || came_to.status == lyrik_replay::ReplayOutcome::NotReproduced.label();
         let (status, execution) = if ran_a_command {
+            let sandbox_chain = SandboxChain::new(session_log.clone(), agent_id.clone());
             let execution = trace_reproduction(
-                &sandbox, &target, &run_id, walks, &walk, &stable_id, &command,
+                &sandbox,
+                &target,
+                &run_id,
+                walks,
+                &walk,
+                &stable_id,
+                &command,
+                Some(&sandbox_chain),
             )
             .await;
             super::lyrik_trace::write_trace(run_dir, &walk, &file, &execution)?;
@@ -12666,5 +12788,112 @@ mod tests {
         )
         .await;
         assert_eq!(missing, Some(vec!["git".to_string(), "cargo".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_direct_sandbox_probes_preprocess_and_trace_record_on_chain() {
+        use wirken_agent::sandbox::{SandboxConfig, detect_image, detect_runtime};
+        use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+
+        if detect_runtime().await.is_none() || !detect_image("debian:bookworm-slim").await {
+            eprintln!("skipping: Docker or debian:bookworm-slim unavailable");
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path();
+        std::fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::write(target.join("src/a.c"), "int f(void) { return 0; }\n").unwrap();
+        std::fs::write(target.join("src/t.py"), "x = 1\n").unwrap();
+        let staging = target.join(".lyrik/state/runs/r1/staging/lifetime-review");
+        let harness_dir = target.join(".lyrik/state/runs/r1/staging/sink-walk/harness");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&harness_dir).unwrap();
+        std::fs::write(harness_dir.join("repro.py"), "print('ok')\n").unwrap();
+        for dir in [&staging, &harness_dir] {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+                .unwrap();
+        }
+
+        let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+        let agent_id = "lyrik-runner-chain-test".to_string();
+        let chain = super::SandboxChain::new(log.clone(), agent_id.clone());
+        let sandbox = SandboxConfig {
+            mode: wirken_agent::sandbox::SandboxMode::GVisor,
+            image: "debian:bookworm-slim".into(),
+            ..Default::default()
+        };
+
+        let _ =
+            super::probe_exec_sandbox(&sandbox, target, &["sh".to_string()], Some(&chain)).await;
+        let site = super::super::lyrik_lifetime::Site {
+            file: "src/a.c".into(),
+            line: 1,
+            kind: super::super::lyrik_lifetime::SiteKind::Release,
+            callee: "free".into(),
+            function: Some("f".into()),
+            holder: None,
+            sources: Vec::new(),
+            shares: None,
+            paths: Vec::new(),
+            reentry_paths: Vec::new(),
+            reentry_paths_unlisted: 0,
+        };
+        let _ =
+            super::preprocess_for_lifetime(&sandbox, target, &staging, &[site], Some(&chain)).await;
+        let walks = vec!["sink-walk".to_string()];
+        let _ = super::trace_line(
+            &sandbox,
+            target,
+            "r1",
+            &walks,
+            "sink-walk",
+            "python3 .lyrik/state/runs/r1/staging/sink-walk/harness/repro.py",
+            "src/t.py",
+            1,
+            "trace",
+            Some(&chain),
+        )
+        .await;
+
+        let handle = log.handle_for(SessionId::new(agent_id));
+        let rows = log.get_since(&handle, 0).unwrap();
+        let mut steps_seen: Vec<String> = Vec::new();
+        let mut call_ids: Vec<String> = Vec::new();
+        let mut result_ids: Vec<String> = Vec::new();
+        for row in &rows {
+            match &row.event {
+                SessionEvent::AssistantToolCalls { calls, step, .. } => {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].name, "exec");
+                    assert!(calls[0].id.starts_with("runner-"));
+                    let args: serde_json::Value =
+                        serde_json::from_str(&calls[0].arguments).unwrap();
+                    assert!(!args["command"].as_str().unwrap_or("").is_empty());
+                    steps_seen.push(step.clone().unwrap_or_default());
+                    call_ids.push(calls[0].id.clone());
+                }
+                SessionEvent::ToolResult {
+                    call_id,
+                    tool_name,
+                    sandbox,
+                    ..
+                } => {
+                    assert_eq!(tool_name, "exec");
+                    assert!(sandbox.is_some(), "expected sandbox metadata on ToolResult");
+                    result_ids.push(call_id.clone());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(call_ids, result_ids);
+        for expected in ["sandbox_probe", "lifetime_preprocess", "trace"] {
+            assert!(
+                steps_seen.iter().any(|s| s == expected),
+                "missing runner-direct step {expected} in {steps_seen:?}"
+            );
+        }
     }
 }
