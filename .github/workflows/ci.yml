@@ -43,6 +43,7 @@ jobs:
           install -m 0755 "${NAME}/cargo-deny" "${HOME}/.cargo/bin/cargo-deny"
           cargo deny --version
       - run: cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+      - run: cargo deny --log-level warn --manifest-path ./fuzz/Cargo.toml --config ./deny.toml --all-features check advisories bans sources
 
   fmt:
     name: Format

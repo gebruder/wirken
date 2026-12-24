@@ -48,6 +48,11 @@ CI=.github/workflows/ci.yml
 # The advisory, ban, licence and source check, word for word as the
 # Deny job runs it.
 DENY=(cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check)
+# The fuzz workspace shares deny.toml for advisories (all features,
+# unsound denied, same exemptions), bans and sources; licenses are
+# omitted because libfuzzer-sys carries NCSA and wirken-fuzz is not
+# published.
+DENY_FUZZ=(cargo deny --log-level warn --manifest-path ./fuzz/Cargo.toml --config ./deny.toml --all-features check advisories bans sources)
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/wirken-gate.XXXXXX")
 failed=0
@@ -67,6 +72,10 @@ step() {
 same_as_ci() {
 	grep -qF -- "run: ${DENY[*]}" "$CI" || {
 		echo "the Deny job in $CI does not run: ${DENY[*]}"
+		return 1
+	}
+	grep -qF -- "run: ${DENY_FUZZ[*]}" "$CI" || {
+		echo "the Deny job in $CI does not run: ${DENY_FUZZ[*]}"
 		return 1
 	}
 	local pinned have
@@ -172,6 +181,7 @@ else
 	echo "gate: every step: $why"
 	step deny-ci same_as_ci
 	step deny "${DENY[@]}"
+	step deny-fuzz "${DENY_FUZZ[@]}"
 	step fmt cargo fmt --check
 	step clippy cargo clippy --workspace --all-targets -- -D warnings
 	step unsafe cargo clippy --workspace --all-targets -- -D clippy::undocumented_unsafe_blocks
