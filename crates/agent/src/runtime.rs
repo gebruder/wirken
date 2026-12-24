@@ -40,6 +40,89 @@ const BUDGET_MODEL_TIME_BLOCK_MESSAGE: &str = "This agent has reached its config
 const BUDGET_TOKENS_BLOCK_MESSAGE: &str = "This agent has reached its configured token limit for the current window and cannot \
      make further model calls until the window resets.";
 
+/// Tracks active (non-approval-wait) wall-clock time for one turn.
+/// Paused while the turn awaits human approval so operator think time
+/// does not consume `max_turn_runtime_secs`.
+#[derive(Clone)]
+struct TurnClock {
+    inner: Arc<std::sync::Mutex<TurnClockState>>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+struct TurnClockState {
+    limit: std::time::Duration,
+    elapsed: std::time::Duration,
+    running_since: Option<std::time::Instant>,
+    pauses: usize,
+}
+
+struct TurnClockPause(TurnClock);
+
+impl Drop for TurnClockPause {
+    fn drop(&mut self) {
+        let mut s = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.pauses = s.pauses.saturating_sub(1);
+        if s.pauses == 0 && s.running_since.is_none() {
+            s.running_since = Some(std::time::Instant::now());
+        }
+        drop(s);
+        self.0.changed.notify_waiters();
+    }
+}
+
+impl TurnClock {
+    fn new(limit: std::time::Duration) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(TurnClockState {
+                limit,
+                elapsed: std::time::Duration::ZERO,
+                running_since: Some(std::time::Instant::now()),
+                pauses: 0,
+            })),
+            changed: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn pause(&self) -> TurnClockPause {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = s.running_since.take() {
+            s.elapsed = s.elapsed.saturating_add(since.elapsed());
+        }
+        s.pauses += 1;
+        drop(s);
+        self.changed.notify_waiters();
+        TurnClockPause(self.clone())
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.changed.notified();
+            let remaining = {
+                let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if s.pauses > 0 {
+                    None
+                } else {
+                    let total = s.elapsed.saturating_add(
+                        s.running_since
+                            .map_or(std::time::Duration::ZERO, |t| t.elapsed()),
+                    );
+                    Some(s.limit.saturating_sub(total))
+                }
+            };
+            match remaining {
+                None => notified.await,
+                Some(r) if r.is_zero() => return,
+                Some(r) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(r) => {}
+                        _ = notified => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Times one model call and charges it to the model-time ledger when
 /// dropped. See [`Agent::meter_model_time`].
 struct ModelTimeMeter {
@@ -555,6 +638,9 @@ pub struct Agent {
     active_turn_stop: Option<crate::stop::TurnStop>,
     /// Optional wall-clock ceiling for a single top-level turn.
     max_turn_runtime: Option<std::time::Duration>,
+    /// Active pausable clock for the current turn, paused while waiting
+    /// on human approval.
+    active_turn_clock: Option<TurnClock>,
 }
 
 /// What a user gets in place of an answer when their message carried a
@@ -958,6 +1044,7 @@ impl Agent {
             approval_bypass: None,
             active_turn_stop: None,
             max_turn_runtime: None,
+            active_turn_clock: None,
         })
     }
 
@@ -1087,6 +1174,7 @@ impl Agent {
             approval_bypass: None,
             active_turn_stop: None,
             max_turn_runtime: None,
+            active_turn_clock: None,
         })
     }
 
@@ -3898,6 +3986,8 @@ impl Agent {
             crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
         });
         let turn_limit = self.max_turn_runtime;
+        let turn_clock = turn_limit.map(TurnClock::new);
+        self.active_turn_clock = turn_clock.clone();
         let run = async {
             match self.plan_child.clone() {
                 Some(child) => {
@@ -3928,15 +4018,19 @@ impl Agent {
                 }
             }
         };
-        let result = match turn_limit {
-            Some(limit) => tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
-                Err(AgentError::TurnCancelled {
-                    cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
-                    approvals_denied: 0,
-                })
-            }),
-            None => run.await,
+        let result = match (turn_limit, turn_clock) {
+            (Some(limit), Some(clock)) => {
+                tokio::select! {
+                    res = run => res,
+                    _ = clock.wait() => Err(AgentError::TurnCancelled {
+                        cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
+                        approvals_denied: 0,
+                    }),
+                }
+            }
+            _ => run.await,
         };
+        self.active_turn_clock = None;
         self.active_turn_stop = None;
         self.close_ended_turn(&result);
         // Turn-end auto-exit for any active phase deny overlay. Runs
@@ -4366,20 +4460,26 @@ impl Agent {
             crate::stop::TurnStop::subscribe(id, Some(self.session_handle.id().to_string()))
         });
         let turn_limit = self.max_turn_runtime;
+        let turn_clock = turn_limit.map(TurnClock::new);
+        self.active_turn_clock = turn_clock.clone();
         let run = crate::stop::until_stopped(
             agent_id,
             Some(self.session_handle.id().to_string()),
             self.process_message_stream_turn(user_message, inbound_id, tx, inbound),
         );
-        let result = match turn_limit {
-            Some(limit) => tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
-                Err(AgentError::TurnCancelled {
-                    cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
-                    approvals_denied: 0,
-                })
-            }),
-            None => run.await,
+        let result = match (turn_limit, turn_clock) {
+            (Some(limit), Some(clock)) => {
+                tokio::select! {
+                    res = run => res,
+                    _ = clock.wait() => Err(AgentError::TurnCancelled {
+                        cancelled_by: format!("turn_timeout:{}s", limit.as_secs()),
+                        approvals_denied: 0,
+                    }),
+                }
+            }
+            _ => run.await,
         };
+        self.active_turn_clock = None;
         self.active_turn_stop = None;
         self.close_ended_turn(&result);
         // Same turn-end auto-exit as the non-streaming path. See
@@ -5929,7 +6029,10 @@ impl Agent {
         }
         let gate = self.approval_gate.clone();
         let outcome = match gate {
-            Some(ref g) => Some(g.request_approval(&ctx).await),
+            Some(ref g) => {
+                let _pause = self.active_turn_clock.as_ref().map(TurnClock::pause);
+                Some(g.request_approval(&ctx).await)
+            }
             None => None,
         };
         // The surface that decided, where the decision says: a CLI or

@@ -24529,27 +24529,25 @@ mod stop_before_next_model_call {
 
     #[tokio::test]
     async fn top_level_turn_wall_clock_ceiling_ends_turn_and_records_row() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+
         let agent_id = "turn-timeout-agent";
         let session = "turn-timeout-agent/t/1";
-        let (base_url, _hits, server) = counting_stub(tool_then_reply()).await;
-        let (_tmp, log, _perms, mut agent) = build_agent(agent_id, session, base_url);
+        let (_tmp, log, _perms, mut agent) =
+            build_agent(agent_id, session, format!("http://{addr}/v1"));
         agent.set_max_turn_runtime(Some(std::time::Duration::from_millis(80)));
 
-        struct HangGate;
-        #[async_trait]
-        impl ApprovalGate for HangGate {
-            async fn request_approval(&self, _ctx: &PermissionDenialContext) -> ApprovalOutcome {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                ApprovalOutcome::Timeout
-            }
-            fn source(&self) -> ApprovalSource {
-                ApprovalSource::Cli
-            }
-        }
-        agent.set_approval_gate(Arc::new(HangGate));
-
         let err = agent
-            .process_message("hang", "m-timeout".into())
+            .process_message("slow model", "m-timeout".into())
             .await
             .err()
             .expect("turn must time out");
@@ -24562,5 +24560,52 @@ mod stop_before_next_model_call {
             e,
             SessionEvent::TurnCancelled { cancelled_by, .. } if cancelled_by.starts_with("turn_timeout:")
         )));
+    }
+
+    #[tokio::test]
+    async fn turn_wall_clock_excludes_approval_wait_time() {
+        let agent_id = "turn-timeout-pause-agent";
+        let session = "turn-timeout-pause-agent/t/1";
+        let (base_url, _hits, server) = counting_stub(vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_wait",
+                    "type": "function",
+                    "function": {"name": "vault_dump_all", "arguments": "{}"},
+                }],
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "completed after approval wait",
+            }),
+        ])
+        .await;
+        let (_tmp, _log, _perms, mut agent) = build_agent(agent_id, session, base_url);
+        agent.set_max_turn_runtime(Some(std::time::Duration::from_millis(150)));
+
+        struct SlowDenyGate;
+        #[async_trait]
+        impl ApprovalGate for SlowDenyGate {
+            async fn request_approval(&self, _ctx: &PermissionDenialContext) -> ApprovalOutcome {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                ApprovalOutcome::Denied {
+                    reason: Some("no".into()),
+                    actor: None,
+                }
+            }
+            fn source(&self) -> ApprovalSource {
+                ApprovalSource::Cli
+            }
+        }
+        agent.set_approval_gate(Arc::new(SlowDenyGate));
+
+        let result = agent
+            .process_message("wait for operator", "m-pause".into())
+            .await
+            .expect("approval wait must not trip max_turn_runtime");
+        server.abort();
+        assert_eq!(result.response, "completed after approval wait");
     }
 }
