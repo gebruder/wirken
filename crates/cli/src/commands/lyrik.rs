@@ -1595,28 +1595,31 @@ fn inference_from_chain(
         .context("read the run's chain rows")?;
     let mut providers = std::collections::BTreeSet::new();
     let mut models = std::collections::BTreeSet::new();
+    let mut seen_requests = std::collections::HashSet::new();
     let mut calls = 0u64;
     let mut bytes = Some(0u64);
     for row in rows {
         match row.event {
             wirken_audit::SessionEvent::LlmRequest {
+                request_id,
                 provider,
                 model,
                 request_bytes,
                 ..
             } => {
+                seen_requests.insert(request_id);
                 calls += 1;
                 providers.insert(provider);
                 models.insert(model);
                 bytes = bytes.zip(request_bytes).map(|(a, b)| a + b);
             }
-            // A call a child process made has no request row. It
-            // counts, under the model the child reported, and what it
-            // sent was not seen here.
+            // Legacy child-process calls recorded before plan_child
+            // emitted LlmRequest rows still count once here.
             wirken_audit::SessionEvent::LlmResponse {
+                request_id,
                 reported: Some(reported),
                 ..
-            } => {
+            } if !seen_requests.contains(&request_id) => {
                 calls += 1;
                 providers.insert(PLAN_CHILD_PROVIDER.to_string());
                 models.insert(reported.model);

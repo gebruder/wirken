@@ -10,10 +10,11 @@
 //! gate, the sandbox envelope, leak detection and the session-log rows
 //! are the ones a call gets on any other route.
 //!
-//! What Wirken does not see is the model call itself. The child reports
-//! each one on its output stream, and a row is written from the report:
-//! an `LlmResponse` with [`wirken_audit::ReportedCall`] set and no
-//! `LlmRequest`.
+//! What Wirken does not see is the wire body of the model call
+//! itself. The child reports each call on its output stream, and
+//! Wirken writes a paired `LlmRequest` (with the offered tools and
+//! conversation hashes, no credential, and no wire byte count) and
+//! `LlmResponse` with [`wirken_audit::ReportedCall`] set.
 //!
 //! The child is held to Wirken's tools. It is started with its built-in
 //! tools off, the operator's and the working directory's settings not
@@ -422,6 +423,10 @@ impl Stream {
         step.id = id.to_string();
         step.model = model.to_string();
         step
+    }
+
+    fn step_model(&self, id: &str) -> Option<&str> {
+        self.open.get(id).map(|s| s.model.as_str())
     }
 
     fn finish(&mut self, id: &str) -> Option<Step> {
@@ -1046,6 +1051,28 @@ impl Agent {
         )
     }
 
+    fn reported_request_row(
+        &self,
+        request_id: &str,
+        model: &str,
+        tool_defs: &[ToolDef],
+    ) -> SessionEvent {
+        SessionEvent::LlmRequest {
+            provider: self.llm.config().provider.clone(),
+            model: model.to_string(),
+            request_id: request_id.to_string(),
+            tools_hash: super::compute_tools_hash(tool_defs),
+            tools_hash_version: wirken_audit::ToolsHashVersion::V3,
+            messages_hash: super::compute_messages_hash(self.conversation.messages()),
+            agent_id: self.audited_agent_id(),
+            credential_id: None,
+            sender_id: self.current_inbound.sender_id.clone(),
+            request_bytes: None,
+            purpose: wirken_audit::LlmCallPurpose::Turn,
+            step: self.call_step.clone(),
+        }
+    }
+
     fn reported_row(
         &self,
         step: &Step,
@@ -1303,6 +1330,7 @@ impl Agent {
         // moves the next call's start, never this one's.
         let mut could_ask = Instant::now();
         let mut began: HashMap<String, Instant> = HashMap::new();
+        let mut request_logged: HashSet<String> = HashSet::new();
 
         while outcome.is_none() {
             tokio::select! {
@@ -1339,7 +1367,14 @@ impl Agent {
                                 pending_text = Some(self.withhold_leaked_reply(text).0);
                             }
                             Reported::Began(id) => {
-                                began.entry(id).or_insert(could_ask);
+                                began.entry(id.clone()).or_insert(could_ask);
+                                if request_logged.insert(id.clone()) {
+                                    let model = stream.step_model(&id).unwrap_or(&pin);
+                                    self.log_event(
+                                        TrustLevel::System,
+                                        self.reported_request_row(&id, model, &tool_defs),
+                                    )?;
+                                }
                             }
                             Reported::Step(step) => {
                                 steps += 1;
@@ -1359,6 +1394,16 @@ impl Agent {
                                 match self.step_estimate(&step) {
                                     Some(e) => self.plan_child_cost.steps_estimated_usd_micros += e,
                                     None => self.plan_child_cost.steps_unpriced += 1,
+                                }
+                                if request_logged.insert(step.id.clone()) {
+                                    self.log_event(
+                                        TrustLevel::System,
+                                        self.reported_request_row(
+                                            &step.id,
+                                            &step.model,
+                                            &tool_defs,
+                                        ),
+                                    )?;
                                 }
                                 self.log_event(
                                     TrustLevel::System,

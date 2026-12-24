@@ -352,10 +352,10 @@ fn a_walk_runs_as_a_child_whose_tool_calls_pass_the_gate() {
     );
 }
 
-/// Each model call a child made is one `llm_response` row, marked as
-/// reported by the child, with the walk as its step, the model the
-/// child reported, the tokens it reported and no cost. There is no
-/// request row and no credential: this process sent nothing.
+/// Each model call a child made is a paired `llm_request` and
+/// `llm_response` row, marked as reported by the child, with the walk
+/// as its step, the model the child reported, the tokens it reported
+/// and no cost or credential.
 #[test]
 fn each_reported_step_is_a_marked_row_with_step_model_and_tokens() {
     for streamless in [false, true] {
@@ -365,10 +365,7 @@ fn each_reported_step_is_a_marked_row_with_step_model_and_tokens() {
             bounded(),
         );
         assert!(r.ok, "{}", r.report);
-        assert_eq!(
-            chain(&r.data, "llm_request"),
-            Vec::<serde_json::Value>::new()
-        );
+        assert_eq!(chain(&r.data, "llm_request").len(), 4);
 
         let rows = chain(&r.data, "llm_response");
         assert_eq!(rows.len(), 4, "two steps a walk: {rows:?}");
@@ -903,4 +900,72 @@ fn a_missing_field_fails_the_check_it_feeds_and_says_so() {
     );
     assert_eq!(chain(&unnamed.data, "assistant_tool_calls").len(), 0);
     assert_eq!(chain(&unnamed.data, "tool_result").len(), 0);
+}
+
+/// Every model call a plan child reports writes a paired `llm_request`
+/// row before its `llm_response`, with the same request id, step,
+/// provider, model, and input hashes, and `inference.calls` counts each
+/// call once.
+#[test]
+fn each_reported_step_writes_a_paired_llm_request_row() {
+    for streamless in [false, true] {
+        let r = run(
+            serde_json::json!({"calls": [["list_files", {}]], "reply": "Done.",
+                "streamless": streamless}),
+            bounded(),
+        );
+        assert!(r.ok, "{}", r.report);
+
+        let requests = chain(&r.data, "llm_request");
+        let responses = chain(&r.data, "llm_response");
+        assert_eq!(requests.len(), 4, "streamless={streamless}: {requests:?}");
+        assert_eq!(responses.len(), 4, "streamless={streamless}: {responses:?}");
+
+        for resp in &responses {
+            let req_id = resp["request_id"].as_str().unwrap();
+            let req = requests
+                .iter()
+                .find(|row| row["request_id"].as_str() == Some(req_id))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing llm_request for request_id={req_id} (streamless={streamless}): \
+                         {requests:?}"
+                    )
+                });
+            assert_eq!(req["provider"], "anthropic", "{req}");
+            assert_eq!(req["model"], resp["reported"]["model"], "{req}");
+            assert_eq!(req["step"], resp["step"], "{req}");
+            assert_eq!(req["agent_id"], resp["agent_id"], "{req}");
+            assert_eq!(req["tools_hash_version"], "v3", "{req}");
+            assert!(req.get("purpose").is_none(), "{req}");
+            assert!(
+                !req["tools_hash"].as_str().unwrap_or("").is_empty(),
+                "{req}"
+            );
+            assert!(
+                !req["messages_hash"].as_str().unwrap_or("").is_empty(),
+                "{req}"
+            );
+            assert!(req.get("credential_id").is_none(), "{req}");
+        }
+
+        let findings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                r.target
+                    .join(format!(".lyrik/state/runs/{RUN}/findings.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            findings["inference"]["calls"], 4,
+            "{}",
+            findings["inference"]
+        );
+        assert_eq!(
+            findings["inference"]["provider"], "anthropic",
+            "{}",
+            findings["inference"]
+        );
+    }
 }
