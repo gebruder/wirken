@@ -1397,6 +1397,8 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
 
             let llm = super::llm_config_for_agent(&agent_cfg);
             let workspace = cfg.agent_workspace(&agent_cfg.id);
+            wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             std::fs::create_dir_all(&workspace)?;
 
             // Per-agent, shared and preset skills. A dangling preset
@@ -1515,6 +1517,8 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 });
         }
         let workspace = cfg.data_dir.join("workspace");
+        wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         std::fs::create_dir_all(&workspace)?;
 
         let skills = super::skills_for_default_agent(&cfg)?;
