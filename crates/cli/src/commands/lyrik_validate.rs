@@ -325,6 +325,16 @@ fn validate_finding(
             }),
         }
     }
+
+    // cvss_v4: optional additive object validated when present.
+    if let Some(v) = obj.get("cvss_v4")
+        && let Err(reason) = super::lyrik_cvss::validate_record(v)
+    {
+        errs.push(ValidationError {
+            path: format!("{prefix}/cvss_v4"),
+            message: reason,
+        });
+    }
 }
 
 fn require_nonempty_string(

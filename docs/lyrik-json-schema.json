@@ -69,6 +69,33 @@
           "description": "Provenance of the candidate. Promoted from the allowed-extras band in 1.1; optional, but enforced as a closed enum when present. `both` is produced only by per-walk dedup when static_prescreen and model_reasoning converge on the same location; single-call mode never produces it.",
           "type": "string",
           "enum": ["static_prescreen", "model_reasoning", "both"]
+        },
+        "cvss_v4": {
+          "description": "Additive CVSS v4.0 vector and runner-computed base score. The walk supplies the vector from its evidence; the runner validates it and computes base_score and severity itself. A missing or invalid vector is recorded with status `missing` or `invalid` and no guessed score.",
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["valid", "invalid", "missing"]
+            },
+            "vector": {
+              "type": "string"
+            },
+            "base_score": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 10.0
+            },
+            "severity": {
+              "type": "string",
+              "enum": ["NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     }

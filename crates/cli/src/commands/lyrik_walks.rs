@@ -1009,7 +1009,11 @@ fn finding_section() -> String {
      a rejection or a reproduction record names the finding.\n\
      - `id`: any non-empty string unique in this walk; the `stable_id` will do.\n\
      - `title` and `summary`: non-empty strings.\n\
-     - `tier`: one of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`.\n"
+     - `tier`: one of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`.\n\
+     - `cvss_v4`: a CVSS v4.0 base vector string derived from the evidence you observed \
+     (for example `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N`). \
+     Supply the vector only; the runner validates it and computes the base score itself, \
+     and records a missing or invalid vector as such without guessing.\n"
         .to_string()
 }
 

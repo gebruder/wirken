@@ -7588,6 +7588,34 @@ fn aggregate_findings_multi(
                 }
             }
             annotate_detection_source(&mut parsed, seed_locations);
+            // Validate any CVSS v4.0 vector the walk emitted and compute
+            // the base score here; a missing or invalid vector is
+            // recorded as such and never guessed.
+            let cvss = super::lyrik_cvss::stamp_finding(&mut parsed);
+            match cvss.status.as_str() {
+                "invalid" => {
+                    audit.emit(
+                        "lyrik.cvss.invalid",
+                        serde_json::json!({
+                            "stable_id": parsed.get("stable_id").and_then(|v| v.as_str()),
+                            "walk": walk_name,
+                            "vector": cvss.vector,
+                            "reason": cvss.reason,
+                        }),
+                    )?;
+                }
+                "missing" => {
+                    audit.emit(
+                        "lyrik.cvss.missing",
+                        serde_json::json!({
+                            "stable_id": parsed.get("stable_id").and_then(|v| v.as_str()),
+                            "walk": walk_name,
+                            "reason": cvss.reason,
+                        }),
+                    )?;
+                }
+                _ => {}
+            }
             if let Some(original) = cap_grade(&mut parsed) {
                 counts.grade_corrected += 1;
                 audit.emit(
@@ -8578,10 +8606,16 @@ fn merge_finding_group(group: Vec<(Option<String>, serde_json::Value)>) -> serde
     let threat_model = group
         .iter()
         .find_map(|(_, f)| f.get("threat_model").cloned());
+    let cvss_inputs: Vec<&serde_json::Value> =
+        group.iter().filter_map(|(_, f)| f.get("cvss_v4")).collect();
+    let merged_cvss = super::lyrik_cvss::merge_records(&cvss_inputs);
     let (_, mut canonical) = group.into_iter().next().expect("group non-empty");
     if let Some(obj) = canonical.as_object_mut() {
         if let Some(tm) = threat_model {
             obj.entry("threat_model".to_string()).or_insert(tm);
+        }
+        if let Some(cvss) = merged_cvss {
+            obj.insert("cvss_v4".to_string(), cvss);
         }
         if !framings.is_empty() {
             obj.insert(
