@@ -32,17 +32,18 @@ pub struct CallUsage {
     pub estimated_micros: Option<u64>,
 }
 
-/// The run's model calls since `mark`, in order.
-pub fn calls_since(
+/// The run's model calls across all session lanes of a run, each after
+/// its starting `mark`.
+pub fn calls_since_lanes(
     log: &dyn SessionLog,
-    handle: &SessionHandle<OwnSession>,
-    mark: Option<u64>,
+    lanes: &[(SessionHandle<OwnSession>, Option<u64>)],
 ) -> Vec<CallUsage> {
-    let Ok(rows) = log.get_since(handle, mark.map_or(0, |m| m + 1)) else {
-        return Vec::new();
-    };
-    rows.into_iter()
-        .filter_map(|row| match row.event {
+    let mut out = Vec::new();
+    for (handle, mark) in lanes {
+        let Ok(rows) = log.get_since(handle, mark.map_or(0, |m| m + 1)) else {
+            continue;
+        };
+        out.extend(rows.into_iter().filter_map(|row| match row.event {
             SessionEvent::LlmResponse {
                 input_tokens,
                 cache_creation_input_tokens,
@@ -60,8 +61,9 @@ pub fn calls_since(
                 estimated_micros: estimated_cost_usd_micros,
             }),
             _ => None,
-        })
-        .collect()
+        }));
+    }
+    out
 }
 
 /// Whether a provider reports prompt-cache token counts, so their
@@ -198,61 +200,62 @@ pub struct EstimateLine {
     pub unpriced_calls: usize,
 }
 
-/// The run's plan calls since `mark` by step and model, in the order
-/// each pair first appears. A call's model is the one its request row
-/// names, or the one a child process reported for it.
-pub fn estimate_lines(
+/// The run's plan calls across every session lane of a run by step and
+/// model, in the order each pair first appears. A call's model is the
+/// one its request row names, or the one a child process reported for it.
+pub fn estimate_lines_from_lanes(
     log: &dyn SessionLog,
-    handle: &SessionHandle<OwnSession>,
-    mark: Option<u64>,
+    lanes: &[(SessionHandle<OwnSession>, Option<u64>)],
 ) -> Vec<EstimateLine> {
-    let Ok(rows) = log.get_since(handle, mark.map_or(0, |m| m + 1)) else {
-        return Vec::new();
-    };
     let mut asked: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut lines: Vec<EstimateLine> = Vec::new();
-    for row in rows {
-        match row.event {
-            SessionEvent::LlmRequest {
-                request_id, model, ..
-            } => {
-                asked.insert(request_id, model);
-            }
-            SessionEvent::LlmResponse {
-                request_id,
-                total_cost_usd_micros: None,
-                estimated_cost_usd_micros,
-                step,
-                reported,
-                ..
-            } => {
-                let model = match reported {
-                    Some(r) => r.model,
-                    None => asked.remove(&request_id).unwrap_or_default(),
-                };
-                let at = match lines
-                    .iter()
-                    .position(|l| l.step == step && l.model == model)
-                {
-                    Some(at) => at,
-                    None => {
-                        lines.push(EstimateLine {
-                            step,
-                            model,
-                            calls: 0,
-                            estimated_usd_micros: 0,
-                            unpriced_calls: 0,
-                        });
-                        lines.len() - 1
-                    }
-                };
-                lines[at].calls += 1;
-                match estimated_cost_usd_micros {
-                    Some(e) => lines[at].estimated_usd_micros += e,
-                    None => lines[at].unpriced_calls += 1,
+    for (handle, mark) in lanes {
+        let Ok(rows) = log.get_since(handle, mark.map_or(0, |m| m + 1)) else {
+            continue;
+        };
+        for row in rows {
+            match row.event {
+                SessionEvent::LlmRequest {
+                    request_id, model, ..
+                } => {
+                    asked.insert(request_id, model);
                 }
+                SessionEvent::LlmResponse {
+                    request_id,
+                    total_cost_usd_micros: None,
+                    estimated_cost_usd_micros,
+                    step,
+                    reported,
+                    ..
+                } => {
+                    let model = match reported {
+                        Some(r) => r.model,
+                        None => asked.remove(&request_id).unwrap_or_default(),
+                    };
+                    let at = match lines
+                        .iter()
+                        .position(|l| l.step == step && l.model == model)
+                    {
+                        Some(at) => at,
+                        None => {
+                            lines.push(EstimateLine {
+                                step,
+                                model,
+                                calls: 0,
+                                estimated_usd_micros: 0,
+                                unpriced_calls: 0,
+                            });
+                            lines.len() - 1
+                        }
+                    };
+                    lines[at].calls += 1;
+                    match estimated_cost_usd_micros {
+                        Some(e) => lines[at].estimated_usd_micros += e,
+                        None => lines[at].unpriced_calls += 1,
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     lines

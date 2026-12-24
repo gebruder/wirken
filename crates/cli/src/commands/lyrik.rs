@@ -335,6 +335,19 @@ async fn preprocess_for_lifetime(
     (generated, notes)
 }
 
+/// One per-conversation session lane belonging to a Lyrik run (a walk,
+/// a replay, or a fix agent turn). Recorded in [`LyrikRunVerifyMeta`]
+/// so `wirken sessions verify` can replay each lane independently.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LyrikLaneMeta {
+    pub name: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+}
+
 /// Metadata recorded for each `wirken lyrik run` under
 /// `<data_dir>/lyrik/runs/<sha256(agent_id)>.json` so `wirken sessions
 /// verify lyrik-<run-id>` can resolve the run's target workspace and
@@ -351,6 +364,82 @@ pub(crate) struct LyrikRunVerifyMeta {
     pub base_url: String,
     pub context_window: usize,
     pub staging_root_pub: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<LyrikLaneMeta>,
+}
+
+fn walk_session_id(agent_id: &str, walk: &str) -> String {
+    format!("{agent_id}/walk/{walk}")
+}
+
+fn replay_session_id(agent_id: &str, walk: &str, file: &str) -> String {
+    let stem = file.strip_suffix(".json").unwrap_or(file);
+    format!("{agent_id}/replay/{walk}-{stem}")
+}
+
+fn fix_session_id(agent_id: &str, asker: &str, seq: usize) -> String {
+    format!("{agent_id}/fix/{asker}-{seq}")
+}
+
+type LaneMarks = Vec<(String, Option<u64>)>;
+
+/// Every session lane belonging to a Lyrik run (the root lane plus each
+/// walk, replay, and fix lane), each paired with the `seq` mark at the
+/// moment this run started writing to it so re-using a `--run` id never
+/// counts rows from an earlier run.
+#[derive(Clone)]
+struct RunLanes {
+    inner: Arc<Mutex<LaneMarks>>,
+}
+
+impl RunLanes {
+    fn new(root_session_id: String, root_mark: Option<u64>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(vec![(root_session_id, root_mark)])),
+        }
+    }
+
+    fn register(&self, log: &dyn wirken_audit::SessionLog, session_id: String) -> Option<u64> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, mark)) = guard.iter().find(|(id, _)| id == &session_id) {
+            return *mark;
+        }
+        let handle = log.handle_for(wirken_audit::SessionId::new(session_id.clone()));
+        let mark = log.last_index(&handle).ok().flatten();
+        guard.push((session_id, mark));
+        mark
+    }
+
+    fn snapshot(&self) -> Vec<(String, Option<u64>)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn handles(
+        &self,
+        log: &dyn wirken_audit::SessionLog,
+    ) -> Vec<(
+        wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        Option<u64>,
+    )> {
+        self.snapshot()
+            .into_iter()
+            .map(|(sid, mark)| (log.handle_for(wirken_audit::SessionId::new(sid)), mark))
+            .collect()
+    }
+
+    fn all_events(
+        &self,
+        log: &dyn wirken_audit::SessionLog,
+    ) -> Result<Vec<wirken_audit::SessionEvent>> {
+        let mut out = Vec::new();
+        for (handle, mark) in self.handles(log) {
+            let rows = log
+                .get_since(&handle, mark.map_or(0, |m| m + 1))
+                .context("read the run's chain rows")?;
+            out.extend(rows.into_iter().map(|r| r.event));
+        }
+        Ok(out)
+    }
 }
 
 pub(crate) fn run_verify_metadata_path(data_dir: &Path, agent_id: &str) -> PathBuf {
@@ -1375,7 +1464,7 @@ fn with_cost_lines(summary: &str, lines: &[(String, String)]) -> String {
 fn start_cost_watch(
     log: Arc<dyn wirken_audit::SessionLog>,
     agent_id: String,
-    mark: Option<u64>,
+    lanes: RunLanes,
     provider: String,
     model: String,
     bounds: super::lyrik_cost::Bounds,
@@ -1386,7 +1475,6 @@ fn start_cost_watch(
 ) -> tokio::task::JoinHandle<()> {
     use std::sync::atomic::Ordering;
     tokio::spawn(async move {
-        let handle = log.handle_for(wirken_audit::SessionId::new(agent_id.clone()));
         let mut ticks = 0u32;
         while !done.load(Ordering::Acquire) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1394,7 +1482,8 @@ fn start_cost_watch(
             if !ticks.is_multiple_of(8) {
                 continue;
             }
-            let calls = super::lyrik_cost::calls_since(&*log, &handle, mark);
+            let handles = lanes.handles(&*log);
+            let calls = super::lyrik_cost::calls_since_lanes(&*log, &handles);
             {
                 let mut held = warning.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_none()
@@ -1692,19 +1781,25 @@ fn with_inference(
     Ok(out)
 }
 
-/// The commands the run ran through `exec`, from its chain rows after
-/// `mark`.
-fn executed_commands(
+/// [`with_inference`] across every session lane of a run.
+fn with_inference_lanes(
+    extras: &Extras,
     log: &dyn wirken_audit::SessionLog,
-    handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
-    mark: Option<u64>,
+    lanes: &RunLanes,
+) -> Result<Extras> {
+    let mut out = extras.clone();
+    out.insert("inference".into(), inference_from_lanes(log, lanes)?);
+    Ok(out)
+}
+
+/// The commands the run ran through `exec`, across all session lanes
+/// of the run.
+fn executed_commands_from_lanes(
+    log: &dyn wirken_audit::SessionLog,
+    lanes: &RunLanes,
 ) -> Result<lyrik_steps::ExecutedCommands> {
-    let rows = log
-        .get_since(handle, mark.map_or(0, |m| m + 1))
-        .context("read the run's chain rows")?;
-    Ok(lyrik_steps::ExecutedCommands::from_rows(
-        rows.into_iter().map(|row| row.event),
-    ))
+    let events = lanes.all_events(log)?;
+    Ok(lyrik_steps::ExecutedCommands::from_rows(events))
 }
 
 /// Where the run's code went, from its chain rows: the provider and
@@ -1719,13 +1814,26 @@ fn inference_from_chain(
     let rows = log
         .get_since(handle, mark.map_or(0, |m| m + 1))
         .context("read the run's chain rows")?;
+    Ok(inference_from_events(rows.into_iter().map(|r| r.event)))
+}
+
+fn inference_from_lanes(
+    log: &dyn wirken_audit::SessionLog,
+    lanes: &RunLanes,
+) -> Result<serde_json::Value> {
+    Ok(inference_from_events(lanes.all_events(log)?))
+}
+
+fn inference_from_events(
+    events: impl IntoIterator<Item = wirken_audit::SessionEvent>,
+) -> serde_json::Value {
     let mut providers = std::collections::BTreeSet::new();
     let mut models = std::collections::BTreeSet::new();
     let mut seen_requests = std::collections::HashSet::new();
     let mut calls = 0u64;
     let mut bytes = Some(0u64);
-    for row in rows {
-        match row.event {
+    for event in events {
+        match event {
             wirken_audit::SessionEvent::LlmRequest {
                 request_id,
                 provider,
@@ -1759,12 +1867,12 @@ fn inference_from_chain(
         1 => serde_json::json!(set.into_iter().next()),
         _ => serde_json::json!(set),
     };
-    Ok(serde_json::json!({
+    serde_json::json!({
         "provider": one_or_all(providers),
         "model": one_or_all(models),
         "calls": calls,
         "request_bytes": bytes,
-    }))
+    })
 }
 
 /// Add `extras` to a findings.json body.
@@ -1978,6 +2086,7 @@ async fn dispatch_via_agent_runtime(
     let chain_mark = session_log
         .last_index(&run_handle)
         .context("read the run chain's last row")?;
+    let run_lanes = RunLanes::new(agent_id.clone(), chain_mark);
     // What approves a walk's commands without asking: the sign-off
     // the operator just gave, as the chain has it. A `--bench` run
     // was not signed off, whatever an earlier run of its id was.
@@ -1997,7 +2106,7 @@ async fn dispatch_via_agent_runtime(
     let cost_watch = start_cost_watch(
         session_log.clone(),
         agent_id.clone(),
-        chain_mark,
+        run_lanes.clone(),
         pin.provider.clone(),
         pin.model.clone(),
         run_bounds,
@@ -2479,27 +2588,43 @@ async fn dispatch_via_agent_runtime(
     // run: tools, read paths across the target, writes under `.lyrik`.
     let run_skills = lyrik_run_skills(&lyrik_staged_dir, walks_staged_dir.as_deref())?;
     let skills_attached: Vec<String> = run_skills.iter().map(|s| s.name.clone()).collect();
-    write_run_verify_metadata(
-        &cfg.data_dir,
-        &LyrikRunVerifyMeta {
-            agent_id: agent_id.clone(),
-            run_id: run_id.to_string(),
-            target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
-            lyrik_staged_dir: std::fs::canonicalize(&lyrik_staged_dir)
-                .unwrap_or_else(|_| lyrik_staged_dir.clone()),
-            walks_staged_dir: walks_staged_dir
-                .as_ref()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
-            provider: pin.provider.clone(),
-            model: pin.model.clone(),
-            base_url: pin.base_url.clone(),
-            context_window: llm_config.context_window,
-            staging_root_pub: wirken_gateway::skill_registry::hex_encode_public(
-                wirken_gateway::skill_registry::staging_root_public().as_bytes(),
-            ),
-        },
-    )
-    .context("write Lyrik run verification metadata")?;
+    let initial_lanes: Vec<LyrikLaneMeta> = walks_cfg
+        .as_ref()
+        .map(|wc| {
+            wc.walks
+                .iter()
+                .map(|w| {
+                    let wcfg = walk_configs.get(w);
+                    LyrikLaneMeta {
+                        name: w.clone(),
+                        session_id: walk_session_id(&agent_id, w),
+                        model: wcfg.map(|c| c.model.clone()),
+                        context_window: wcfg.map(|c| c.context_window),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut run_verify_meta = LyrikRunVerifyMeta {
+        agent_id: agent_id.clone(),
+        run_id: run_id.to_string(),
+        target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+        lyrik_staged_dir: std::fs::canonicalize(&lyrik_staged_dir)
+            .unwrap_or_else(|_| lyrik_staged_dir.clone()),
+        walks_staged_dir: walks_staged_dir
+            .as_ref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+        provider: pin.provider.clone(),
+        model: pin.model.clone(),
+        base_url: pin.base_url.clone(),
+        context_window: llm_config.context_window,
+        staging_root_pub: wirken_gateway::skill_registry::hex_encode_public(
+            wirken_gateway::skill_registry::staging_root_public().as_bytes(),
+        ),
+        lanes: initial_lanes,
+    };
+    write_run_verify_metadata(&cfg.data_dir, &run_verify_meta)
+        .context("write Lyrik run verification metadata")?;
     agent.set_leak_matcher(leak_matcher.clone());
     // A run of the pqc class reads no key or secret file in the target,
     // in any of its agents.
@@ -2632,6 +2757,7 @@ async fn dispatch_via_agent_runtime(
                 api_key_credential.clone(),
                 plan_source.clone(),
                 session_log.clone(),
+                run_lanes.clone(),
                 sandbox_config(&cfg.data_dir)?,
                 perms_arc.clone(),
                 leak_matcher.clone(),
@@ -2690,6 +2816,7 @@ async fn dispatch_via_agent_runtime(
                     api_key_credential.clone(),
                     plan_source.clone(),
                     session_log.clone(),
+                    run_lanes.clone(),
                     sandbox_config(&cfg.data_dir)?,
                     perms_arc.clone(),
                     leak_matcher.clone(),
@@ -2702,7 +2829,7 @@ async fn dispatch_via_agent_runtime(
                     exec_available,
                     terminal.clone(),
                     signoff.clone(),
-                    chain_mark,
+                    &mut run_verify_meta.lanes,
                     audit,
                 )
                 .await?;
@@ -2955,7 +3082,7 @@ async fn dispatch_via_agent_runtime(
     // Per-walk summary: what each walk staged, how often it was cut
     // off at the output token limit, what the ledger refused, and
     // whether its step records were written and valid.
-    let chain_execs = executed_commands(&*session_log, &run_handle, chain_mark)?;
+    let chain_execs = executed_commands_from_lanes(&*session_log, &run_lanes)?;
     let scanned_rev = extras.get("target_sha").and_then(serde_json::Value::as_str);
     let walk_summary: Vec<serde_json::Value> = walk_outcomes
         .iter()
@@ -3211,7 +3338,7 @@ async fn dispatch_via_agent_runtime(
         dedup_active,
         &seed_locations,
         target,
-        &with_inference(extras, &*session_log, &run_handle, chain_mark)?,
+        &with_inference_lanes(extras, &*session_log, &run_lanes)?,
         &skipped,
         scanner_ran.then_some(scanner_counts),
         brocard_mode,
@@ -3257,6 +3384,7 @@ async fn dispatch_via_agent_runtime(
             api_key_credential.clone(),
             plan_source.clone(),
             session_log.clone(),
+            run_lanes.clone(),
             sandbox_config(&cfg.data_dir)?,
             perms_arc.clone(),
             leak_matcher.clone(),
@@ -3283,6 +3411,7 @@ async fn dispatch_via_agent_runtime(
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.fix_variant_cap(),
             super::lyrik_walks::load_operator_settings(&cfg.data_dir)?.build_space_floor_gb(),
             terminal.clone(),
+            &mut run_verify_meta.lanes,
             audit,
         )
         .await?;
@@ -3304,16 +3433,17 @@ async fn dispatch_via_agent_runtime(
         )?;
     }
     // The run's model work is over: stop the cost watch, take the
-    // final figures, and record them.
+    // final figures across all lanes, and record them.
     cost_watch_done.store(true, std::sync::atomic::Ordering::Release);
     let _ = cost_watch.await;
-    let calls = super::lyrik_cost::calls_since(&*session_log, &run_handle, chain_mark);
+    let lane_handles = run_lanes.handles(&*session_log);
+    let calls = super::lyrik_cost::calls_since_lanes(&*session_log, &lane_handles);
     let spend = super::lyrik_cost::spend(&calls);
     // A plan run's cost is an estimate at API rates. By step and model
     // from the chain, and, on the child route, each walk's corrected
     // figure from the child's own final counts.
     let estimate_lines = if pin.on_plan() {
-        super::lyrik_cost::estimate_lines(&*session_log, &run_handle, chain_mark)
+        super::lyrik_cost::estimate_lines_from_lanes(&*session_log, &lane_handles)
     } else {
         Vec::new()
     };
@@ -3442,25 +3572,50 @@ async fn dispatch_via_agent_runtime(
     // operator to inspect.
     let _ = std::fs::remove_dir(&staging);
 
-    // Cap the run with a SessionEnd ChainHead so the signed chain
-    // ends on a signature, not an unsigned tail. Loud non-fatal:
-    // failure here records an audit row and the verifier surfaces
-    // the abnormal close under --require-signed.
+    // Persist the final list of lanes that actually recorded events so
+    // `sessions verify` checks every walk, replay, and fix lane of this
+    // run (and skips walks that never started before a ceiling hit).
+    run_verify_meta.lanes.retain(|lane| {
+        let h = session_log.handle_for(wirken_audit::SessionId::new(lane.session_id.clone()));
+        session_log.last_index(&h).ok().flatten().is_some()
+    });
+    let _ = write_run_verify_metadata(&cfg.data_dir, &run_verify_meta);
+
+    // Cap every active lane of the run with a SessionEnd ChainHead so
+    // each signed chain ends on a signature, not an unsigned tail. Loud
+    // non-fatal: failure here records an audit row and the verifier
+    // surfaces the abnormal close under --require-signed.
     if chain.signed {
-        let handle = session_log.handle_for(wirken_audit::SessionId::new(agent_id.clone()));
+        let lane_ids: Vec<String> = run_lanes
+            .snapshot()
+            .into_iter()
+            .map(|(sid, _)| sid)
+            .collect();
         let session_log_close = session_log_concrete.clone();
-        let close_result = tokio::task::spawn_blocking(move || {
-            session_log_close.emit_chain_head(&handle, wirken_audit::ChainHeadReason::SessionEnd)
-        })
-        .await;
+        let close_result =
+            tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+                use wirken_audit::SessionLog as _;
+                for sid in lane_ids {
+                    let handle = session_log_close.handle_for(wirken_audit::SessionId::new(sid));
+                    if session_log_close
+                        .last_index(&handle)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        session_log_close
+                            .emit_chain_head(&handle, wirken_audit::ChainHeadReason::SessionEnd)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
         match close_result {
-            Ok(Ok(_)) => {}
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "lyrik shutdown could not emit SessionEnd ChainHead");
-                audit.emit(
-                    "lyrik.session_end.failed",
-                    serde_json::json!({"error": e.to_string()}),
-                )?;
+                audit.emit("lyrik.session_end.failed", serde_json::json!({"error": e}))?;
             }
             Err(e) => {
                 tracing::error!(error = %e, "SessionEnd emission task panicked");
@@ -4046,6 +4201,9 @@ struct FixAgentCtx {
     api_key_credential: Option<String>,
     plan_source: PlanSource,
     session_log: Arc<dyn wirken_audit::SessionLog>,
+    run_lanes: RunLanes,
+    fix_lane_seq: Arc<std::sync::atomic::AtomicUsize>,
+    recorded_lanes: Arc<Mutex<Vec<LyrikLaneMeta>>>,
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
@@ -4077,10 +4235,15 @@ struct FixTurn {
     error: Option<String>,
 }
 
-/// An agent of the fix step, built like a walk's, asking as `asker`.
-fn fix_agent(ctx: &FixAgentCtx, asker: &str) -> std::result::Result<Agent, String> {
+/// An agent of the fix step, built like a walk's, asking as `asker` and
+/// writing its conversation on `session_id`.
+fn fix_agent(
+    ctx: &FixAgentCtx,
+    asker: &str,
+    session_id: String,
+) -> std::result::Result<Agent, String> {
     let mut agent = Agent::new_with_sandbox(
-        ctx.agent_id.clone(),
+        session_id,
         ctx.target.clone(),
         ctx.llm_config.clone(),
         ctx.api_key.clone(),
@@ -4111,7 +4274,7 @@ fn fix_agent(ctx: &FixAgentCtx, asker: &str) -> std::result::Result<Agent, Strin
     Ok(agent)
 }
 
-/// One fresh agent, one prompt.
+/// One fresh agent, one prompt, on its own session lane.
 async fn fix_agent_turn(ctx: &FixAgentCtx, asker: &str, prompt: String) -> FixTurn {
     let mut turn = FixTurn {
         denials: Vec::new(),
@@ -4120,7 +4283,22 @@ async fn fix_agent_turn(ctx: &FixAgentCtx, asker: &str, prompt: String) -> FixTu
         exhausted: false,
         error: None,
     };
-    let mut agent = match fix_agent(ctx, asker) {
+    let seq = ctx
+        .fix_lane_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let lane_sid = fix_session_id(&ctx.agent_id, asker, seq);
+    ctx.run_lanes.register(&*ctx.session_log, lane_sid.clone());
+    ctx.recorded_lanes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(LyrikLaneMeta {
+            name: format!("fix:{asker}-{seq}"),
+            session_id: lane_sid.clone(),
+            model: Some(ctx.llm_config.model.clone()),
+            context_window: Some(ctx.llm_config.context_window),
+        });
+    let mut agent = match fix_agent(ctx, asker, lane_sid) {
         Ok(a) => a,
         Err(e) => {
             turn.error = Some(e);
@@ -4152,19 +4330,19 @@ const FIX_RUNNER: &str = "fix-runner";
 
 /// The fix step's own commands, run with no model: through the same
 /// `exec` tool, sandbox and approval prompt as an agent's, and onto
-/// the same session log the arms read.
+/// the run's session log.
 struct FixRunner {
     agent: Agent,
     session_log: Arc<dyn wirken_audit::SessionLog>,
-    agent_id: String,
+    run_lanes: RunLanes,
 }
 
 impl FixRunner {
     fn new(ctx: &FixAgentCtx) -> std::result::Result<Self, String> {
         Ok(Self {
-            agent: fix_agent(ctx, FIX_RUNNER)?,
+            agent: fix_agent(ctx, FIX_RUNNER, ctx.agent_id.clone())?,
             session_log: ctx.session_log.clone(),
-            agent_id: ctx.agent_id.clone(),
+            run_lanes: ctx.run_lanes.clone(),
         })
     }
 
@@ -4180,14 +4358,11 @@ impl FixRunner {
             .ok()
     }
 
-    /// Every `exec` result on the run's session log so far.
+    /// Every `exec` result across the run's session lanes so far.
     fn observed(&self) -> Vec<lyrik_fix_arms::Observed> {
-        let handle = self
-            .session_log
-            .handle_for(wirken_audit::SessionId::new(self.agent_id.clone()));
-        self.session_log
-            .get_since(&handle, 0)
-            .map(|events| lyrik_fix_arms::observed_execs(events.iter().map(|e| &e.event)))
+        self.run_lanes
+            .all_events(&*self.session_log)
+            .map(|events| lyrik_fix_arms::observed_execs(events.iter()))
             .unwrap_or_default()
     }
 
@@ -4440,6 +4615,7 @@ async fn dispatch_fixes(
     api_key_credential: Option<String>,
     plan_source: PlanSource,
     session_log: Arc<dyn wirken_audit::SessionLog>,
+    run_lanes: RunLanes,
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
@@ -4458,6 +4634,7 @@ async fn dispatch_fixes(
     terminal: Option<
         Arc<super::stdin_approval::OneAtATime<super::stdin_approval::StdinApprovalGate>>,
     >,
+    recorded_lanes_out: &mut Vec<LyrikLaneMeta>,
     audit: &mut AuditLogger,
 ) -> Result<()> {
     if !findings_path.is_file() {
@@ -4552,6 +4729,7 @@ async fn dispatch_fixes(
             lyrik_fix::FIX_EXEC_COMMANDS.join(", ")
         }
     );
+    let recorded_lanes = Arc::new(Mutex::new(Vec::new()));
     let ctx = FixAgentCtx {
         agent_id: agent_id.clone(),
         target: target.clone(),
@@ -4560,6 +4738,9 @@ async fn dispatch_fixes(
         api_key_credential,
         plan_source,
         session_log: session_log.clone(),
+        run_lanes: run_lanes.clone(),
+        fix_lane_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        recorded_lanes: recorded_lanes.clone(),
         sandbox: sandbox.clone(),
         permissions,
         leak_matcher,
@@ -5370,12 +5551,12 @@ async fn dispatch_fixes(
             }),
         )?;
     }
-    // What ran is what the session log holds, not what an agent wrote.
-    let handle = session_log.handle_for(wirken_audit::SessionId::new(agent_id));
-    let events = session_log
-        .get_since(&handle, 0)
+    // What ran is what the session log holds across all run lanes, not
+    // what an agent wrote.
+    let events = run_lanes
+        .all_events(&*session_log)
         .context("read the run's session log for the fix step's commands")?;
-    let observed = lyrik_fix_arms::observed_execs(events.iter().map(|e| &e.event));
+    let observed = lyrik_fix_arms::observed_execs(events.iter());
     let mut outcomes = Vec::with_capacity(finished.len());
     let mut judged: Vec<(lyrik_fix::Confirmed, String, String)> =
         Vec::with_capacity(finished.len());
@@ -5567,10 +5748,10 @@ async fn dispatch_fixes(
             }),
         )?;
         // What ran, and the tree, as they are after the combined runs.
-        let events = session_log
-            .get_since(&handle, 0)
+        let events = run_lanes
+            .all_events(&*session_log)
             .context("read the run's session log for the combined record's commands")?;
-        let observed_now = lyrik_fix_arms::observed_execs(events.iter().map(|e| &e.event));
+        let observed_now = lyrik_fix_arms::observed_execs(events.iter());
         let tree_now =
             lyrik_fix::TreeRecord::of(&inputs.tree, &super::lyrik_git::tree_fingerprint(&target));
         lyrik_fix::save_observed(&run_dir.join(&rel_dir), &layout, &observed_now)?;
@@ -5626,6 +5807,12 @@ async fn dispatch_fixes(
         "lyrik.fix.summary",
         serde_json::json!({ "summary": summary, "rejections_logged": rejected }),
     )?;
+    recorded_lanes_out.extend(
+        recorded_lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..),
+    );
     Ok(())
 }
 
@@ -5799,6 +5986,7 @@ async fn dispatch_replays(
     api_key_credential: Option<String>,
     plan_source: PlanSource,
     session_log: Arc<dyn wirken_audit::SessionLog>,
+    run_lanes: RunLanes,
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
@@ -5813,8 +6001,7 @@ async fn dispatch_replays(
     // The action key of the operator's sign-off of this run, off its
     // chain. `None` for a `--bench` run, which has none.
     signoff: Option<String>,
-    // Where this run's rows begin on its chain.
-    chain_mark: Option<u64>,
+    recorded_lanes: &mut Vec<LyrikLaneMeta>,
     audit: &mut AuditLogger,
 ) -> Result<usize> {
     // Every record first, so the skill is staged only when one exists
@@ -5867,6 +6054,14 @@ async fn dispatch_replays(
         )?;
         let sem_handle = sem.clone();
         let agent_id_t = agent_id.clone();
+        let replay_sid = replay_session_id(&agent_id, &walk, &file);
+        run_lanes.register(&*session_log, replay_sid.clone());
+        recorded_lanes.push(LyrikLaneMeta {
+            name: format!("replay:{walk}/{file}"),
+            session_id: replay_sid.clone(),
+            model: Some(llm_config.model.clone()),
+            context_window: Some(llm_config.context_window),
+        });
         let target_t = target.clone();
         let run_id_t = run_id.clone();
         let llm_config_t = llm_config.clone();
@@ -5919,7 +6114,7 @@ async fn dispatch_replays(
         let h = tokio::spawn(async move {
             let _permit = sem_handle.acquire_owned().await.expect("semaphore closed");
             let mut agent = match Agent::new_with_sandbox(
-                agent_id_t.clone(),
+                replay_sid,
                 target_t,
                 llm_config_t,
                 api_key_t,
@@ -5980,11 +6175,7 @@ async fn dispatch_replays(
         // the result of its own `exec` of the record's command. The
         // record it wrote says what it thought it saw, and is carried
         // as that.
-        let executed = executed_commands(
-            &*session_log,
-            &session_log.handle_for(wirken_audit::SessionId::new(agent_id.clone())),
-            chain_mark,
-        )?;
+        let executed = executed_commands_from_lanes(&*session_log, &run_lanes)?;
         let came_to = lyrik_replay::replay_status(
             &executed,
             &command,
@@ -6681,6 +6872,7 @@ async fn dispatch_walks_concurrent(
     api_key_credential: Option<String>,
     plan_source: PlanSource,
     session_log: Arc<dyn wirken_audit::SessionLog>,
+    run_lanes: RunLanes,
     sandbox: wirken_agent::sandbox::SandboxConfig,
     permissions: Arc<Mutex<PermissionStore>>,
     leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
@@ -6786,6 +6978,8 @@ async fn dispatch_walks_concurrent(
 
         let sem_handle = sem.clone();
         let agent_id_t = agent_id.clone();
+        let walk_sid = walk_session_id(&agent_id, &name);
+        let walk_mark = run_lanes.register(&*session_log, walk_sid.clone());
         let target_t = target.clone();
         let run_id_t = run_id.clone();
         let api_key_t = api_key.clone();
@@ -6841,20 +7035,20 @@ async fn dispatch_walks_concurrent(
             // failed walk does not starve later walks of capacity.
             let _permit = sem_handle.acquire_owned().await.expect("semaphore closed");
 
-            // The walk's reads of the scoped files, read off the run's
-            // chain, which every walk of the run shares.
+            // The walk's reads of the scoped files, read off its own
+            // session lane starting after any prior run's rows.
             let chain_coverage = Arc::new(std::sync::Mutex::new(ChainCoverage {
-                handle: session_log_t.handle_for(wirken_audit::SessionId::new(agent_id_t.clone())),
+                handle: session_log_t.handle_for(wirken_audit::SessionId::new(walk_sid.clone())),
                 log: session_log_t.clone(),
                 walk: walk_name.clone(),
                 target: target_t.clone(),
                 files: scoped_files_t,
-                next_seq: 0,
+                next_seq: walk_mark.map_or(0, |m| m + 1),
                 pending: Default::default(),
                 coverage: Default::default(),
             }));
             let mut local_agent = match Agent::new_with_sandbox(
-                agent_id_t.clone(),
+                walk_sid,
                 target_t.clone(),
                 llm_config_t,
                 api_key_t,
