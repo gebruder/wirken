@@ -41,6 +41,7 @@ url = "2"
 # record cites is compared with the one that ran word for word and not
 # quote for quote. Already in the lockfile as a transitive dependency.
 shlex = "2.0"
+cvss = { workspace = true }
 reqwest = { workspace = true }
 clap = { workspace = true }
 dialoguer = { workspace = true }

@@ -27,6 +27,7 @@ pub mod lyrik_cexec;
 pub mod lyrik_citation;
 pub mod lyrik_cost;
 pub mod lyrik_coverage;
+pub mod lyrik_cvss;
 pub mod lyrik_disk;
 pub mod lyrik_fix;
 pub mod lyrik_fix_arms;
