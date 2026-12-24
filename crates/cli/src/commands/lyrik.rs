@@ -1652,8 +1652,8 @@ async fn dispatch_via_agent_runtime(
     super::learn_key_files(&leak_matcher, &cfg.data_dir);
 
     // Slot name the credential was resolved from. Stamped on every
-    // `LlmRequest` / `LlmResponse` for SIEM correlation. `None` for
-    // ollama (no vault lookup).
+    // `LlmRequest` / `LlmResponse` for SIEM correlation. `None` when
+    // the provider needs no key and none was stored for it.
     let mut api_key_credential: Option<String> = None;
     // A run on a plan sign-in has no API key and asks for none: its
     // calls take their bearer from the sign-in's entry, one source for
@@ -1687,7 +1687,7 @@ async fn dispatch_via_agent_runtime(
     };
     let api_key = if pin.on_plan() {
         None
-    } else if pin.provider != "ollama" {
+    } else if llm_config.needs_api_key() {
         let pp = super::cached_vault_passphrase()?;
         let keychain = probe_keychain(&cfg.data_dir, move || pp);
         let store = CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
@@ -1707,6 +1707,28 @@ async fn dispatch_via_agent_runtime(
                  or change the pin in the run's config.json"
             ),
         }
+    } else if pin.provider != "ollama" && cfg.vault_db_path().exists() {
+        // Optional key for providers that do not require one (such as a
+        // keyed `custom` OpenAI-compatible gateway) without prompting or
+        // failing when absent.
+        let keychain = probe_keychain(&cfg.data_dir, || {
+            super::vault_passphrase_source().unwrap_or_default()
+        });
+        let cred_name = format!("{}-api-key", pin.provider);
+        CredentialStore::open(&cfg.vault_db_path(), keychain.as_ref())
+            .ok()
+            .and_then(|store| {
+                store
+                    .retrieve_for(
+                        &cred_name,
+                        &super::destinations::provider(&pin.provider, &pin.base_url),
+                    )
+                    .ok()
+            })
+            .map(|(secret, _)| {
+                api_key_credential = Some(cred_name);
+                secret.expose().to_string()
+            })
     } else {
         None
     };
