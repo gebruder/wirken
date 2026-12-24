@@ -21,6 +21,9 @@ tagged.
 
 ### Changed
 
+- Container sandbox modes (`exec_only`, `gvisor`, `kata`) now mask `.env`
+  and `.env.*` in the workspace by default on every `exec`, unless overridden
+  with `masked_file_names` in `sandbox.json` (for example `[]` to disable).
 - Lyrik's lifetime review sends each site still without a verdict after its
   batch rounds alone, one a turn, and records an `undecided` answer as
   unreviewed with the walk's reason.
