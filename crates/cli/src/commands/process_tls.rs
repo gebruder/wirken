@@ -97,9 +97,9 @@ mod tests {
     }
 
     /// An adapter process: the default offers classical groups only,
-    /// X25519 first whatever order this rustls gives ring's own list,
-    /// and a client on it negotiates X25519 with a peer that has the
-    /// hybrid.
+    /// X25519 first whatever order this rustls gives ring's own list.
+    /// Since rustls 0.23.49 ranks secp384r1 ahead of X25519 and
+    /// secp256r1 on the server side, the hybrid peer picks secp384r1.
     #[tokio::test]
     async fn an_adapter_process_offers_classical_only() {
         let adapter = default_provider(true);
@@ -127,7 +127,7 @@ mod tests {
             .unwrap();
         let response = client.get(server.url("/")).send().await.unwrap();
         assert_eq!(response.status(), 200);
-        assert_eq!(server.only().group, Some(NamedGroup::X25519));
+        assert_eq!(server.only().group, Some(NamedGroup::secp384r1));
     }
 
     /// Live: on the process default, the Tinfoil SDK attests its

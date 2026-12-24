@@ -3243,9 +3243,11 @@ mod tests {
             NamedGroup::secp256r1,
             NamedGroup::secp384r1,
         ];
+        // Since rustls 0.23.49 ranks secp384r1 ahead of X25519 and
+        // secp256r1 on the server side, the listener picks secp384r1.
         assert_eq!(
             group_through_the_listener(limited_to(&model, &classical)).await,
-            Some(NamedGroup::X25519)
+            Some(NamedGroup::secp384r1)
         );
         for group in classical {
             assert_eq!(
