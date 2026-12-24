@@ -2805,6 +2805,11 @@ async fn dispatch_via_agent_runtime(
     }
     // Per walk: what it staged, how often it was cut off, and what the
     // ledger refused.
+    // Per-walk summary: what each walk staged, how often it was cut
+    // off at the output token limit, what the ledger refused, and
+    // whether its step records were written and valid.
+    let chain_execs = executed_commands(&*session_log, &run_handle, chain_mark)?;
+    let scanned_rev = extras.get("target_sha").and_then(serde_json::Value::as_str);
     let walk_summary: Vec<serde_json::Value> = walk_outcomes
         .iter()
         .flatten()
@@ -2819,6 +2824,15 @@ async fn dispatch_via_agent_runtime(
                     .filter(|d| d.walk == o.walk_name && d.decision == decision)
                     .count()
             };
+            let step_status = lyrik_steps::check_walk_steps(
+                &staging.join(&o.walk_name).join("steps"),
+                Some(&o.walk_name),
+                scanned_rev,
+                Some(&chain_execs),
+                target,
+            )
+            .map(|c| c.status)
+            .unwrap_or_else(|_| lyrik_steps::WalkStepStatus::from_check(0, Vec::new(), 0));
             let mut entry = serde_json::json!({
                 "walk": o.walk_name,
                 "findings_staged": o.findings_staged,
@@ -2831,6 +2845,7 @@ async fn dispatch_via_agent_runtime(
                 "refused_at_registration": claims("refused"),
                 "refused_at_aggregation": at_aggregation,
                 "completed": matches!(o.status, WalkStatus::TurnEnded),
+                "step_records": step_status,
             });
             if let Some(cost) = &o.child_cost {
                 entry["estimated_cost"] = child_cost_record(cost);
@@ -3006,7 +3021,8 @@ async fn dispatch_via_agent_runtime(
     if let Some(wc) = walks_cfg.as_ref() {
         for w in &wc.walks {
             let p = staging.join(w).join("findings");
-            if p.is_dir() {
+            let steps = staging.join(w).join("steps");
+            if p.is_dir() || steps.is_dir() {
                 finding_sources.push((Some(w.clone()), p));
             }
         }
@@ -3052,7 +3068,7 @@ async fn dispatch_via_agent_runtime(
         &skipped,
         scanner_ran.then_some(scanner_counts),
         brocard_mode,
-        Some(&executed_commands(&*session_log, &run_handle, chain_mark)?),
+        Some(&chain_execs),
         audit,
     )
     .context("aggregate findings");
@@ -6036,6 +6052,44 @@ fn walk_summary_lines(summary: &[serde_json::Value]) -> Vec<String> {
                     n("refused_at_aggregation")
                 ));
             }
+            if let Some(sr) = w.get("step_records").and_then(serde_json::Value::as_object)
+                && let Some(status) = sr.get("status").and_then(serde_json::Value::as_str)
+            {
+                let accepted = sr
+                    .get("accepted")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let refused = sr
+                    .get("refused")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let unbacked = sr
+                    .get("checks_not_executed")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                match status {
+                    "complete" => line.push_str(&format!(
+                        ", step records: complete ({accepted} accepted)"
+                    )),
+                    "missing" => line.push_str(", step records: missing (none written)"),
+                    "invalid" => line.push_str(&format!(
+                        ", step records: invalid (0 accepted, {refused} refused)"
+                    )),
+                    _ => {
+                        let mut parts = vec![format!("{accepted} accepted")];
+                        if refused > 0 {
+                            parts.push(format!("{refused} refused"));
+                        }
+                        if unbacked > 0 {
+                            parts.push(format!("{unbacked} unexecuted check(s)"));
+                        }
+                        line.push_str(&format!(
+                            ", step records: {status} ({})",
+                            parts.join(", ")
+                        ));
+                    }
+                }
+            }
             if let Some(rounds) = w.get("incomplete_at_tool_rounds").and_then(serde_json::Value::as_u64) {
                 line.push_str(&format!(
                     ", incomplete: stopped at the limit of {rounds} tool rounds, staged findings kept"
@@ -6930,6 +6984,8 @@ fn aggregate_findings_multi(
     let mut consumed: Vec<PathBuf> = Vec::new();
     let mut rejected: Vec<lyrik_brocards::Rejection> = Vec::new();
     let mut step_records: Vec<lyrik_steps::AcceptedStep> = Vec::new();
+    let mut walk_step_status: std::collections::BTreeMap<String, lyrik_steps::WalkStepStatus> =
+        std::collections::BTreeMap::new();
     let mut reproductions: Vec<lyrik_replay::Reproduction> = Vec::new();
     // The revision the run scanned, for checking step records. Absent
     // when the target's git state could not be read.
@@ -6994,6 +7050,60 @@ fn aggregate_findings_multi(
         let counts = walks
             .entry(walk_name.as_deref().unwrap_or(SINGLE_CALL_KEY).to_string())
             .or_default();
+        let is_walk = walk_name
+            .as_deref()
+            .is_some_and(|w| w != AGENT_CONFIG_SOURCE);
+        // Step records sit beside the findings. Validate them even if
+        // the walk staged no findings, and track per-walk status so
+        // missing or invalid records are stamped onto the walk's
+        // findings and recorded in the run summary.
+        let mut current_walk_step_status: Option<lyrik_steps::WalkStepStatus> = None;
+        if let Some(steps_dir) = source.parent().map(|d| d.join("steps")) {
+            let check = lyrik_steps::check_walk_steps(
+                &steps_dir,
+                walk_name.as_deref(),
+                scanned_revision.as_deref(),
+                executed,
+                workspace,
+            )?;
+            for r in &check.refused {
+                audit.emit(
+                    "lyrik.step.refused",
+                    serde_json::json!({ "walk": walk_name, "file": r.file, "reason": r.reason }),
+                )?;
+            }
+            if check.checks_not_executed > 0 {
+                counts.checks_not_executed += check.checks_not_executed;
+                for s in check
+                    .accepted
+                    .iter()
+                    .filter(|s| s.check_status == Some("not_executed"))
+                {
+                    audit.emit(
+                        "lyrik.step.check_not_executed",
+                        serde_json::json!({
+                            "walk": walk_name,
+                            "file": s.file,
+                            "check": s.record.check,
+                        }),
+                    )?;
+                }
+            }
+            if is_walk && check.status.status == "missing" {
+                audit.emit(
+                    "lyrik.step.missing",
+                    serde_json::json!({ "walk": walk_name }),
+                )?;
+            }
+            if let Some(w) = walk_name.as_deref().filter(|_| is_walk) {
+                walk_step_status.insert(w.to_string(), check.status.clone());
+                current_walk_step_status = Some(check.status);
+            }
+            step_records.extend(check.accepted);
+            if steps_dir.is_dir() {
+                consumed.push(steps_dir);
+            }
+        }
         if !source.is_dir() {
             continue;
         }
@@ -7018,43 +7128,6 @@ fn aggregate_findings_multi(
             walk_side = accepted;
             if rej_dir.is_dir() {
                 consumed.push(rej_dir);
-            }
-        }
-        // Step records sit beside the findings too. Accepted ones are
-        // carried in findings.json; a refused file is recorded and the
-        // walk's other records stand.
-        if let Some(steps_dir) = source.parent().map(|d| d.join("steps")) {
-            let (accepted, refused) = lyrik_steps::read_walk_steps(
-                &steps_dir,
-                walk_name.as_deref(),
-                scanned_revision.as_deref(),
-            )?;
-            for r in refused {
-                audit.emit(
-                    "lyrik.step.refused",
-                    serde_json::json!({ "walk": walk_name, "file": r.file, "reason": r.reason }),
-                )?;
-            }
-            let mut accepted = accepted;
-            // A record that names a command is held to the chain: the
-            // command ran, or the record says it did not.
-            if let Some(executed) = executed {
-                let unbacked = lyrik_steps::mark_checks(&mut accepted, executed, workspace);
-                counts.checks_not_executed += unbacked.len();
-                for s in unbacked {
-                    audit.emit(
-                        "lyrik.step.check_not_executed",
-                        serde_json::json!({
-                            "walk": walk_name,
-                            "file": s.file,
-                            "check": s.record.check,
-                        }),
-                    )?;
-                }
-            }
-            step_records.extend(accepted);
-            if steps_dir.is_dir() {
-                consumed.push(steps_dir);
             }
         }
         // Reproductions and their fresh-context replays. A replay that
@@ -7392,6 +7465,11 @@ fn aggregate_findings_multi(
             )?;
             lyrik_citation::annotate(&mut parsed, &outcome);
 
+            if let Some(ref status) = current_walk_step_status
+                && let Some(obj) = parsed.as_object_mut()
+            {
+                obj.insert("step_records".to_string(), serde_json::to_value(status)?);
+            }
             tagged.push((walk_name.clone(), parsed));
         }
         for (r, matched) in walk_side.into_iter().zip(walk_side_matched) {
@@ -7455,6 +7533,7 @@ fn aggregate_findings_multi(
     for f in &mut findings {
         stamp_evidence(f, &reproductions);
         super::lyrik_cexec::stamp_executed(f, &executed_records);
+        stamp_step_records(f, &walk_step_status);
     }
     let funnel = Funnel {
         merged: MergedFunnel {
@@ -7525,6 +7604,22 @@ fn aggregate_findings_multi(
         "findings": findings,
     });
     let mut body = with_extras(body, extras);
+    if !walk_step_status.is_empty() {
+        body["step_records_summary"] = serde_json::to_value(&walk_step_status)?;
+        if let Some(summary) = body
+            .get_mut("walk_summary")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for entry in summary {
+                if entry.get("step_records").is_none()
+                    && let Some(w) = entry.get("walk").and_then(serde_json::Value::as_str)
+                    && let Some(status) = walk_step_status.get(w)
+                {
+                    entry["step_records"] = serde_json::to_value(status)?;
+                }
+            }
+        }
+    }
     if !unparseable.is_empty() {
         body["unparseable_findings"] = serde_json::Value::Array(unparseable);
     }
@@ -7542,6 +7637,76 @@ fn aggregate_findings_multi(
             .with_context(|| format!("remove staging dir {}", source.display()))?;
     }
     Ok(funnel)
+}
+
+/// Stamp merged findings with the combined step-record state of every
+/// contributing walk (`merged_from`). Single-walk findings already
+/// carry their walk's `step_records` object from staging.
+fn stamp_step_records(
+    finding: &mut serde_json::Value,
+    walk_status: &std::collections::BTreeMap<String, lyrik_steps::WalkStepStatus>,
+) {
+    let Some(members) = finding
+        .get("merged_from")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    let mut walks: Vec<String> = Vec::new();
+    for m in members {
+        if let Some(w) = m.get("walk").and_then(serde_json::Value::as_str)
+            && walk_status.contains_key(w)
+            && !walks.iter().any(|seen| seen == w)
+        {
+            walks.push(w.to_string());
+        }
+    }
+    if walks.len() <= 1 {
+        if let Some(w) = walks.first()
+            && let Some(status) = walk_status.get(w)
+            && let Some(obj) = finding.as_object_mut()
+        {
+            obj.insert(
+                "step_records".to_string(),
+                serde_json::to_value(status).unwrap_or_default(),
+            );
+        }
+        return;
+    }
+    let rank = |s: &str| match s {
+        "invalid" => 3,
+        "missing" => 2,
+        "incomplete" => 1,
+        _ => 0,
+    };
+    let mut worst = "complete";
+    let mut accepted = 0usize;
+    let mut refused = 0usize;
+    let mut checks_not_executed = 0usize;
+    let mut by_walk = serde_json::Map::new();
+    for w in &walks {
+        if let Some(st) = walk_status.get(w) {
+            if rank(st.status) > rank(worst) {
+                worst = st.status;
+            }
+            accepted += st.accepted;
+            refused += st.refused;
+            checks_not_executed += st.checks_not_executed;
+            by_walk.insert(w.clone(), serde_json::to_value(st).unwrap_or_default());
+        }
+    }
+    if let Some(obj) = finding.as_object_mut() {
+        obj.insert(
+            "step_records".to_string(),
+            serde_json::json!({
+                "status": worst,
+                "accepted": accepted,
+                "refused": refused,
+                "checks_not_executed": checks_not_executed,
+                "by_walk": by_walk,
+            }),
+        );
+    }
 }
 
 /// Write what stands behind a finding onto it: `evidence`, and, when

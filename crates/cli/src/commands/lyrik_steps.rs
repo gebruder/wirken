@@ -499,10 +499,86 @@ pub fn mark_checks<'a>(
 }
 
 /// A refused file and why.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RefusedStep {
     pub file: String,
     pub reason: String,
+}
+
+/// Per-walk summary of `steps/step-NN.json` validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WalkStepStatus {
+    /// `"complete"` when at least one valid step record was accepted and
+    /// none were refused or left with an unexecuted command check;
+    /// `"missing"` when the walk wrote no step records at all;
+    /// `"invalid"` when step records were written but every one was
+    /// refused; `"incomplete"` when some step records were accepted
+    /// alongside one or more refused records or unexecuted command
+    /// checks.
+    pub status: &'static str,
+    pub accepted: usize,
+    pub refused: usize,
+    pub checks_not_executed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_files: Vec<RefusedStep>,
+}
+
+impl WalkStepStatus {
+    pub fn from_check(
+        accepted: usize,
+        refused: Vec<RefusedStep>,
+        checks_not_executed: usize,
+    ) -> Self {
+        let refused_count = refused.len();
+        let status = if accepted == 0 && refused_count == 0 {
+            "missing"
+        } else if accepted == 0 {
+            "invalid"
+        } else if refused_count == 0 && checks_not_executed == 0 {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        Self {
+            status,
+            accepted,
+            refused: refused_count,
+            checks_not_executed,
+            refused_files: refused,
+        }
+    }
+}
+
+/// Full outcome of checking one walk's `steps/` directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkStepCheck {
+    pub accepted: Vec<AcceptedStep>,
+    pub refused: Vec<RefusedStep>,
+    pub checks_not_executed: usize,
+    pub status: WalkStepStatus,
+}
+
+/// Read and validate one walk's step records, marking command checks
+/// against `executed` when provided.
+pub fn check_walk_steps(
+    dir: &Path,
+    walk: Option<&str>,
+    expected_revision: Option<&str>,
+    executed: Option<&ExecutedCommands>,
+    workspace: &Path,
+) -> Result<WalkStepCheck> {
+    let (mut accepted, refused) = read_walk_steps(dir, walk, expected_revision)?;
+    let checks_not_executed = match executed {
+        Some(executed) => mark_checks(&mut accepted, executed, workspace).len(),
+        None => 0,
+    };
+    let status = WalkStepStatus::from_check(accepted.len(), refused.clone(), checks_not_executed);
+    Ok(WalkStepCheck {
+        accepted,
+        refused,
+        checks_not_executed,
+        status,
+    })
 }
 
 /// Read the step records in `dir`, in file-name order. Returns the
