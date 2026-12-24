@@ -222,14 +222,16 @@ fn sessions_verify_without_lyrik_run_metadata_never_falls_back_to_provider_json(
 }
 
 #[test]
-fn sessions_verify_on_multi_walk_lyrik_run_exits_6_unverifiable_not_divergent() {
+fn sessions_verify_on_legacy_single_lane_multi_walk_session_exits_6_unverifiable_not_divergent() {
+    use sha2::{Digest, Sha256};
+
     let tmp = tempfile::tempdir().unwrap();
     let (home, data, target) = (
         tmp.path().join("home"),
         tmp.path().join("data"),
         tmp.path().join("target"),
     );
-    let run_id = "verify-multi";
+    let run_id = "verify-legacy-multi";
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(target.join("src")).unwrap();
     std::fs::write(target.join("src/a.py"), "x = 1\n").unwrap();
@@ -287,11 +289,52 @@ fn sessions_verify_on_multi_walk_lyrik_run_exits_6_unverifiable_not_divergent() 
         .unwrap();
     assert!(out.status.success());
 
-    let (code, output) = verify_session(&data, &home, &format!("lyrik-{run_id}"));
+    // Simulate a legacy pre-lane multi-walk session on disk: fold all
+    // walk rows onto the single `lyrik-<run_id>` lane with a valid hash
+    // chain and strip `lanes` from the run metadata JSON.
+    let session_id = format!("lyrik-{run_id}");
+    let db = rusqlite::Connection::open(data.join("audit.db")).unwrap();
+    let all_rows: Vec<(String, String, String)> = db
+        .prepare("SELECT ts, trust, payload FROM session_events ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    db.execute("DELETE FROM session_events", []).unwrap();
+    let sha256_hex = |b: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(b);
+        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+    };
+    let mut prev_hash = String::new();
+    for (seq, (ts, trust, payload)) in all_rows.into_iter().enumerate() {
+        let leaf = sha256_hex(payload.as_bytes());
+        let mut chain = Vec::with_capacity(prev_hash.len() + leaf.len());
+        chain.extend_from_slice(prev_hash.as_bytes());
+        chain.extend_from_slice(leaf.as_bytes());
+        let hash = sha256_hex(&chain);
+        db.execute(
+            "INSERT INTO session_events (session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![session_id, seq as i64, ts, trust, payload, leaf, prev_hash, hash],
+        )
+        .unwrap();
+        prev_hash = hash;
+    }
+    let meta_path = data
+        .join("lyrik/runs")
+        .join(format!("{}.json", sha256_hex(session_id.as_bytes())));
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("lanes");
+    std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+    let (code, output) = verify_session(&data, &home, &session_id);
     assert_eq!(
         code,
         Some(6),
-        "interleaved multi-walk lyrik session must exit 6 (unverifiable), never 0 or 1:\n{output}"
+        "legacy single-lane multi-walk lyrik session must still exit 6 (unverifiable), never 0 or 1:\n{output}"
     );
     assert!(
         output.contains("chain:               OK"),

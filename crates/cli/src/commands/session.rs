@@ -477,13 +477,11 @@ pub async fn verify(
             super::skills_for_agent(&cfg, &agent_cfg)?,
         )
     } else if agent_id.starts_with("lyrik-") {
-        let event_count = session_log
+        let is_top_level_run = !session_id.contains('/');
+        let root_has_events = session_log
             .last_index(&probe_handle)
-            .context("session log query failed")?;
-        if event_count.is_none() {
-            eprintln!("  No events for session '{session_id}'.");
-            std::process::exit(4);
-        }
+            .context("session log query failed")?
+            .is_some();
         let unverifiable = |reason: &str| -> ! {
             let chain_status = session_log
                 .verify(&probe_handle)
@@ -519,16 +517,50 @@ pub async fn verify(
         };
         let meta = match super::lyrik::load_run_verify_metadata(&cfg.data_dir, &agent_id) {
             Ok(Some(meta)) => meta,
-            Ok(None) => unverifiable(&format!(
-                "no Lyrik run metadata found for '{agent_id}'; target workspace and staged skills \
-                 cannot be resolved offline"
-            )),
-            Err(e) => unverifiable(&e),
+            Ok(None) => {
+                if !root_has_events {
+                    eprintln!("  No events for session '{session_id}'.");
+                    std::process::exit(4);
+                }
+                unverifiable(&format!(
+                    "no Lyrik run metadata found for '{agent_id}'; target workspace and staged \
+                     skills cannot be resolved offline"
+                ))
+            }
+            Err(e) => {
+                if !root_has_events {
+                    eprintln!("  No events for session '{session_id}'.");
+                    std::process::exit(4);
+                }
+                unverifiable(&e)
+            }
         };
+        let any_lane_has_events = meta.lanes.iter().any(|l| {
+            let h = session_log.handle_for(wirken_audit::SessionId::new(l.session_id.clone()));
+            session_log.last_index(&h).ok().flatten().is_some()
+        });
+        if !root_has_events && !(is_top_level_run && any_lane_has_events) {
+            eprintln!("  No events for session '{session_id}'.");
+            std::process::exit(4);
+        }
         let staged_skills = match super::lyrik::load_staged_run_skills_for_verify(&meta) {
             Ok(skills) => skills,
             Err(reason) => unverifiable(&reason),
         };
+        if is_top_level_run && !meta.lanes.is_empty() {
+            let code = verify_lyrik_multi_lane(
+                &meta,
+                &staged_skills,
+                session_id,
+                strict,
+                session_log.clone(),
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         let rows = session_log
             .get_since(&probe_handle, 0)
             .context("session log query failed")?;
@@ -564,8 +596,14 @@ pub async fn verify(
                  messages_hash cannot be recomputed across separate conversations"
             ));
         }
-        let mut llm = LlmConfig::from_provider(&meta.provider, &meta.base_url, &meta.model);
-        llm.context_window = meta.context_window;
+        let lane_override = meta.lanes.iter().find(|l| l.session_id == session_id);
+        let model = lane_override
+            .and_then(|l| l.model.as_deref())
+            .unwrap_or(&meta.model);
+        let mut llm = LlmConfig::from_provider(&meta.provider, &meta.base_url, model);
+        llm.context_window = lane_override
+            .and_then(|l| l.context_window)
+            .unwrap_or(meta.context_window);
         (meta.target, llm, Default::default(), staged_skills)
     } else {
         // Fall back to provider.json (the default agent's config).
@@ -931,6 +969,194 @@ pub async fn verify(
         std::process::exit(5);
     }
     Ok(())
+}
+
+/// Verify a multi-lane Lyrik run (`lyrik-<run-id>`): checks the run-level
+/// root lane chain and replays every walk/replay/fix lane independently
+/// against the run's target workspace and verified staged skills,
+/// reporting per lane without stopping early on the first divergence.
+async fn verify_lyrik_multi_lane(
+    meta: &super::lyrik::LyrikRunVerifyMeta,
+    staged_skills: &[wirken_agent::skill::Skill],
+    session_id: &str,
+    strict: bool,
+    session_log: std::sync::Arc<dyn wirken_audit::SessionLog>,
+) -> Result<i32> {
+    use std::collections::HashMap;
+    use wirken_agent::llm::LlmConfig;
+    use wirken_agent::{AgentFactory, AgentStaticConfig};
+
+    println!();
+    println!("  wirken sessions verify {session_id}");
+    println!("  ──────────────────────");
+    println!("  agent: {}", meta.agent_id);
+    println!("  Note: deterministic tools (read_file, list_files) are re-executed against the");
+    println!("        CURRENT workspace, not the workspace state at the time of execution.");
+    println!();
+
+    let mut any_broken = false;
+    let mut any_divergent = false;
+    let mut any_unverifiable = false;
+    let mut total_unverifiable = 0usize;
+
+    // Verify the run-level root lane (probe, sign-off, runner-direct
+    // sandbox calls, Semgrep seeds) when it holds rows.
+    let root_handle = session_log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+    if session_log.last_index(&root_handle)?.is_some() {
+        match session_log.verify(&root_handle)? {
+            wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
+                println!("  run lane ({session_id}): OK ({rows_verified} rows)");
+            }
+            wirken_audit::SessionVerifyResult::Empty => {
+                println!("  run lane ({session_id}): EMPTY");
+            }
+            wirken_audit::SessionVerifyResult::Broken {
+                seq,
+                expected_hash,
+                actual_hash,
+                ..
+            } => {
+                any_broken = true;
+                println!(
+                    "  run lane ({session_id}): BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                );
+            }
+        }
+        println!();
+    }
+
+    for lane in &meta.lanes {
+        println!("  walk: {} ({})", lane.name, lane.session_id);
+        let lane_handle =
+            session_log.handle_for(wirken_audit::SessionId::new(lane.session_id.clone()));
+        if session_log.last_index(&lane_handle)?.is_none() {
+            any_unverifiable = true;
+            println!("  status:              UNVERIFIABLE (no events recorded on lane)");
+            println!("  chain:               EMPTY");
+            println!();
+            continue;
+        }
+
+        let model = lane.model.as_deref().unwrap_or(&meta.model);
+        let mut llm_config = LlmConfig::from_provider(&meta.provider, &meta.base_url, model);
+        llm_config.context_window = lane.context_window.unwrap_or(meta.context_window);
+
+        let mut configs: HashMap<String, AgentStaticConfig> = HashMap::new();
+        configs.insert(
+            meta.agent_id.clone(),
+            AgentStaticConfig {
+                agent_id: meta.agent_id.clone(),
+                workspace: meta.target.clone(),
+                llm_config,
+                channel_overrides: HashMap::new(),
+                api_key: None,
+                api_key_credential: None,
+                skills: staged_skills.to_vec(),
+                mcp_client: None,
+                identity: None,
+                allowed_subagents: Default::default(),
+                sandbox: Default::default(),
+                channel_egress: Default::default(),
+                extra_interceptors: vec![],
+                zirkel_db_path: None,
+                plan_token_source: None,
+            },
+        );
+        let factory = AgentFactory::for_verify(configs, session_log.clone());
+        let agent_arc = factory
+            .wake(&meta.agent_id, &lane.session_id)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "factory.wake('{}', '{}') failed: {e}",
+                    meta.agent_id,
+                    lane.session_id
+                )
+            })?;
+        let agent = agent_arc.lock().await;
+        let report = agent
+            .verify_with(wirken_agent::VerifyOptions {
+                tools_unrecomputable: false,
+            })
+            .await
+            .with_context(|| format!("verify failed for lane '{}'", lane.session_id))?;
+
+        let broken = matches!(
+            report.chain_status,
+            wirken_audit::SessionVerifyResult::Broken { .. }
+        );
+        let divergent = !report.events_divergent.is_empty();
+        let unrecomputable = report.tools_hash_unrecomputable_rows > 0;
+        if broken {
+            any_broken = true;
+        }
+        if divergent {
+            any_divergent = true;
+        }
+        if unrecomputable {
+            any_unverifiable = true;
+        }
+        total_unverifiable += report.events_unverifiable;
+
+        let status_label = if broken {
+            "BROKEN"
+        } else if divergent {
+            "DIVERGENT"
+        } else if unrecomputable {
+            "UNVERIFIABLE"
+        } else {
+            "OK"
+        };
+        println!("  status:              {status_label}");
+        println!("  events_total:        {}", report.events_total);
+        println!("  events_verified:     {}", report.events_verified);
+        println!("  events_unverifiable: {}", report.events_unverifiable);
+        println!("  events_divergent:    {}", report.events_divergent.len());
+        match &report.chain_status {
+            wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
+                println!("  chain:               OK ({rows_verified} rows)");
+            }
+            wirken_audit::SessionVerifyResult::Empty => {
+                println!("  chain:               EMPTY");
+            }
+            wirken_audit::SessionVerifyResult::Broken {
+                seq,
+                expected_hash,
+                actual_hash,
+                ..
+            } => {
+                println!(
+                    "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                );
+            }
+        }
+        if divergent {
+            println!("  Divergences:");
+            for d in &report.events_divergent {
+                println!(
+                    "    seq {} [{}]: expected {} found {}",
+                    d.seq,
+                    d.kind,
+                    truncate_for_display(&d.expected, 64),
+                    truncate_for_display(&d.found, 64),
+                );
+            }
+        }
+        println!();
+    }
+
+    if any_broken {
+        return Ok(3);
+    }
+    if any_divergent {
+        return Ok(1);
+    }
+    if any_unverifiable {
+        return Ok(6);
+    }
+    if strict && total_unverifiable > 0 {
+        return Ok(2);
+    }
+    Ok(0)
 }
 
 /// The lane `sessions verify` records its findings on. A sentinel lane
