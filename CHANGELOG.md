@@ -12,6 +12,16 @@ tagged.
 
 ### Added
 
+- `wirken doctor --sandbox` runs boundary probes inside the configured sandbox
+  mode (with egress `none`) and reports `PASS`, `FAIL`, or `SKIP` per probe:
+  `kernel_differs_from_host` (`gvisor`, `kata`), `egress_refused_under_none`,
+  `no_vault_or_provider_key_in_env`, and `provider_host_unreachable`; exits
+  non-zero on any failure.
+- Cumulative token budget ceiling (`ceiling_tokens`) and top-level turn
+  wall-clock ceiling (`max_turn_runtime_secs`) in `budget.json`, with the same
+  alert/block modes and fail-at-startup validation on malformed values (and
+  `max_turn_runtime_secs: 0` refused). The turn wall-clock timer pauses while
+  waiting on human approval so approval latency does not consume the budget.
 - `wirken lyrik rejudge <run-dir>` decides a stored Lyrik run again from its
   records alone, with no model call and no command run: confirmations,
   executed evidence, variants, functionality, arms and verdicts, one JSON line
@@ -21,6 +31,22 @@ tagged.
 
 ### Changed
 
+- `scripts/gate.sh` and the CI `Deny` job now also run `cargo deny` against
+  `fuzz/Cargo.toml` (sharing `deny.toml` for advisories, bans, and sources;
+  licenses omitted because `libfuzzer-sys` carries `NCSA` and `wirken-fuzz` is
+  unpublished). Stale crates in `fuzz/Cargo.lock` were refreshed to match.
+- Signed MCP `paths` grants and agent workspace paths now refuse any path
+  overlapping the data directory (`audit.db`, `permissions.db`, `budget.db`,
+  `sessions`, and vault/key files) or `~/.ssh`, `~/.aws`, `~/.config/gcloud`,
+  and `~/.gnupg`, both when set through the CLI and when loaded at runtime
+  (including `wirken run` startup).
+- Proxied requests refuse JSON bodies with duplicate keys at any depth
+  (including Unicode-escaped duplicates) as HTTP 400 malformed while still
+  forwarding the original bytes on accepted requests, and refuse URL-sourced
+  media that the provider would fetch itself (Anthropic `image`/`document`
+  `url` sources and OpenAI `image_url`/`file_url` `http`/`https` URLs across
+  `system`, `messages`, and `tool_result` content; inline base64 and `data:`
+  URLs remain allowed).
 - Container sandbox modes (`exec_only`, `gvisor`, `kata`) now mask `.env`
   and `.env.*` in the workspace by default on every `exec`, unless overridden
   with `masked_file_names` in `sandbox.json` (for example `[]` to disable).
@@ -203,6 +229,13 @@ tagged.
   build, with the assembly kept, through the public API and with each input
   against a guard page; the build's own rules map the objects back to the
   cited file ([lyrik.md](docs/lyrik.md#executed-reproductions-for-c-memory-safety-findings)).
+- Smaller Lyrik reproduction and sanitizer-matching refinements: drivers may
+  include standard C headers and the build header that defines generated
+  names; rerun harnesses build under their case directory and print their own
+  reach value; agents are instructed to build and run harnesses in their own
+  directory rather than `/tmp`; and sanitizer frames count as the target's
+  when a binary-offset frame names an assembly symbol defined in a cited file
+  or when a frame sits inside a harness's copy of a cited C file's function.
 
 ## [3.6.8] - 2026-12-15
 
