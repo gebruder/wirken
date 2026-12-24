@@ -253,6 +253,92 @@ impl SkillLoader {
         Self::load_file_checked(path).map_err(|r| r.error)
     }
 
+    /// Load all skills from a directory verifying each bundle's
+    /// delegation against an explicit Ed25519 verifying key (hex).
+    /// Used by offline `sessions verify` to verify Lyrik's staged
+    /// skills against the staging root recorded for that run.
+    pub fn load_dir_with_root_hex(dir: &Path, root_hex: &str) -> Result<SkillDir, AgentError> {
+        let hex = root_hex.trim();
+        if hex.len() != 64 {
+            return Err(AgentError::SkillLoad(format!(
+                "invalid staging root key length (expected 64 hex chars, got {})",
+                hex.len()
+            )));
+        }
+        let mut bytes = [0u8; 32];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            let pair = hex
+                .get(i * 2..i * 2 + 2)
+                .ok_or_else(|| AgentError::SkillLoad("invalid staging root key hex".to_string()))?;
+            *slot = u8::from_str_radix(pair, 16)
+                .map_err(|e| AgentError::SkillLoad(format!("invalid staging root key hex: {e}")))?;
+        }
+        let root = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|e| AgentError::SkillLoad(format!("invalid staging root key: {e}")))?;
+
+        if !dir.is_dir() {
+            return Ok(SkillDir::default());
+        }
+        let mut out = SkillDir::default();
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| AgentError::SkillLoad(format!("read dir {}: {e}", dir.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| AgentError::SkillLoad(format!("dir entry: {e}")))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let skill_file = path.join("SKILL.md");
+            if !skill_file.exists() {
+                continue;
+            }
+            let skill_bytes = match wirken_gateway::skill_registry::read_skill_md(&skill_file) {
+                Ok(b) => b,
+                Err(e) => {
+                    out.refused.push(RefusedSkill {
+                        name: path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                        path: skill_file,
+                        refusal: Refusal::CouldNotCheck(e.to_string()),
+                        restorable: false,
+                    });
+                    continue;
+                }
+            };
+            match verify_skill_signature_with_root(&path, &skill_file, &skill_bytes, Some(&root)) {
+                Ok(sig) => match Self::build(&skill_file, skill_bytes, sig) {
+                    Ok(skill) => out.loaded.push(skill),
+                    Err(e) => out.refused.push(RefusedSkill {
+                        name: path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                        path: skill_file,
+                        refusal: Refusal::Rejected(e.to_string()),
+                        restorable: false,
+                    }),
+                },
+                Err((refusal, _)) => out.refused.push(RefusedSkill {
+                    name: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?")
+                        .to_string(),
+                    path: skill_file,
+                    refusal,
+                    restorable: false,
+                }),
+            }
+        }
+        out.loaded.sort_by(|a, b| a.name.cmp(&b.name));
+        out.refused.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
     /// [`Self::load_file`], keeping why a skill that did not load was
     /// refused.
     fn load_file_checked(path: &Path) -> Result<Skill, Refused> {

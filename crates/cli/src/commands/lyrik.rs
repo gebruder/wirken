@@ -335,6 +335,132 @@ async fn preprocess_for_lifetime(
     (generated, notes)
 }
 
+/// Metadata recorded for each `wirken lyrik run` under
+/// `<data_dir>/lyrik/runs/<sha256(agent_id)>.json` so `wirken sessions
+/// verify lyrik-<run-id>` can resolve the run's target workspace and
+/// staged skills offline without falling back to `provider.json`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LyrikRunVerifyMeta {
+    pub agent_id: String,
+    pub run_id: String,
+    pub target: PathBuf,
+    pub lyrik_staged_dir: PathBuf,
+    pub walks_staged_dir: Option<PathBuf>,
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub context_window: usize,
+    pub staging_root_pub: String,
+}
+
+pub(crate) fn run_verify_metadata_path(data_dir: &Path, agent_id: &str) -> PathBuf {
+    data_dir
+        .join("lyrik")
+        .join("runs")
+        .join(format!("{}.json", sha256_hex(agent_id.as_bytes())))
+}
+
+fn write_run_verify_metadata(data_dir: &Path, meta: &LyrikRunVerifyMeta) -> Result<()> {
+    let path = run_verify_metadata_path(data_dir, &meta.agent_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(meta)?;
+    std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn load_run_verify_metadata(
+    data_dir: &Path,
+    agent_id: &str,
+) -> std::result::Result<Option<LyrikRunVerifyMeta>, String> {
+    let path = run_verify_metadata_path(data_dir, agent_id);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read Lyrik run metadata {}: {e}", path.display()))?;
+    let meta: LyrikRunVerifyMeta = serde_json::from_str(&text)
+        .map_err(|e| format!("could not parse Lyrik run metadata {}: {e}", path.display()))?;
+    Ok(Some(meta))
+}
+
+/// Resolve and cryptographically verify a Lyrik run's target workspace
+/// and staged skills for offline `sessions verify`.
+pub(crate) fn load_staged_run_skills_for_verify(
+    meta: &LyrikRunVerifyMeta,
+) -> std::result::Result<Vec<wirken_agent::skill::Skill>, String> {
+    if !meta.target.is_dir() {
+        return Err(format!(
+            "Lyrik target workspace '{}' does not exist or is not a directory",
+            meta.target.display()
+        ));
+    }
+    if !meta.lyrik_staged_dir.is_dir() {
+        return Err(format!(
+            "staged Lyrik skill directory '{}' is missing",
+            meta.lyrik_staged_dir.display()
+        ));
+    }
+    let lyrik_dir = wirken_agent::SkillLoader::load_dir_with_root_hex(
+        &meta.lyrik_staged_dir,
+        &meta.staging_root_pub,
+    )
+    .map_err(|e| format!("failed to verify staged Lyrik skills: {e}"))?;
+    if !lyrik_dir.refused.is_empty() {
+        let names: Vec<String> = lyrik_dir
+            .refused
+            .iter()
+            .map(|r| format!("{} ({})", r.name, r.refusal.reason()))
+            .collect();
+        return Err(format!(
+            "staged Lyrik skill(s) failed verification: {}",
+            names.join(", ")
+        ));
+    }
+    if lyrik_dir.loaded.is_empty() {
+        return Err(format!(
+            "no staged Lyrik skill found under '{}'",
+            meta.lyrik_staged_dir.display()
+        ));
+    }
+    let mut skills = lyrik_dir.loaded;
+    if let Some(dir) = &meta.walks_staged_dir {
+        if !dir.is_dir() {
+            return Err(format!(
+                "staged Lyrik walks directory '{}' is missing",
+                dir.display()
+            ));
+        }
+        let walks_dir =
+            wirken_agent::SkillLoader::load_dir_with_root_hex(dir, &meta.staging_root_pub)
+                .map_err(|e| format!("failed to verify staged walk skills: {e}"))?;
+        if !walks_dir.refused.is_empty() {
+            let names: Vec<String> = walks_dir
+                .refused
+                .iter()
+                .map(|r| format!("{} ({})", r.name, r.refusal.reason()))
+                .collect();
+            return Err(format!(
+                "staged walk skill(s) failed verification: {}",
+                names.join(", ")
+            ));
+        }
+        if walks_dir.loaded.is_empty() {
+            return Err(format!(
+                "no staged walk skills found under '{}'",
+                dir.display()
+            ));
+        }
+        skills.extend(walks_dir.loaded);
+    }
+    for skill in &skills {
+        check_run_skill_reaches_no_network(skill)
+            .map_err(|e| format!("staged skill policy check failed: {e}"))?;
+    }
+    Ok(skills)
+}
+
 /// The skills a Lyrik agent attaches: the run's staged Lyrik copy and,
 /// when walks are selected, the staged walks. Nothing from the shared
 /// skills directory: a shared skill's permissions would widen the run's
@@ -2353,6 +2479,27 @@ async fn dispatch_via_agent_runtime(
     // run: tools, read paths across the target, writes under `.lyrik`.
     let run_skills = lyrik_run_skills(&lyrik_staged_dir, walks_staged_dir.as_deref())?;
     let skills_attached: Vec<String> = run_skills.iter().map(|s| s.name.clone()).collect();
+    write_run_verify_metadata(
+        &cfg.data_dir,
+        &LyrikRunVerifyMeta {
+            agent_id: agent_id.clone(),
+            run_id: run_id.to_string(),
+            target: std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+            lyrik_staged_dir: std::fs::canonicalize(&lyrik_staged_dir)
+                .unwrap_or_else(|_| lyrik_staged_dir.clone()),
+            walks_staged_dir: walks_staged_dir
+                .as_ref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+            provider: pin.provider.clone(),
+            model: pin.model.clone(),
+            base_url: pin.base_url.clone(),
+            context_window: llm_config.context_window,
+            staging_root_pub: wirken_gateway::skill_registry::hex_encode_public(
+                wirken_gateway::skill_registry::staging_root_public().as_bytes(),
+            ),
+        },
+    )
+    .context("write Lyrik run verification metadata")?;
     agent.set_leak_matcher(leak_matcher.clone());
     // A run of the pqc class reads no key or secret file in the target,
     // in any of its agents.

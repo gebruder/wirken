@@ -445,8 +445,18 @@ pub async fn verify(
         None => agent_id,
     };
 
-    // Look up the agent's static config. Falls back to the default
-    // provider config if no per-agent record exists.
+    // Open the session log early so a Lyrik session whose workspace or
+    // staged skills cannot be resolved still gets its hash chain
+    // checked and is reported unverifiable (exit 6) rather than falling
+    // back to `provider.json`.
+    let session_log: Arc<dyn wirken_audit::SessionLog> = Arc::new(
+        SqliteSessionLog::open(&cfg.audit_db_path()).context("Failed to open session log")?,
+    );
+    let probe_handle = session_log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+
+    // Look up the agent's static config. Lyrik sessions (`lyrik-*`)
+    // resolve their own run metadata (target workspace + staged skills)
+    // and never fall back to `provider.json` or the default workspace.
     let agent_config_path = cfg.agent_config_db_path();
     // Every input to the tool set the model was offered is rebuilt
     // here the way `wirken run` builds the agent: its model config
@@ -466,6 +476,97 @@ pub async fn verify(
             agent_cfg.allowed_subagents.clone(),
             super::skills_for_agent(&cfg, &agent_cfg)?,
         )
+    } else if agent_id.starts_with("lyrik-") {
+        let event_count = session_log
+            .last_index(&probe_handle)
+            .context("session log query failed")?;
+        if event_count.is_none() {
+            eprintln!("  No events for session '{session_id}'.");
+            std::process::exit(4);
+        }
+        let unverifiable = |reason: &str| -> ! {
+            let chain_status = session_log
+                .verify(&probe_handle)
+                .unwrap_or(wirken_audit::SessionVerifyResult::Empty);
+            println!();
+            println!("  wirken sessions verify {session_id}");
+            println!("  ──────────────────────");
+            println!("  agent:               {agent_id}");
+            println!("  status:              unverifiable");
+            println!("  reason:              {reason}");
+            match &chain_status {
+                wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
+                    println!("  chain:               OK ({rows_verified} rows)");
+                }
+                wirken_audit::SessionVerifyResult::Empty => {
+                    println!("  chain:               EMPTY");
+                }
+                wirken_audit::SessionVerifyResult::Broken {
+                    seq,
+                    expected_hash,
+                    actual_hash,
+                    ..
+                } => {
+                    println!(
+                        "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                    );
+                    println!();
+                    std::process::exit(3);
+                }
+            }
+            println!();
+            std::process::exit(6);
+        };
+        let meta = match super::lyrik::load_run_verify_metadata(&cfg.data_dir, &agent_id) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => unverifiable(&format!(
+                "no Lyrik run metadata found for '{agent_id}'; target workspace and staged skills \
+                 cannot be resolved offline"
+            )),
+            Err(e) => unverifiable(&e),
+        };
+        let staged_skills = match super::lyrik::load_staged_run_skills_for_verify(&meta) {
+            Ok(skills) => skills,
+            Err(reason) => unverifiable(&reason),
+        };
+        let rows = session_log
+            .get_since(&probe_handle, 0)
+            .context("session log query failed")?;
+        let mut system_prompts = 0usize;
+        let mut turn_steps = std::collections::BTreeSet::new();
+        for r in &rows {
+            match &r.event {
+                wirken_audit::SessionEvent::SystemPromptSet { .. } => system_prompts += 1,
+                wirken_audit::SessionEvent::LlmRequest {
+                    purpose,
+                    step: Some(step),
+                    ..
+                } if purpose.is_turn() => {
+                    turn_steps.insert(step.clone());
+                }
+                _ => {}
+            }
+        }
+        if system_prompts > 1 || turn_steps.len() > 1 {
+            let steps: Vec<&str> = turn_steps.iter().map(String::as_str).collect();
+            let detail = if turn_steps.len() > 1 {
+                format!(
+                    "multiple Lyrik walk/replay conversations ({}) share one session lane",
+                    steps.join(", ")
+                )
+            } else {
+                format!(
+                    "{system_prompts} interleaved Lyrik agent conversations share one session lane"
+                )
+            };
+            unverifiable(&format!(
+                "session '{session_id}' is not linearly replayable: {detail}, so per-turn \
+                 messages_hash cannot be recomputed across separate conversations"
+            ));
+        }
+        let mut llm = LlmConfig::from_provider(&meta.provider, &meta.base_url, &meta.model);
+        llm.context_window = meta.context_window;
+        (meta.target, llm, Default::default(), staged_skills)
     } else {
         // Fall back to provider.json (the default agent's config).
         if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir) {
@@ -498,13 +599,7 @@ pub async fn verify(
     // cannot be rebuilt offline.
     let mcp_config = mcp_servers_configured(&cfg.mcp_config_path(&agent_id));
 
-    // Open the session log.
-    let session_log: Arc<dyn wirken_audit::SessionLog> = Arc::new(
-        SqliteSessionLog::open(&cfg.audit_db_path()).context("Failed to open session log")?,
-    );
-
     // Verify the session has events at all.
-    let probe_handle = session_log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
     let event_count = session_log
         .last_index(&probe_handle)
         .context("session log query failed")?;
