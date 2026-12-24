@@ -31,6 +31,11 @@ tagged.
 
 ### Changed
 
+- With `rustls` updated to `0.23.49`, `X25519MLKEM768` remains first in the
+  proxy TLS listener and all non-adapter outbound clients (and now outranks
+  classical groups even if a client lists them first), while server-side
+  ranking among classical groups places `secp384r1` ahead of `X25519` and
+  `secp256r1` (adapter processes still offer classical groups only).
 - `scripts/gate.sh` and the CI `Deny` job now also run `cargo deny` against
   `fuzz/Cargo.toml` (sharing `deny.toml` for advisories, bans, and sources;
   licenses omitted because `libfuzzer-sys` carries `NCSA` and `wirken-fuzz` is
