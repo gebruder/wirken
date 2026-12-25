@@ -121,6 +121,9 @@ pub struct SandboxHost {
     /// The statically linked binary egress sidecars run:
     /// `sandbox.json`'s `sidecar_binary`, else this executable.
     pub sidecar_binary: Option<PathBuf>,
+    /// Configured model-provider hostnames under `data_dir`, refused on
+    /// every contained MCP server's egress even under `"*"`.
+    pub provider_hosts: Vec<String>,
 }
 
 impl SandboxHost {
@@ -135,6 +138,7 @@ impl SandboxHost {
             secrets_base: ram_backed_dir(),
             facts: None,
             sidecar_binary: sidecar_binary(data_dir).or_else(|| std::env::current_exe().ok()),
+            provider_hosts: wirken_gateway::config::configured_provider_hosts(data_dir),
         })
     }
 
@@ -161,6 +165,7 @@ impl SandboxHost {
             secrets_base: None,
             facts: None,
             sidecar_binary: None,
+            provider_hosts: Vec::new(),
         }
     }
 
@@ -929,6 +934,7 @@ pub async fn start_route(
             .as_ref()
             .and(plan.inject.as_ref())
             .map(|i| i.host.clone()),
+        provider_hosts: host.provider_hosts.clone(),
         audit,
         calls,
     };
@@ -1183,6 +1189,7 @@ mod tests {
                 ..Default::default()
             }),
             sidecar_binary: None,
+            provider_hosts: Vec::new(),
         }
     }
 
@@ -2046,6 +2053,7 @@ mod live_tests {
             secrets_base: Some(data_dir.join("ram")),
             facts: None,
             sidecar_binary: None,
+            provider_hosts: Vec::new(),
         }
     }
 

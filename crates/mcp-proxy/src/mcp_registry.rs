@@ -1631,6 +1631,7 @@ mod start_tests {
             runtime: None,
             secrets_base: Some(dirs.join("ram")),
             sidecar_binary: None,
+            provider_hosts: Vec::new(),
         }
     }
 

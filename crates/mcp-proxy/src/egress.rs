@@ -64,6 +64,10 @@ pub struct McpEgressPolicy {
     /// server reaches it through the injected route only, whatever
     /// `hosts` lists.
     pub inject_host: Option<String>,
+    /// Configured model-provider hostnames (lowercase, no trailing dot)
+    /// that a contained MCP server may never reach directly, even when
+    /// `hosts` lists them or `"*"`.
+    pub provider_hosts: Vec<String>,
     pub audit: Option<Arc<dyn SessionLog>>,
     /// The calls under way at the agent's servers: a verdict names the
     /// call under way at this server when it was taken.
@@ -85,15 +89,21 @@ impl McpEgressPolicy {
         if let Err(reason) = check_shape(host, port, kind) {
             return Verdict::deny(reason);
         }
+        let bare = host.strip_suffix('.').unwrap_or(host);
         // Compared as DNS compares names, so another spelling of the
         // bound host is not a way round the injected route.
         if let Some(bound) = &self.inject_host
-            && host
-                .strip_suffix('.')
-                .unwrap_or(host)
-                .eq_ignore_ascii_case(bound)
+            && bare.eq_ignore_ascii_case(bound)
         {
             return Verdict::deny(SandboxEgressDenyReason::InjectedHost);
+        }
+        // Configured model-provider hosts are refused even when
+        // `egress.hosts` lists them or `"*"`.
+        if self.provider_hosts.iter().any(|p| {
+            let p = p.strip_suffix('.').unwrap_or(p);
+            !p.is_empty() && p.eq_ignore_ascii_case(bare)
+        }) {
+            return Verdict::deny(SandboxEgressDenyReason::ProviderHost);
         }
         let listed = self
             .hosts
@@ -194,8 +204,33 @@ mod tests {
             server: "github".into(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             inject_host: None,
+            provider_hosts: Vec::new(),
             audit: None,
             calls: None,
+        }
+    }
+
+    #[test]
+    fn configured_provider_hosts_are_refused_under_explicit_listing_and_wildcard() {
+        for hosts in [&["*"][..], &["api.anthropic.com", "pypi.org"][..]] {
+            let p = McpEgressPolicy {
+                provider_hosts: vec!["api.anthropic.com".into()],
+                ..policy(hosts)
+            };
+            for spelling in [
+                "api.anthropic.com",
+                "API.Anthropic.com",
+                "api.anthropic.com.",
+            ] {
+                for (port, kind) in [(443, RequestKind::Connect), (80, RequestKind::Plain)] {
+                    assert_eq!(
+                        p.check(spelling, port, kind),
+                        Verdict::deny(SandboxEgressDenyReason::ProviderHost),
+                        "{spelling} {hosts:?}"
+                    );
+                }
+            }
+            assert!(p.check("pypi.org", 443, RequestKind::Connect).allowed);
         }
     }
 

@@ -7895,6 +7895,7 @@ fn server_acting_for_its_calls(
         server: "srv".into(),
         hosts: vec!["api.example.com".into()],
         inject_host: None,
+        provider_hosts: Vec::new(),
         audit: Some(log.clone()),
         calls: Some(vault.calls()),
     };
@@ -15778,6 +15779,7 @@ mod sandbox_egress_live {
         let policy = SandboxEgressPolicy {
             mode: SandboxEgressMode::Open,
             domains: AllowSet::Wildcard,
+            provider_hosts: Vec::new(),
         };
         let Some(h) = harness(policy, CURL_IMAGE).await else {
             return;
