@@ -238,6 +238,26 @@ pub fn off_servers(data_dir: &Path) -> Vec<OffServer> {
         .collect()
 }
 
+/// Every HTTP MCP server URL configured in the shared `mcp.json` or
+/// any agent's own `mcp.json`. Used by the gateway to confine the MCP
+/// proxy's outbound IP connects to global-unicast addresses plus these
+/// configured endpoints.
+pub fn configured_http_endpoints(data_dir: &Path) -> Vec<String> {
+    let mut files = vec![data_dir.join("mcp.json")];
+    if let Ok(agents) = std::fs::read_dir(data_dir.join("agents")) {
+        files.extend(agents.flatten().map(|a| a.path().join("mcp.json")));
+    }
+    files
+        .iter()
+        .filter_map(|f| McpConfig::load(f).ok())
+        .flat_map(|config| config.servers.into_values())
+        .filter_map(|server| match server {
+            McpServerConfig::Http { url, .. } => Some(url),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether any stdio server in the shared `mcp.json` or an agent's own
 /// runs in a container, which the MCP proxy starts through the
 /// container runtime's socket.

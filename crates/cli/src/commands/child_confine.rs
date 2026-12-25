@@ -261,6 +261,26 @@ pub(crate) fn adapter_ip_policy(adapter_id: &str, endpoint_url: Option<&str>) ->
     IpPolicy::GlobalOnly { allow }
 }
 
+/// The IP connect policy for the MCP proxy process: global-unicast
+/// addresses, local `/etc/resolv.conf` DNS nameservers on port 53, and
+/// any non-global `ip:port` endpoint explicitly configured as an HTTP
+/// server in the shared or per-agent `mcp.json`. Unconfigured host
+/// loopback and private services (such as a local Ollama on
+/// `127.0.0.1:11434`) are refused.
+pub(crate) fn mcp_proxy_ip_policy(data_dir: &Path) -> IpPolicy {
+    let mut allow = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|s| resolv_conf_nameservers(&s))
+        .unwrap_or_default();
+    for url in wirken_mcp_proxy::host_paths::configured_http_endpoints(data_dir) {
+        for addr in endpoint_non_global_addrs(&url) {
+            if !allow.contains(&addr) {
+                allow.push(addr);
+            }
+        }
+    }
+    IpPolicy::GlobalOnly { allow }
+}
+
 /// The container runtime's socket, as the runtime client finds it.
 fn container_runtime_socket() -> Option<PathBuf> {
     match std::env::var("DOCKER_HOST") {
@@ -768,12 +788,12 @@ mod tests {
         let proxy = (
             mcp_proxy_rules(&d, python),
             mcp_proxy_sockets(&d, &refresh),
-            IpPolicy::Any,
+            mcp_proxy_ip_policy(&d),
         );
         let sockets = host_sockets();
-        for (who, (rules, unix, ip), own, loopback_allowed) in [
-            ("adapter", &adapter, &gateway, false),
-            ("mcp proxy", &proxy, &refresh, true),
+        for (who, (rules, unix, ip), own) in [
+            ("adapter", &adapter, &gateway),
+            ("mcp proxy", &proxy, &refresh),
         ] {
             let reached: Vec<_> = connects(rules, unix, &sockets)
                 .await
@@ -804,21 +824,14 @@ mod tests {
                 ip.clone(),
             )
             .await;
-            if loopback_allowed {
-                assert!(
-                    got.contains("tcp"),
-                    "{who} did not reach the network: {got}"
-                );
-            } else {
-                assert!(
-                    got.contains("err "),
-                    "{who} was expected to receive EACCES on host loopback: {got}"
-                );
-                assert!(
-                    !got.contains("tcp"),
-                    "{who} reached a host loopback TCP port (e.g. local Ollama): {got}"
-                );
-            }
+            assert!(
+                got.contains("err "),
+                "{who} was expected to receive EACCES on host loopback: {got}"
+            );
+            assert!(
+                !got.contains("tcp"),
+                "{who} reached a host loopback TCP port (e.g. local Ollama): {got}"
+            );
         }
 
         // An adapter with a configured local server (BlueBubbles for iMessage)
@@ -862,5 +875,32 @@ mod tests {
         assert!(got.contains("allowed ok"), "{got}");
         assert!(got.contains("ollama refused"), "{got}");
         assert!(got.contains("unspec refused"), "{got}");
+
+        // The MCP proxy reaches an HTTP endpoint configured in mcp.json,
+        // and no other loopback port (e.g. local Ollama).
+        std::fs::write(
+            d.join("mcp.json"),
+            serde_json::json!({
+                "servers": {
+                    "local-http": {
+                        "transport": "http",
+                        "url": format!("http://127.0.0.1:{allowed_port}/mcp")
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mcp_got = spawn_confined(
+            "/usr/bin/python3",
+            &["-c", &probe],
+            &mcp_proxy_rules(&d, python),
+            mcp_proxy_sockets(&d, &refresh),
+            mcp_proxy_ip_policy(&d),
+        )
+        .await;
+        assert!(mcp_got.contains("allowed ok"), "{mcp_got}");
+        assert!(mcp_got.contains("ollama refused"), "{mcp_got}");
+        assert!(mcp_got.contains("unspec refused"), "{mcp_got}");
     }
 }

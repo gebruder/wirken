@@ -80,7 +80,7 @@ pub async fn supervise() -> Result<()> {
         &mut cmd,
         &super::child_confine::mcp_proxy_rules(&data_dir, &exe),
         super::child_confine::mcp_proxy_sockets(&data_dir, &refresh),
-        wirken_sandbox::confine::IpPolicy::Any,
+        super::child_confine::mcp_proxy_ip_policy(&data_dir),
         std::sync::Arc::new(|_: &std::path::Path| {}),
     );
     let supervision = match confined {
