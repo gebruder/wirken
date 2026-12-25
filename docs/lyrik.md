@@ -547,7 +547,9 @@ command output, non-empty), `open_questions`, and `prior`, the file name of the
 record the step read first; the first record has none. The runner checks each
 file: it must parse, no field may be blank, `evidence` may not be empty,
 `code_revision` must be the run's `target_sha` when the run has one, and
-`prior` must name the file before it. A file that fails is recorded as
+`prior` must name an existing earlier step record in the same walk (written
+as the bare file name, e.g. `step-01.json`; a leading `steps/` prefix is
+accepted and normalized, while a missing or later step is refused). A file that fails is recorded as
 `lyrik.step.refused` in the audit log with the reason, and the walk's other
 records stand. A walk that writes no step records is recorded as
 `lyrik.step.missing`. Accepted records are carried in `findings.json` under

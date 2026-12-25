@@ -1144,7 +1144,8 @@ fn step_section(walk_name: &str) -> String {
          or the output of the command. Raw, not paraphrased.\n\
          - `open_questions`: what the step could not settle; an empty list when nothing is \
          open.\n\
-         - `prior`: the file name of the record read before this step began. The first \
+         - `prior`: the bare file name of the earlier step record read before this step \
+         began, e.g. `step-01.json` (without a `steps/` directory prefix). The first \
          record has no `prior`.\n\n\
          Before a step starts, read the previous step's record with `read_file` and work \
          from its `claim`, `check` and `evidence`. Do not work from your memory of the \

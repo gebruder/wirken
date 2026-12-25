@@ -9,10 +9,11 @@
 //! `findings.json` under `step_records`, outside schema 1.1.
 //!
 //! The chain is checked mechanically: the first record names no
-//! `prior`, and every later record's `prior` is the file name of the
-//! record before it. A record whose `code_revision` is not the revision
-//! the run scanned is refused, so a step cannot quietly report on a
-//! tree the run did not look at.
+//! `prior`, and every later record's `prior` names an existing earlier
+//! step record in the same walk (with or without a leading `steps/`
+//! prefix, stored normalized as the bare file name). A record whose
+//! `code_revision` is not the revision the run scanned is refused, so
+//! a step cannot quietly report on a tree the run did not look at.
 
 use std::path::Path;
 
@@ -604,12 +605,12 @@ pub fn read_walk_steps(
         .filter(|n| n.ends_with(".json"))
         .collect();
     files.sort();
-    let mut previous: Option<String> = None;
-    for file in files {
-        let path = dir.join(&file);
+    let mut earlier: Vec<String> = Vec::with_capacity(files.len());
+    for file in &files {
+        let path = dir.join(file);
         let body =
             std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        match parse_record(&body, previous.as_deref(), expected_revision) {
+        match parse_record(&body, &earlier, &files, expected_revision) {
             Ok(record) => accepted.push(AcceptedStep {
                 walk: walk.map(str::to_string),
                 file: file.clone(),
@@ -621,19 +622,35 @@ pub fn read_walk_steps(
                 reason,
             }),
         }
-        previous = Some(file);
+        earlier.push(file.clone());
     }
     Ok((accepted, refused))
 }
 
-/// Parse one record and check it against the file before it and the
-/// run's revision. The error is the one-line reason the runner records.
+/// Normalize a `prior` reference within the same walk's `steps/`
+/// directory to its bare file name. Accepts `step-01.json`,
+/// `steps/step-01.json`, and `./steps/step-01.json`; refuses any
+/// traversal, subdirectory, or absolute path.
+fn normalize_prior(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let name = stripped.strip_prefix("steps/").unwrap_or(stripped);
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return None;
+    }
+    Some(name)
+}
+
+/// Parse one record and check it against the earlier step files in the
+/// same walk and the run's revision. The error is the one-line reason
+/// the runner records.
 fn parse_record(
     body: &str,
-    previous_file: Option<&str>,
+    earlier_files: &[String],
+    all_files: &[String],
     expected_revision: Option<&str>,
 ) -> std::result::Result<StepRecord, String> {
-    let record: StepRecord =
+    let mut record: StepRecord =
         serde_json::from_str(body).map_err(|e| format!("does not parse: {e}"))?;
     for (name, value) in [
         ("step", &record.step),
@@ -656,14 +673,29 @@ fn parse_record(
             record.code_revision
         ));
     }
+    let previous_file = earlier_files.last().map(String::as_str);
     match (previous_file, record.prior.as_deref()) {
         (None, None) => {}
         (None, Some(p)) => return Err(format!("first record names a prior, {p}")),
         (Some(prev), None) => return Err(format!("prior is missing; expected {prev}")),
-        (Some(prev), Some(p)) if p != prev => {
-            return Err(format!("prior {p} is not the record before it, {prev}"));
+        (Some(prev), Some(p)) => {
+            let Some(normalized) = normalize_prior(p) else {
+                return Err(format!(
+                    "prior {p} is not a step record file in this walk; expected e.g. {prev}"
+                ));
+            };
+            if earlier_files.iter().any(|f| f == normalized) {
+                record.prior = Some(normalized.to_string());
+            } else if all_files.iter().any(|f| f == normalized) {
+                return Err(format!(
+                    "prior {p} does not name an earlier step record; expected e.g. {prev}"
+                ));
+            } else {
+                return Err(format!(
+                    "prior {p} names a missing step record; expected e.g. {prev}"
+                ));
+            }
         }
-        (Some(_), Some(_)) => {}
     }
     Ok(record)
 }
@@ -1031,7 +1063,7 @@ mod tests {
         std::fs::write(tmp.path().join("step-02.json"), record("second", None)).unwrap();
         std::fs::write(
             tmp.path().join("step-03.json"),
-            record("third", Some("step-01.json")),
+            record("third", Some("step-99.json")),
         )
         .unwrap();
         let (ok, bad) = read_walk_steps(tmp.path(), None, None).unwrap();
@@ -1094,5 +1126,74 @@ mod tests {
         assert_eq!(reasons[0], "claim is blank");
         assert_eq!(reasons[1], "evidence is empty");
         assert!(reasons[2].starts_with("does not parse"), "{}", reasons[2]);
+    }
+
+    #[test]
+    fn a_prior_with_steps_prefix_is_accepted_and_normalized_and_missing_or_later_is_refused() {
+        let tmp = tempdir().unwrap();
+        std::fs::write(tmp.path().join("step-01.json"), record("first", None)).unwrap();
+        std::fs::write(
+            tmp.path().join("step-02.json"),
+            record("second", Some("steps/step-01.json")),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("step-03.json"),
+            record("third", Some("./steps/step-01.json")),
+        )
+        .unwrap();
+        // Missing step is refused.
+        std::fs::write(
+            tmp.path().join("step-04.json"),
+            record("fourth", Some("steps/step-99.json")),
+        )
+        .unwrap();
+        // Later step (and self) is refused.
+        std::fs::write(
+            tmp.path().join("step-05.json"),
+            record("fifth", Some("step-06.json")),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("step-06.json"),
+            record("sixth", Some("steps/step-06.json")),
+        )
+        .unwrap();
+        // Path escaping the walk's steps directory is refused.
+        std::fs::write(
+            tmp.path().join("step-07.json"),
+            record("seventh", Some("../other-walk/steps/step-01.json")),
+        )
+        .unwrap();
+
+        let (ok, bad) = read_walk_steps(tmp.path(), Some("chain-walk"), Some("abc123")).unwrap();
+        let ok_files: Vec<(&str, Option<&str>)> = ok
+            .iter()
+            .map(|s| (s.file.as_str(), s.record.prior.as_deref()))
+            .collect();
+        assert_eq!(
+            ok_files,
+            vec![
+                ("step-01.json", None),
+                ("step-02.json", Some("step-01.json")),
+                ("step-03.json", Some("step-01.json")),
+            ],
+            "bad={bad:?}"
+        );
+
+        let bad_files: Vec<&str> = bad.iter().map(|b| b.file.as_str()).collect();
+        assert_eq!(
+            bad_files,
+            vec![
+                "step-04.json",
+                "step-05.json",
+                "step-06.json",
+                "step-07.json"
+            ],
+            "{bad:?}"
+        );
+        assert!(bad[0].reason.contains("missing"), "{}", bad[0].reason);
+        assert!(bad[1].reason.contains("earlier"), "{}", bad[1].reason);
+        assert!(bad[2].reason.contains("earlier"), "{}", bad[2].reason);
     }
 }
