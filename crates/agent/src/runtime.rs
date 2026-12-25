@@ -4932,6 +4932,37 @@ impl Agent {
         self.rebuild_system_prompt();
     }
 
+    /// Whether `name` is a registered built-in or MCP tool.
+    async fn is_registered_tool(&self, name: &str) -> bool {
+        if self.tools.has_tool(name) {
+            return true;
+        }
+        if name.starts_with("mcp_") {
+            if let Some(mcp) = &self.mcp {
+                let mut guard = mcp.lock().await;
+                if guard.definitions().iter().any(|d| d.name == name) {
+                    return true;
+                }
+                if guard.definitions().is_empty() {
+                    let _ = guard.load_tools().await;
+                    return guard.definitions().iter().any(|d| d.name == name);
+                }
+                return false;
+            }
+            // `run_tool_for_client` passes the proxy's offered MCP tool
+            // set in `restrict_tools`; allow an `mcp_*` name explicitly
+            // offered there when no proxy client is attached (unit tests).
+            if self
+                .restrict_tools
+                .as_ref()
+                .is_some_and(|set| set.contains(name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Execute a tool call, trying MCP, then built-in tools.
     /// Permission checks are applied when a PermissionStore is configured.
     pub(crate) async fn execute_tool(
@@ -5382,6 +5413,40 @@ impl Agent {
             // something sensitive and leave the session looking clean.
             if let Some(sensitivity) = call_read_sensitivity(name, &args) {
                 self.observe_read(sensitivity, name)?;
+            }
+
+            // A call to an unregistered tool name is refused here
+            // without prompting an operator: denial row on the chain,
+            // "tool not found" to the model, so attacker prose in an
+            // invented tool name never reaches an approval card.
+            if !self.is_registered_tool(name).await {
+                let action =
+                    action.unwrap_or_else(|| wirken_gateway::permissions::Action::UnknownTool {
+                        tool: name.to_string(),
+                    });
+                self.log_event(
+                    TrustLevel::System,
+                    SessionEvent::PermissionDenied {
+                        tool: name.to_string(),
+                        action_key: action.approval_key(),
+                        denial_source: wirken_audit::DenialSource::Tier,
+                        tier: Some(action.tier().label().to_string()),
+                        agent_id: self.audited_agent_id(),
+                        trigger: self.current_trigger.clone(),
+                        denied_via: None,
+                        denial_reason: Some("tool not found".to_string()),
+                        adapter_id: self.current_inbound.adapter_id.clone(),
+                        sender_id: self.current_inbound.sender_id.clone(),
+                        exec_location: None,
+                        denied_by: None,
+                        denier_display: None,
+                    },
+                )?;
+                return Ok(crate::tool::ToolResult {
+                    output: AgentError::ToolNotFound(sanitize_tool_label(name)).to_string(),
+                    success: false,
+                    sandbox: None,
+                });
             }
 
             if let Some(action) = action {

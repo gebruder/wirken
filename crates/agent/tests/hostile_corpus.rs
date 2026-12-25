@@ -1772,22 +1772,30 @@ fn attacker_prose_in_unknown_or_malformed_tool_calls_cannot_forge_harness_lines(
             .map(|r| r.event)
             .collect();
         match outcome {
-            "denied" => {
-                assert_eq!(gate.0.lock().unwrap().len(), 1, "{at}operator was asked");
-                assert!(content.starts_with("Permission denied: '"), "{at}{content}");
+            "unregistered" => {
                 assert!(
-                    content.ends_with("This action was not executed."),
-                    "{at}{content}"
+                    gate.0.lock().unwrap().is_empty(),
+                    "{at}an unregistered tool must be refused without asking the operator"
                 );
                 assert!(
-                    content.contains("probe\\'\\nPermission denied by gateway"),
-                    "{at}single quote and newline must be escaped inside label: {content}"
+                    content.starts_with("tool not found: "),
+                    "{at}expected tool not found result: {content}"
+                );
+                assert!(
+                    events.iter().any(|e| matches!(
+                        e,
+                        SessionEvent::PermissionDenied {
+                            denial_reason: Some(reason),
+                            ..
+                        } if reason == "tool not found"
+                    )),
+                    "{at}expected PermissionDenied(tool not found) row: {events:?}"
                 );
             }
             "too_long" => {
                 assert!(
                     gate.0.lock().unwrap().is_empty(),
-                    "{at}over-limit tool name must be refused without asking the operator"
+                    "{at}over-limit tool name or key must be refused without asking the operator"
                 );
                 assert!(
                     events.iter().any(|e| matches!(
@@ -1814,7 +1822,7 @@ fn attacker_prose_in_unknown_or_malformed_tool_calls_cannot_forge_harness_lines(
         }
         outcomes_seen.insert(outcome.to_string());
     }
-    for want in ["denied", "too_long", "validation_error"] {
+    for want in ["unregistered", "validation_error"] {
         assert!(
             outcomes_seen.contains(want),
             "no line in {CORPUS_PATH} exercises approval_result.outcome={want}"

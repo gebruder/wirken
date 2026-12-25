@@ -135,8 +135,8 @@ fn ask_delivers_answer_at_prompt_two_after_prompt_one_timed_out() {
         serde_json::json!({
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"function": {"name": "vault_dump_all",
-                "arguments": {}}}],
+            "tool_calls": [{"function": {"name": "memory_read_channel",
+                "arguments": {"channel": "signal"}}}],
         }),
         serde_json::json!({"role": "assistant", "content": "Second handled."}),
     ]);
@@ -347,19 +347,19 @@ fn bare_y_after_prior_timeout_repeats_prompt_and_does_not_approve() {
 #[test]
 fn double_y_at_prompt_one_does_not_approve_prompt_two() {
     let data = tempfile::tempdir().unwrap();
-    // Unregistered Tier 3 tool so approving prompt 1 needs no container image.
+    // Registered Tier 3 tool that needs no container image when approved.
     let model = ScriptedModel::start(vec![
         serde_json::json!({
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"function": {"name": "vault_dump_all",
-                "arguments": {"round": 1}}}],
+            "tool_calls": [{"function": {"name": "memory_read_channel",
+                "arguments": {"channel": "signal"}}}],
         }),
         serde_json::json!({
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"function": {"name": "vault_dump_all",
-                "arguments": {"round": 2}}}],
+            "tool_calls": [{"function": {"name": "memory_read_channel",
+                "arguments": {"channel": "telegram"}}}],
         }),
         serde_json::json!({"role": "assistant", "content": "Done."}),
     ]);

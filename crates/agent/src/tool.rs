@@ -952,6 +952,11 @@ impl ToolRegistry {
         self.tools.values().cloned().collect()
     }
 
+    /// Whether a built-in tool with `name` is registered.
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
     /// Workspace directory in OS path form. The agent uses this to
     /// expand the `<workspace>` token in skill permission paths.
     pub fn workspace(&self) -> &Path {

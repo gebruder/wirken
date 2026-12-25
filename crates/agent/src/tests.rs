@@ -4888,37 +4888,22 @@ mod subagent {
 
     #[tokio::test]
     async fn unknown_tool_is_default_denied_not_ungated() {
-        // A tool name matching no built-in or MCP classification must be
-        // gated, not run ungated. The residual arm in the runtime tier
-        // gate builds an `UnknownTool` (Tier 3)
-        // and routes it through the permission store, so an unapproved
-        // unknown tool returns a permission-denial rather than reaching
-        // dispatch.
+        // A tool name matching no registered built-in or MCP tool is
+        // refused without prompting an operator: denial row on the
+        // chain, "tool not found" to the model.
         let (mut agent, store, _tmp) = make_child_agent_for_clamp_test();
         agent.swap_permissions_for_test(store);
 
         let result = agent
             .execute_tool("totally_unregistered_tool_xyz", "{}")
-            .await;
+            .await
+            .expect("unregistered tool returns a failed ToolResult without prompting");
 
-        match result {
-            Err(crate::error::AgentError::PermissionDeniedCtx(ctx)) => {
-                assert_eq!(ctx.tool_name, "totally_unregistered_tool_xyz");
-                assert_eq!(
-                    ctx.action,
-                    wirken_gateway::permissions::Action::UnknownTool {
-                        tool: "totally_unregistered_tool_xyz".into(),
-                    },
-                    "residual must gate as UnknownTool"
-                );
-                assert_eq!(
-                    ctx.requested_tier,
-                    wirken_gateway::permissions::PermissionTier::Tier3,
-                    "unknown tool must default-deny at Tier 3"
-                );
-            }
-            other => panic!("unknown tool must be default-denied, got {other:?}"),
-        }
+        assert!(!result.success);
+        assert_eq!(
+            result.output,
+            "tool not found: totally_unregistered_tool_xyz"
+        );
     }
 }
 
@@ -18115,10 +18100,9 @@ mod approved_unknown_tool {
         server.await.unwrap();
 
         assert_eq!(result.response, "Done without it.");
-        assert_eq!(
-            *gate.calls.lock().unwrap(),
-            vec!["vault_dump_all".to_string()],
-            "the operator is asked once, about the unknown name"
+        assert!(
+            gate.calls.lock().unwrap().is_empty(),
+            "an unregistered tool must not prompt an operator"
         );
 
         let events: Vec<SessionEvent> = log
@@ -18133,9 +18117,18 @@ mod approved_unknown_tool {
                 .position(pred)
                 .unwrap_or_else(|| panic!("no {what} row: {events:?}"))
         };
-        let approved = at(
-            &|e| matches!(e, SessionEvent::PermissionApproved { .. }),
-            "approval",
+        let denied = at(
+            &|e| {
+                matches!(
+                    e,
+                    SessionEvent::PermissionDenied {
+                        tool,
+                        denial_reason: Some(reason),
+                        ..
+                    } if tool == "vault_dump_all" && reason == "tool not found"
+                )
+            },
+            "denial",
         );
         let failed = at(
             &|e| {
@@ -18156,8 +18149,8 @@ mod approved_unknown_tool {
             "reply",
         );
         assert!(
-            approved < failed && failed < reply,
-            "approval, then the failed result, then the reply: {events:?}"
+            denied < failed && failed < reply,
+            "denial, then the failed result, then the reply: {events:?}"
         );
     }
 }
@@ -18204,7 +18197,7 @@ mod stopped_mid_call {
             "tool_calls": [{
                 "id": "call_held",
                 "type": "function",
-                "function": {"name": "vault_dump_all", "arguments": "{}"},
+                "function": {"name": "memory_read_channel", "arguments": "{\"channel\":\"signal\"}"},
             }],
         })])
         .await;
@@ -22958,8 +22951,8 @@ mod stop_reasons_and_rounds {
         agent.set_approval_gate(gate.clone());
         let result = agent
             .run_tool_as_harness(
-                "no_such_tool",
-                &serde_json::json!({"x": 1}),
+                "memory_read_channel",
+                &serde_json::json!({"channel": "signal"}),
                 "the runner's own step",
             )
             .await
@@ -22967,7 +22960,7 @@ mod stop_reasons_and_rounds {
         assert!(!result.success);
         assert_eq!(
             *gate.calls.lock().unwrap(),
-            vec!["no_such_tool".to_string()]
+            vec!["memory_read_channel".to_string()]
         );
         let events = events(&log, "harness");
         assert!(
@@ -22985,7 +22978,7 @@ mod stop_reasons_and_rounds {
         });
         let (calls, text) = asked.expect("the call is on the log before it runs");
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "no_such_tool");
+        assert_eq!(calls[0].name, "memory_read_channel");
         assert_eq!(text.as_deref(), Some("the runner's own step"));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -23511,7 +23504,7 @@ mod chat_cancel {
             "tool_calls": [{
                 "id": "call_held",
                 "type": "function",
-                "function": {"name": "vault_dump_all", "arguments": "{}"},
+                "function": {"name": "memory_read_channel", "arguments": "{\"channel\":\"signal\"}"},
             }],
         })])
         .await;
@@ -24364,7 +24357,7 @@ mod stop_before_next_model_call {
                 "tool_calls": [{
                     "id": "call_held",
                     "type": "function",
-                    "function": {"name": "vault_dump_all", "arguments": "{}"},
+                    "function": {"name": "memory_read_channel", "arguments": "{\"channel\":\"signal\"}"},
                 }],
             }),
             serde_json::json!({
@@ -24809,7 +24802,7 @@ mod stop_before_next_model_call {
                 "tool_calls": [{
                     "id": "call_wait",
                     "type": "function",
-                    "function": {"name": "vault_dump_all", "arguments": "{}"},
+                    "function": {"name": "memory_read_channel", "arguments": "{\"channel\":\"signal\"}"},
                 }],
             }),
             serde_json::json!({
