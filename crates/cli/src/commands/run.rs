@@ -1821,7 +1821,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 // socket and, for Signal, signal-cli's are the Unix ones
                 // it reaches.
                 #[cfg(target_os = "linux")]
-                let supervision = {
+                let child = {
                     let signal_endpoint = (channel == "signal").then(|| {
                         handoff
                             .peek(&format!("{channel}-endpoint"))
@@ -1846,43 +1846,30 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                             .filter(|e| e.starts_with("http://") || e.starts_with("https://")),
                         _ => None,
                     };
-                    match super::child_confine::confine(
-                        &mut cmd,
-                        &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
-                        super::child_confine::adapter_sockets(&sock, signal_unix.as_deref()),
-                        super::child_confine::adapter_ip_policy(
-                            &adapter_id,
-                            endpoint_url.as_deref(),
-                        ),
-                        Arc::new(|_: &std::path::Path| {}),
-                    ) {
-                        Ok(supervision) => supervision,
-                        Err(e) => {
-                            // On Linux, Landlock confinement is mandatory:
-                            // refuse to start an unconfined adapter.
-                            tracing::error!(
-                                "adapter {adapter_id} refused: Landlock confinement unavailable: {e}"
-                            );
-                            return Err(std::io::Error::other(format!(
-                                "adapter {adapter_id} refused: Landlock confinement unavailable: {e}"
-                            )));
-                        }
-                    }
+                    spawn_confined_adapter_with(&mut cmd, handoff, &adapter_id, |cmd| {
+                        super::child_confine::confine(
+                            cmd,
+                            &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
+                            super::child_confine::adapter_sockets(&sock, signal_unix.as_deref()),
+                            super::child_confine::adapter_ip_policy(
+                                &adapter_id,
+                                endpoint_url.as_deref(),
+                            ),
+                            Arc::new(|_: &std::path::Path| {}),
+                        )
+                    })?
                 };
-                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-                let mut child = adapter_handoff::spawn_with_handoff(&mut cmd, handoff)?;
-                #[cfg(target_os = "linux")]
-                if let Err(e) = supervision.start() {
-                    let _ = child.start_kill();
-                    return Err(std::io::Error::other(format!("adapter not started: {e}")));
-                }
                 #[cfg(not(target_os = "linux"))]
-                record_adapter_unconfined(
-                    restart_log.as_ref(),
-                    &adapter_id,
-                    &channel,
-                    "Landlock confinement is only available on Linux",
-                );
+                let child = {
+                    let child = adapter_handoff::spawn_with_handoff(&mut cmd, handoff)?;
+                    record_adapter_unconfined(
+                        restart_log.as_ref(),
+                        &adapter_id,
+                        &channel,
+                        "Landlock confinement is only available on Linux",
+                    );
+                    child
+                };
                 Ok(child)
             };
             supervise_adapter(
@@ -4247,6 +4234,39 @@ fn mcp_proxy_handoff(
 /// server holds for the injected credential `name`.
 fn placeholder_name(name: &str) -> String {
     format!("{name} (placeholder)")
+}
+
+/// Confine `cmd`, spawn it with `handoff`, and start its connect
+/// supervision. On Linux, Landlock confinement is mandatory: if
+/// `confine_fn` fails, the adapter is never spawned and an error is
+/// returned.
+#[cfg(target_os = "linux")]
+fn spawn_confined_adapter_with<F>(
+    cmd: &mut Command,
+    handoff: adapter_handoff::Handoff,
+    adapter_id: &str,
+    confine_fn: F,
+) -> std::io::Result<tokio::process::Child>
+where
+    F: FnOnce(&mut Command) -> Result<super::child_confine::Supervision, String>,
+{
+    let supervision = match confine_fn(cmd) {
+        Ok(supervision) => supervision,
+        Err(e) => {
+            // On Linux, Landlock confinement is mandatory:
+            // refuse to start an unconfined adapter.
+            tracing::error!("adapter {adapter_id} refused: Landlock confinement unavailable: {e}");
+            return Err(std::io::Error::other(format!(
+                "adapter {adapter_id} refused: Landlock confinement unavailable: {e}"
+            )));
+        }
+    };
+    let mut child = adapter_handoff::spawn_with_handoff(cmd, handoff)?;
+    if let Err(e) = supervision.start() {
+        let _ = child.start_kill();
+        return Err(std::io::Error::other(format!("adapter not started: {e}")));
+    }
+    Ok(child)
 }
 
 /// Record that an adapter started without OS confinement (non-Linux
@@ -9971,6 +9991,36 @@ mod proxy_handoff_tests {
                 && platform == std::env::consts::OS
                 && reason.contains("Landlock")
         )));
+    }
+
+    /// On Linux, a failed confinement aborts adapter start without
+    /// spawning the adapter process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_confine_aborts_adapter_start_on_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("adapter-ran");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(format!("touch {}", marker.display()))
+            .stdin(std::process::Stdio::piped());
+        let err = super::spawn_confined_adapter_with(
+            &mut cmd,
+            crate::commands::adapter_handoff::Handoff::default(),
+            "slack",
+            |_| Err("the kernel offers Landlock ABI 1, and the rules need 3".into()),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("adapter slack refused: Landlock confinement unavailable"),
+            "{msg}"
+        );
+        assert!(msg.contains("Landlock ABI 1"), "{msg}");
+        assert!(
+            !marker.exists(),
+            "adapter process must not spawn when confinement fails"
+        );
     }
 
     /// A credential bound to a model provider is never handed to the
