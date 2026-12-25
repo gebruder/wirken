@@ -41,7 +41,7 @@ const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// It names the behaviour of `wirken lyrik`: its subcommands, flags, run
 /// output and the fields of `findings.json` outside the tag-pinned
 /// schema. The schema has its own version.
-pub(crate) const LYRIK_VERSION: &str = "1.0.1";
+pub(crate) const LYRIK_VERSION: &str = "1.1.0";
 
 // ---------------------------------------------------------------------------
 // `wirken lyrik run`
@@ -10958,7 +10958,7 @@ mod tests {
         );
         let lines: Vec<&str> = summary.lines().collect();
         assert_eq!(lines.len(), 9, "{summary}");
-        assert_eq!(lines[0], "Lyrik 1.0.1 run r1 on /t");
+        assert_eq!(lines[0], "Lyrik 1.1.0 run r1 on /t");
         assert!(lines[1].starts_with("  target   HEAD abc123, tracked-file state unknown: "));
         assert!(!summary.contains('\x1b'), "{summary}");
         assert!(lines[1].contains("\\nSign off"), "{summary}");
@@ -13040,7 +13040,7 @@ mod tests {
     /// price entry, before the run starts.
     #[test]
     fn the_signoff_banner_shows_the_cost_ceiling_and_a_missing_price() {
-        let summary = "Lyrik 1.0.1 run r1 on /t\n  walks    sink-walk\n  Nothing leaves this host but calls to the model.";
+        let summary = "Lyrik 1.1.0 run r1 on /t\n  walks    sink-walk\n  Nothing leaves this host but calls to the model.";
         let with = super::with_cost_lines(
             summary,
             &super::super::lyrik_cost::banner_lines(
@@ -13161,7 +13161,7 @@ mod tests {
     /// opens the run. The field is outside the pinned schema.
     #[test]
     fn findings_and_the_run_started_row_carry_the_lyrik_version() {
-        assert_eq!(super::LYRIK_VERSION, "1.0.1");
+        assert_eq!(super::LYRIK_VERSION, "1.1.0");
         let tmp = tempdir().unwrap();
         let read = |p: &std::path::Path| -> serde_json::Value {
             serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
@@ -13170,7 +13170,7 @@ mod tests {
         let empty = tmp.path().join("empty.json");
         super::write_empty_findings(&empty, "r1", &super::Extras::new()).unwrap();
         let body = read(&empty);
-        assert_eq!(body["lyrik_version"], "1.0.1");
+        assert_eq!(body["lyrik_version"], "1.1.0");
         assert_eq!(body["schema_version"], "1.1");
 
         let staged = tmp.path().join("staged");
@@ -13178,7 +13178,7 @@ mod tests {
         std::fs::write(staged.join("a.json"), r#"{"class":"auth"}"#).unwrap();
         let plain = tmp.path().join("plain.json");
         super::aggregate_findings(&staged, &plain, "r1").unwrap();
-        assert_eq!(read(&plain)["lyrik_version"], "1.0.1");
+        assert_eq!(read(&plain)["lyrik_version"], "1.1.0");
 
         let started = super::run_started_detail(
             std::path::Path::new("/t"),
@@ -13187,7 +13187,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(started["lyrik_version"], "1.0.1");
+        assert_eq!(started["lyrik_version"], "1.1.0");
         assert_eq!(started["driver_version"], env!("CARGO_PKG_VERSION"));
 
         let schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
