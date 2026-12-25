@@ -2188,6 +2188,9 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     for (agent_id, grants) in exec_grants {
         factory.set_exec_grants(&agent_id, grants);
     }
+    factory.set_provider_hosts(wirken_gateway::config::configured_provider_hosts(
+        &cfg.data_dir,
+    ));
 
     // Every model key named by a vault entry is read from the vault on
     // each call, so a rotation or a removal takes effect at the next one.

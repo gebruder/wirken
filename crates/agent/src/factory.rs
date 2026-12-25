@@ -423,6 +423,10 @@ pub struct AgentFactory {
     /// [`Self::attach_budget`]; absent means the budget gate is a
     /// no-op.
     budget_wiring: std::sync::RwLock<Option<BudgetWiring>>,
+    /// Configured model-provider hostnames (from `provider.json`,
+    /// `agent_config.db`, and `proxy.json`) refused on sandboxed `exec`
+    /// egress even under a `"*"` allowlist.
+    provider_hosts: std::sync::RwLock<Vec<String>>,
     /// What this factory wakes agents for. See [`FactoryPurpose`].
     purpose: FactoryPurpose,
     cache: StdMutex<LruCache<String, Arc<AsyncMutex<Agent>>>>,
@@ -436,6 +440,33 @@ pub struct AgentFactory {
 }
 
 impl AgentFactory {
+    /// Record the configured model-provider hostnames that every woken
+    /// agent's sandboxed `exec` egress must refuse, even under `"*"`.
+    pub fn set_provider_hosts(&self, hosts: Vec<String>) {
+        if let Ok(mut g) = self.provider_hosts.write() {
+            *g = hosts;
+        }
+    }
+
+    fn all_provider_hosts(&self) -> Vec<String> {
+        let mut hosts: std::collections::BTreeSet<String> = self
+            .provider_hosts
+            .read()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        for cfg in self.static_configs.values() {
+            if let Some(h) = wirken_gateway::config::host_from_url(&cfg.llm_config.base_url) {
+                hosts.insert(h);
+            }
+            for ov in cfg.channel_overrides.values() {
+                if let Some(h) = wirken_gateway::config::host_from_url(&ov.llm_config.base_url) {
+                    hosts.insert(h);
+                }
+            }
+        }
+        hosts.into_iter().collect()
+    }
+
     /// Borrow the session log every waked agent appends to.
     ///
     /// The gateway needs it for rows that belong to a conversation
@@ -557,6 +588,7 @@ impl AgentFactory {
             max_spawns_per_round: Default::default(),
             http_rates: Default::default(),
             exec_grants: Default::default(),
+            provider_hosts: Default::default(),
             leak_matcher: std::sync::RwLock::new(
                 Arc::new(wirken_gateway::leak::LeakMatcher::new()),
             ),
@@ -1296,6 +1328,7 @@ impl AgentFactory {
         agent.attach_factory(self.weak());
         agent.attach_subagent_ceilings(cfg.allowed_subagents.clone());
         agent.set_channel_egress(cfg.channel_egress.clone());
+        agent.set_provider_hosts(self.all_provider_hosts());
         if let Some(store) = self.imported_store.read().ok().and_then(|g| g.clone()) {
             agent.set_imported_store(store);
         }

@@ -3509,6 +3509,10 @@ pub enum SandboxEgressDenyReason {
     /// credential is bound to. The server reaches it only through the
     /// injected route.
     InjectedHost,
+    /// The host is a configured model-provider endpoint. Sandboxed
+    /// `exec` and contained MCP servers may not reach provider hosts
+    /// directly through egress, even under a `*` allowlist.
+    ProviderHost,
 }
 
 /// Why a request on a contained MCP server's injected route was

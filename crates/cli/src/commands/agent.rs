@@ -201,6 +201,9 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     // itself gets no persisted grants and prompts for every Tier 2
     // action.
     agent.set_agent_id("default");
+    agent.set_provider_hosts(wirken_gateway::config::configured_provider_hosts(
+        &cfg.data_dir,
+    ));
 
     // Attach the stdin approval gate when (and only when) stdin is
     // a TTY. A piped / redirected `wirken ask` keeps the unmediated
@@ -345,6 +348,9 @@ async fn send_with_agent_config(
     // another agent's grants is the failure this whole argument split
     // exists to prevent.
     agent.set_agent_id(agent_cfg.id.clone());
+    agent.set_provider_hosts(wirken_gateway::config::configured_provider_hosts(
+        &cfg.data_dir,
+    ));
     if AgentConfigStore::open(&cfg.agent_config_db_path())
         .and_then(|store| store.exempt_exec_mcp_output(&agent_cfg.id))
         .unwrap_or(false)
@@ -441,6 +447,9 @@ async fn send_on_plan(
         Arc::new(Mutex::new(perms)),
     )?;
     agent.set_agent_id(agent_id.to_string());
+    agent.set_provider_hosts(wirken_gateway::config::configured_provider_hosts(
+        &cfg.data_dir,
+    ));
     if super::oauth_scope::stdin_is_tty() {
         agent.set_approval_gate(std::sync::Arc::new(
             super::stdin_approval::StdinApprovalGate::new(),

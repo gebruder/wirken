@@ -140,6 +140,21 @@ impl SandboxEgressMode {
 pub struct SandboxEgressPolicy {
     pub mode: SandboxEgressMode,
     pub domains: AllowSet,
+    /// Configured model-provider hostnames (lowercase, no trailing dot)
+    /// that sandboxed `exec` may never reach directly, even when
+    /// `domains` is `"*"` or explicitly lists them.
+    pub provider_hosts: Vec<String>,
+}
+
+/// Whether `host` matches any hostname in `provider_hosts`, compared as
+/// DNS compares names (ASCII case-insensitive, trailing root dot
+/// ignored).
+pub fn is_provider_host(host: &str, provider_hosts: &[String]) -> bool {
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    provider_hosts.iter().any(|p| {
+        let p = p.strip_suffix('.').unwrap_or(p);
+        !p.is_empty() && p.eq_ignore_ascii_case(bare)
+    })
 }
 
 impl SandboxEgressPolicy {
@@ -149,6 +164,7 @@ impl SandboxEgressPolicy {
         Self {
             mode: SandboxEgressMode::None,
             domains: AllowSet::Set(Default::default()),
+            provider_hosts: Vec::new(),
         }
     }
 
@@ -157,6 +173,7 @@ impl SandboxEgressPolicy {
         Self {
             mode: SandboxEgressMode::Allowlist,
             domains,
+            provider_hosts: Vec::new(),
         }
     }
 
@@ -174,7 +191,11 @@ impl SandboxEgressPolicy {
         } else {
             AllowSet::Set(domains.iter().cloned().collect())
         };
-        Self { mode, domains }
+        Self {
+            mode,
+            domains,
+            provider_hosts: Vec::new(),
+        }
     }
 
     /// Resolve the policy for `channel` from an agent's per-channel
@@ -214,6 +235,9 @@ pub fn check_target(
         return Err(SandboxEgressDenyReason::ModeNone);
     }
     check_shape(host, port, kind)?;
+    if is_provider_host(host, &policy.provider_hosts) {
+        return Err(SandboxEgressDenyReason::ProviderHost);
+    }
     match policy.mode {
         SandboxEgressMode::Open => Ok(()),
         SandboxEgressMode::Allowlist => {
@@ -598,6 +622,7 @@ mod tests {
         let policy = SandboxEgressPolicy {
             mode: SandboxEgressMode::None,
             domains: AllowSet::Wildcard,
+            provider_hosts: Vec::new(),
         };
         assert_eq!(
             check_target(&policy, "example.com", 443, RequestKind::Connect),
@@ -650,6 +675,7 @@ mod tests {
         let policy = SandboxEgressPolicy {
             mode: SandboxEgressMode::Open,
             domains: AllowSet::Wildcard,
+            provider_hosts: Vec::new(),
         };
         assert_eq!(
             check_target(&policy, "169.254.169.254", 443, RequestKind::Connect),
@@ -691,6 +717,7 @@ mod tests {
         let policy = SandboxEgressPolicy {
             mode: SandboxEgressMode::Open,
             domains: AllowSet::Set(BTreeSet::new()),
+            provider_hosts: Vec::new(),
         };
         assert_eq!(
             check_target(&policy, "anything.example.com", 443, RequestKind::Connect),
@@ -828,5 +855,84 @@ mod tests {
                 .await
                 .allowed
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allowlist_and_wildcard_refuse_configured_provider_hosts_and_record_host_and_method() {
+        use wirken_sandbox::egress::EgressDecider;
+        for domains in [vec!["api.anthropic.com".to_string()], vec!["*".to_string()]] {
+            let mut policy = SandboxEgressPolicy::from_config("allowlist", &domains);
+            policy.provider_hosts = vec!["api.anthropic.com".to_string()];
+            for spelling in [
+                "api.anthropic.com",
+                "API.Anthropic.com",
+                "api.anthropic.com.",
+            ] {
+                assert_eq!(
+                    check_target(&policy, spelling, 443, RequestKind::Connect),
+                    Err(SandboxEgressDenyReason::ProviderHost),
+                    "{spelling} under {domains:?}"
+                );
+            }
+            assert_eq!(
+                check_target(&policy, "pypi.org", 443, RequestKind::Connect),
+                if domains == ["*"] {
+                    Ok(())
+                } else {
+                    Err(SandboxEgressDenyReason::NotAllowed)
+                }
+            );
+        }
+
+        // Verdict row carries host, method, and ProviderHost reason.
+        let log: Arc<dyn SessionLog> =
+            Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
+        let handle = log.handle_for(wirken_audit::SessionId::new("a/slack/1"));
+        let mut policy = SandboxEgressPolicy::from_config("allowlist", &["*".to_string()]);
+        policy.provider_hosts = vec!["api.anthropic.com".to_string()];
+        let ctx = SandboxEgressContext {
+            policy,
+            attribution: SandboxEgressAttribution {
+                agent_id: "a".into(),
+                channel: Some("slack".into()),
+                ..Default::default()
+            },
+            audit: Some(SandboxEgressAudit {
+                log: log.clone(),
+                handle: handle.clone(),
+            }),
+            observed: Default::default(),
+            approval: None,
+        };
+        let verdict = ctx
+            .decide(
+                "api.anthropic.com",
+                443,
+                RequestKind::Connect,
+                RequestSeen {
+                    method: "CONNECT",
+                    path: "",
+                },
+            )
+            .await;
+        assert_eq!(
+            verdict,
+            Verdict::deny(SandboxEgressDenyReason::ProviderHost)
+        );
+        ctx.record("api.anthropic.com", 443, "CONNECT", &verdict)
+            .unwrap();
+        let rows = log.get_since(&handle, 0).unwrap();
+        assert!(rows.iter().any(|r| matches!(
+            &r.event,
+            SessionEvent::SandboxEgressVerdict {
+                host,
+                port: 443,
+                method: Some(method),
+                allowed: false,
+                reason: Some(SandboxEgressDenyReason::ProviderHost),
+                ..
+            } if host == "api.anthropic.com" && method == "CONNECT"
+        )));
     }
 }

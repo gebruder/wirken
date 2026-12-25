@@ -534,6 +534,9 @@ pub struct Agent {
     /// `AgentConfig`. Empty means no channel has egress, which is
     /// the deny posture for every turn.
     channel_egress: BTreeMap<String, wirken_gateway::agent_config::ChannelEgress>,
+    /// Configured model-provider hostnames refused on sandboxed `exec`
+    /// egress even when the channel allowlist is `"*"`.
+    provider_hosts: Vec<String>,
     /// Spawn-call depth, set on a freshly woken child by the
     /// parent's spawn intercept (parent depth + 1).
     /// 0 for the top-level agent. Capped at [`MAX_SUBAGENT_DEPTH`].
@@ -1018,6 +1021,7 @@ impl Agent {
             factory: None,
             allowed_subagents: BTreeMap::new(),
             channel_egress: BTreeMap::new(),
+            provider_hosts: Vec::new(),
             memory_store: None,
             imported_store: None,
             imported_search_key: None,
@@ -1148,6 +1152,7 @@ impl Agent {
             factory: None,
             allowed_subagents: BTreeMap::new(),
             channel_egress: BTreeMap::new(),
+            provider_hosts: Vec::new(),
             memory_store: None,
             imported_store: None,
             imported_search_key: None,
@@ -1951,6 +1956,29 @@ impl Agent {
         self.install_sandbox_egress();
     }
 
+    /// Install the configured model-provider hostnames that sandboxed
+    /// `exec` egress must refuse, even under a `"*"` allowlist.
+    pub fn set_provider_hosts(&mut self, hosts: impl IntoIterator<Item = String>) {
+        let mut merged: BTreeSet<String> = hosts
+            .into_iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if let Some(own) = wirken_gateway::config::host_from_url(&self.llm.config().base_url) {
+            merged.insert(own);
+        }
+        self.provider_hosts = merged.into_iter().collect();
+        self.install_sandbox_egress();
+    }
+
+    fn effective_provider_hosts(&self) -> Vec<String> {
+        let mut merged: BTreeSet<String> = self.provider_hosts.iter().cloned().collect();
+        if let Some(own) = wirken_gateway::config::host_from_url(&self.llm.config().base_url) {
+            merged.insert(own);
+        }
+        merged.into_iter().collect()
+    }
+
     /// Install the imported-archive store. Called by the factory at
     /// wake time when the CLI attached one. An agent woken without it
     /// has imported tools that read nothing.
@@ -2087,10 +2115,11 @@ impl Agent {
     /// context rather than from anything the sandboxed process can
     /// influence.
     fn install_sandbox_egress(&self) {
-        let policy = crate::sandbox_egress::SandboxEgressPolicy::for_channel(
+        let mut policy = crate::sandbox_egress::SandboxEgressPolicy::for_channel(
             self.current_inbound.channel.as_deref(),
             &self.channel_egress,
         );
+        policy.provider_hosts = self.effective_provider_hosts();
         self.tools
             .set_sandbox_egress(crate::sandbox_egress::SandboxEgressContext {
                 policy,

@@ -329,6 +329,7 @@ mod tests {
         let open = SandboxEgressPolicy {
             mode: SandboxEgressMode::Open,
             domains: AllowSet::Set(BTreeSet::new()),
+            provider_hosts: Vec::new(),
         };
         let loc = describe(&config(SandboxMode::ExecOnly, false), Some(&open), "davi");
         assert_eq!(

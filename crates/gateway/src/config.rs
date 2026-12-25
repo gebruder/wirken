@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Gateway configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +263,176 @@ mod data_dir_tests {
         // whatever the ambient environment happens to be, so it needs
         // no override to be meaningful.
         assert_eq!(GatewayConfig::default().data_dir, default_data_dir());
+    }
+}
+
+/// Extract a normalized DNS hostname from a URL string (lowercase,
+/// trailing root dot stripped, IPv6 brackets stripped). Returns `None`
+/// for empty or unparseable URLs.
+pub fn host_from_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    (!bare.is_empty()).then(|| bare.to_ascii_lowercase())
+}
+
+/// Default API host for a named provider when no explicit `base_url`
+/// is written in `provider.json`.
+fn default_provider_host(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("api.anthropic.com"),
+        "openai" => Some("api.openai.com"),
+        "gemini" => Some("generativelanguage.googleapis.com"),
+        "tinfoil" => Some("inference.tinfoil.sh"),
+        "ollama" => Some("localhost"),
+        _ => None,
+    }
+}
+
+/// Every model-provider hostname configured under `data_dir`:
+/// - `provider.json` (`base_url`, provider default when absent, and
+///   each `channel_overrides.<channel>.base_url` / provider default);
+/// - `agent_config.db` (every registered agent's `base_url`, plus
+///   `api.anthropic.com` for plan-mode agents);
+/// - `proxy.json` (every upstream's `base_url`).
+///
+/// Returned sorted, deduplicated, lowercase, without trailing root
+/// dots. Sandboxed `exec` and contained MCP servers refuse these hosts
+/// on egress even when their allowlist is `"*"`.
+pub fn configured_provider_hosts(data_dir: &Path) -> Vec<String> {
+    fn record_url(hosts: &mut BTreeSet<String>, url: &str) {
+        if let Some(h) = host_from_url(url) {
+            hosts.insert(h);
+        }
+    }
+    let mut hosts = BTreeSet::new();
+
+    // 1. provider.json (+ channel_overrides)
+    if let Ok(body) = std::fs::read_to_string(data_dir.join("provider.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+    {
+        if let Some(u) = val
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            record_url(&mut hosts, u);
+        } else if let Some(p) = val.get("provider").and_then(|v| v.as_str())
+            && let Some(h) = default_provider_host(p)
+        {
+            hosts.insert(h.to_string());
+        }
+        if let Some(overrides) = val.get("channel_overrides").and_then(|v| v.as_object()) {
+            for ov in overrides.values() {
+                if let Some(u) = ov
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    record_url(&mut hosts, u);
+                } else if let Some(p) = ov.get("provider").and_then(|v| v.as_str())
+                    && let Some(h) = default_provider_host(p)
+                {
+                    hosts.insert(h.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. agent_config.db
+    let agent_db = data_dir.join("agent_config.db");
+    if agent_db.exists()
+        && let Ok(store) = crate::agent_config::AgentConfigStore::open(&agent_db)
+        && let Ok(agents) = store.list()
+    {
+        for agent in agents {
+            if agent.auth.is_plan() {
+                hosts.insert("api.anthropic.com".to_string());
+            }
+            if !agent.base_url.trim().is_empty() {
+                record_url(&mut hosts, &agent.base_url);
+            } else if let Some(h) = default_provider_host(&agent.provider) {
+                hosts.insert(h.to_string());
+            }
+        }
+    }
+
+    // 3. proxy.json upstreams
+    if let Ok(Some(cfg)) = crate::proxy::ProxyConfig::load(data_dir) {
+        for upstream in cfg.upstreams.values() {
+            record_url(&mut hosts, &upstream.base_url);
+        }
+    }
+
+    hosts.into_iter().collect()
+}
+
+#[cfg(test)]
+mod provider_host_tests {
+    use super::*;
+
+    #[test]
+    fn configured_provider_hosts_collects_provider_agents_and_proxy_upstreams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::fs::write(
+            d.join("provider.json"),
+            serde_json::json!({
+                "provider": "anthropic",
+                "base_url": "https://api.anthropic.com.",
+                "channel_overrides": {
+                    "slack": {"provider": "openai", "base_url": "https://API.OpenAI.com/v1"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let agents =
+            crate::agent_config::AgentConfigStore::open(&d.join("agent_config.db")).unwrap();
+        agents
+            .register(&crate::agent_config::AgentConfig {
+                id: "a".into(),
+                name: "a".into(),
+                provider: "custom".into(),
+                model: "m".into(),
+                base_url: "https://models.internal.example/v1".into(),
+                api_key_credential: String::new(),
+                channels: Vec::new(),
+                allowed_subagents: Default::default(),
+                tools_enabled: None,
+                preset: None,
+                channel_egress: Default::default(),
+                auth: Default::default(),
+            })
+            .unwrap();
+        std::fs::write(
+            d.join("proxy.json"),
+            serde_json::json!({
+                "upstreams": {
+                    "gem": {
+                        "provider": "gemini",
+                        "base_url": "https://generativelanguage.googleapis.com/v1beta"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hosts = configured_provider_hosts(d);
+        assert_eq!(
+            hosts,
+            vec![
+                "api.anthropic.com",
+                "api.openai.com",
+                "generativelanguage.googleapis.com",
+                "models.internal.example",
+            ]
+        );
     }
 }
 
