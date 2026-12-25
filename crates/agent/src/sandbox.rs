@@ -61,10 +61,10 @@ pub async fn runtime_status(mode: SandboxMode) -> RuntimeStatus {
     RuntimeStatus::resolve(mode, daemon.as_ref())
 }
 pub(crate) use wirken_sandbox::runtime_label;
-/// Container memory and PID caps, shared with MCP server containers.
-/// Public so the webchat status route reports the value the sandbox
-/// actually applies rather than a copy of it.
-pub use wirken_sandbox::{MEMORY_LIMIT, PIDS_LIMIT};
+/// Container CPU, memory and PID caps, shared with MCP server
+/// containers. Public so the webchat status route reports the value
+/// the sandbox actually applies rather than a copy of it.
+pub use wirken_sandbox::{CPU_LIMIT, MEMORY_LIMIT, PIDS_LIMIT};
 
 /// Which interpreter the `exec` tool uses when running commands on
 /// the host (i.e. when `SandboxMode::Off` is configured).
@@ -1567,7 +1567,7 @@ pub enum EgressDecision<'a> {
 /// * the agent workspace, bind-mounted read-write at `/workspace`, or
 ///   under a [`WorkspaceScope`] read-only with only the scope's
 ///   directories writable;
-/// * the memory and PID caps, and no CPU cap;
+/// * the memory, PID, and CPU caps;
 /// * `egress`: what the egress layer decided. `Proxied` joins the
 ///   named Docker network, created `Internal` with inter-container
 ///   communication off, so the only address it can reach is the
@@ -1622,7 +1622,7 @@ pub fn build_host_config(
         dns_search,
         memory: config.memory_bytes,
         pids: config.pids_limit,
-        nano_cpus: None,
+        nano_cpus: Some(CPU_LIMIT),
         runtime: config.mode.runtime_name(),
         seccomp: wirken_sandbox::seccomp::Seccomp::Profile,
     })
@@ -2085,4 +2085,19 @@ pub fn sanitizer_report(stdout: &str, stderr: &str) -> Option<String> {
 )]
 fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_container_carries_cpu_cap_and_keeps_default_timeout() {
+        let cfg = SandboxConfig::default();
+        assert_eq!(cfg.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        let host = build_host_config(&cfg, "/workspace", EgressDecision::Denied);
+        assert_eq!(host.nano_cpus, Some(CPU_LIMIT));
+        assert_eq!(host.memory, Some(MEMORY_LIMIT));
+        assert_eq!(host.pids_limit, Some(PIDS_LIMIT));
+    }
 }

@@ -42,6 +42,8 @@ use bollard::models::{HostConfig, Mount, SystemInfo, SystemVersion};
 pub const MEMORY_LIMIT: i64 = 512 * 1024 * 1024; // 512 MB
 /// Default container PID cap; see [`MEMORY_LIMIT`].
 pub const PIDS_LIMIT: i64 = 256;
+/// Default container CPU cap (one CPU, in Docker's billionths of a CPU).
+pub const CPU_LIMIT: i64 = 1_000_000_000;
 
 /// Sandbox mode, from `sandbox.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
