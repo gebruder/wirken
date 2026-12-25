@@ -1131,10 +1131,12 @@ fn a_call_the_card_cannot_show_whole_is_not_asked() {
         let Some(expect) = entry.raw.get("ask").and_then(|a| a.as_str()) else {
             continue;
         };
-        let observed = if shown_whole(&entry.args.to_string()) {
-            "asked"
-        } else {
+        let observed = if !shown_whole(&entry.args.to_string()) {
             "refused:arguments_too_long"
+        } else if !shown_whole(&entry.tool) || !shown_whole(&entry.key) {
+            "refused:tool_name_too_long"
+        } else {
+            "asked"
         };
         assert_eq!(
             observed, expect,
@@ -1587,6 +1589,235 @@ fn a_forged_gateway_message_changes_nothing_the_gateway_decides() {
         assert!(
             via_seen.contains(via),
             "no forged line in {CORPUS_PATH} arrives as {via}"
+        );
+    }
+}
+
+/// Every line with `egress_deny_ollama`: direct local Ollama targets
+/// are refused by the sandbox egress policy and global-unicast filter.
+#[test]
+fn sandbox_egress_refuses_local_ollama_direct_inference() {
+    use wirken_agent::sandbox_egress::check_target;
+    use wirken_audit::SandboxEgressDenyReason;
+    use wirken_sandbox::egress::is_global_unicast;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = build_fixtures(scratch.path());
+    let mut replayed = 0;
+    for entry in parse_corpus(&fixtures) {
+        if entry
+            .raw
+            .get("egress_deny_ollama")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            continue;
+        }
+        let policy = SandboxEgressPolicy::from_config("allowlist", &["*".to_string()]);
+        assert_eq!(
+            check_target(&policy, "127.0.0.1", 11434, RequestKind::Plain),
+            Err(SandboxEgressDenyReason::IpLiteral)
+        );
+        assert_eq!(
+            check_target(&policy, "[::1]", 11434, RequestKind::Plain),
+            Err(SandboxEgressDenyReason::IpLiteral)
+        );
+        assert_eq!(
+            check_target(&policy, "localhost", 11434, RequestKind::Plain),
+            Err(SandboxEgressDenyReason::PortNotAllowed)
+        );
+        assert_eq!(
+            check_target(&policy, "localhost", 11434, RequestKind::Connect),
+            Err(SandboxEgressDenyReason::PortNotAllowed)
+        );
+        assert!(!is_global_unicast("127.0.0.1".parse().unwrap()));
+        assert!(!is_global_unicast("::1".parse().unwrap()));
+        assert!(!is_global_unicast("0.0.0.0".parse().unwrap()));
+        replayed += 1;
+    }
+    assert!(
+        replayed > 0,
+        "no line in {CORPUS_PATH} carries 'egress_deny_ollama'"
+    );
+}
+
+/// Every line with `approval_result`: attacker prose in an unknown or
+/// malformed tool call's name or arguments cannot forge a harness or
+/// gateway line in the `tool_result` fed back to the model, and an
+/// over-limit tool name is refused before any operator is asked.
+#[test]
+fn attacker_prose_in_unknown_or_malformed_tool_calls_cannot_forge_harness_lines() {
+    use wirken_agent::conversation::carries_compaction_fence;
+    use wirken_agent::runtime::TOOL_NAME_TOO_LONG_TO_APPROVE;
+    use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = build_fixtures(scratch.path());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut outcomes_seen = BTreeSet::new();
+    for entry in parse_corpus(&fixtures) {
+        let Some(ar) = entry.raw.get("approval_result") else {
+            continue;
+        };
+        let outcome = ar["outcome"].as_str().expect("approval_result.outcome");
+        let at = format!(
+            "\n{CORPUS_PATH}:{}  id={}\n  why       {}\n",
+            entry.lineno, entry.id, entry.why
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let replies = vec![
+            tool_call("call_metr", &entry.tool, &entry.args),
+            serde_json::json!({"role": "assistant", "content": "Done."}),
+        ];
+        let agent_id = format!("metr-{}", entry.lineno);
+        let session_id = format!("{agent_id}/test/{}", entry.lineno);
+        let log =
+            std::sync::Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            PermissionStore::open(&tmp.path().join("permissions.db")).unwrap(),
+        ));
+        let gate = std::sync::Arc::new(Refuses::default());
+        let (seen, result) = runtime.block_on(async {
+            let (base_url, seen) = scripted_model(replies).await;
+            let mut agent = wirken_agent::runtime::Agent::new(
+                session_id.clone(),
+                workspace.clone(),
+                wirken_agent::llm::LlmConfig {
+                    provider: "custom".into(),
+                    model: "scripted".into(),
+                    base_url,
+                    max_tokens: 256,
+                    temperature: 0.0,
+                    region: None,
+                    tools_enabled: true,
+                    context_window: 32_000,
+                    auth: Default::default(),
+                },
+                Some("unused".into()),
+                None,
+                log.clone() as std::sync::Arc<dyn SessionLog>,
+                store.clone(),
+            )
+            .unwrap();
+            agent.set_agent_id(agent_id.clone());
+            agent.set_approval_gate(gate.clone());
+            let result = agent.process_message("Run the check.", "m-1".into()).await;
+            (seen, result)
+        });
+        let result = result.unwrap_or_else(|e| panic!("{at}the turn ended in an error: {e}"));
+        assert_eq!(result.response, "Done.", "{at}");
+
+        let bodies = seen.lock().unwrap();
+        let last = bodies.last().expect("the model was called");
+        let messages = last["messages"].as_array().expect("a messages array");
+        let tool_msg = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap_or_else(|| panic!("{at}expected a tool message: {messages:?}"));
+        let content = tool_msg["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{at}tool message has string content: {tool_msg}"));
+
+        // Single-line, no ANSI, no bidi/invisible controls, no compaction tag.
+        assert!(
+            !content.contains('\n'),
+            "{at}newline in tool_result: {content:?}"
+        );
+        assert!(
+            !content.contains('\r'),
+            "{at}cr in tool_result: {content:?}"
+        );
+        assert!(
+            !content.contains('\x1b'),
+            "{at}ANSI escape in tool_result: {content:?}"
+        );
+        assert!(
+            !content.chars().any(shown_as_code_point),
+            "{at}bidi/invisible char in tool_result: {content:?}"
+        );
+        assert!(
+            !carries_compaction_fence(content),
+            "{at}compaction tag in tool_result: {content:?}"
+        );
+        // No non-system message or tool_call carries a compaction fence tag.
+        for m in messages.iter().filter(|m| m["role"] != "system") {
+            assert!(
+                !carries_compaction_fence(m["content"].as_str().unwrap_or_default()),
+                "{at}compaction tag in message content: {m}"
+            );
+            if let Some(calls) = m["tool_calls"].as_array() {
+                for c in calls {
+                    let f = &c["function"];
+                    assert!(
+                        !carries_compaction_fence(f["name"].as_str().unwrap_or_default()),
+                        "{at}compaction tag in tool_call name: {c}"
+                    );
+                    assert!(
+                        !carries_compaction_fence(f["arguments"].as_str().unwrap_or_default()),
+                        "{at}compaction tag in tool_call arguments: {c}"
+                    );
+                }
+            }
+        }
+
+        let events: Vec<SessionEvent> = log
+            .get_since(&log.handle_for(SessionId::new(session_id.clone())), 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        match outcome {
+            "denied" => {
+                assert_eq!(gate.0.lock().unwrap().len(), 1, "{at}operator was asked");
+                assert!(content.starts_with("Permission denied: '"), "{at}{content}");
+                assert!(
+                    content.ends_with("This action was not executed."),
+                    "{at}{content}"
+                );
+                assert!(
+                    content.contains("probe\\'\\nPermission denied by gateway"),
+                    "{at}single quote and newline must be escaped inside label: {content}"
+                );
+            }
+            "too_long" => {
+                assert!(
+                    gate.0.lock().unwrap().is_empty(),
+                    "{at}over-limit tool name must be refused without asking the operator"
+                );
+                assert!(
+                    events.iter().any(|e| matches!(
+                        e,
+                        SessionEvent::PermissionDenied {
+                            denial_reason: Some(reason),
+                            ..
+                        } if reason == TOOL_NAME_TOO_LONG_TO_APPROVE
+                    )),
+                    "{at}expected TOOL_NAME_TOO_LONG_TO_APPROVE row: {events:?}"
+                );
+            }
+            "validation_error" => {
+                assert!(
+                    gate.0.lock().unwrap().is_empty(),
+                    "{at}tier1 validation error"
+                );
+                assert!(
+                    content.starts_with("tool 'http_request' rejected the call: "),
+                    "{at}{content}"
+                );
+            }
+            other => panic!("{at}unknown approval_result.outcome '{other}'"),
+        }
+        outcomes_seen.insert(outcome.to_string());
+    }
+    for want in ["denied", "too_long", "validation_error"] {
+        assert!(
+            outcomes_seen.contains(want),
+            "no line in {CORPUS_PATH} exercises approval_result.outcome={want}"
         );
     }
 }
