@@ -26,6 +26,7 @@ moves every process at once.
 | `memory.db` | Labelled cross-channel memory entries | `wirken run` |
 | `imported.db` | Imported assistant archives | `wirken import` |
 | `lyrik.json` | Lyrik settings. Keys read: `walks_dir`, the walks directory for targets that do not set their own (default `lyrik/walks/`), `walk_tool_rounds`, the model calls a walk's turn may make (default 20), `fix_tool_rounds`, the model calls each agent of the defender fix step may make (default 60), `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls`, and `plan_child_binary`, the absolute path of the agent program a run on the child-process route starts for each turn; see [lyrik.md](lyrik.md#lyrikconfigjson) | Manual |
+| `lyrik/runs/` | Per-run verification metadata (`target_workspace`, staged skill paths, `staging_root_pub`, and session `lanes`) read by `wirken sessions verify` on `lyrik-<run-id>` sessions | `wirken lyrik run` |
 | `update.json` | `wirken update` settings. Key read: `mirror`, a local mirror of the release files used instead of GitHub; see [update.md](update.md#mirrors) | Manual |
 | `sandbox.json` | Sandbox settings. Keys read: `mode`, `image`, `network`, `shell`, `sidecar_binary`, `memory_mb`, `pids_limit`, `timeout_secs`, `cgroup_parent`, `commands`; any other key is named in a startup warning and ignored. `mode` is `exec-only`, `gvisor`, `kata`, `landlock` or `off`; `cgroup_parent` is a delegated cgroup `landlock` limits each `exec` under, and `commands` holds the command rules `landlock` applies ([sandbox-properties.md](sandbox-properties.md#landlock-mode-sandboxmodelandlock)). With no file, or no `mode` key, the mode is `exec-only`. A `mode` that is none of the four, or a file that cannot be read or parsed, is refused with an error naming the file and the value: `wirken run`, `wirken ask`, `wirken lyrik` and the MCP proxy do not start | `wirken setup` or manual |
 | `siem.json` | SIEM forwarding config | Manual or org config |
@@ -132,7 +133,10 @@ request goes out without a key to a provider that authenticates by one:
 `wirken ask` refuses such a call with "No API key available for
 '<provider>'", and an agent on one of them saved with no key attached is
 refused that way by `wirken ask` and stops `wirken run` at start, naming
-`wirken agents set <id> --api-key`. `ollama` and `custom` take none. The model
+`wirken agents set <id> --api-key`. `ollama`, `custom`, `privatemode`, and
+loopback `openai` (`localhost`, `127.0.0.1`, `[::1]`) take none (`wirken lyrik
+run` follows the same `LlmConfig::needs_api_key()` rule, opportunistically
+reading a vault key if one is stored). The model
 an agent runs is operator configuration, not a chat setting: there is no
 user-facing model selector and no chat command switches it. A per-agent
 override in `agent_config.db` takes precedence over this file, so pinning a

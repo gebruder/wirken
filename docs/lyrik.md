@@ -213,6 +213,7 @@ config found there is not read.
 | `<data_dir>/sandbox.json` | sandbox mode |
 | `<data_dir>/lyrik.json` | the operator's `walks_dir`, `walk_tool_rounds`, `fix_tool_rounds`, `fix_variant_cap`, `build_space_floor_gb`, `walk_continuations`, `transport_retries`, `run_ceiling_usd`, `run_ceiling_model_seconds`, `run_ceiling_model_calls` and `plan_child_binary` |
 | `<data_dir>/lyrik/walks/` | installed walk skills, by default |
+| `<data_dir>/lyrik/runs/<sha256(session_id)>.json` | per-run verification metadata (target workspace, staged skill paths, `staging_root_pub`, and session `lanes`) written by `wirken lyrik run` for offline `wirken sessions verify` |
 | `<data_dir>/lyrik/targets/<key>/config.json` | the run config: scope, the run's model pin (`phases`), walks, scanner, bench mode, brocard mode, `fix` |
 | `<data_dir>/lyrik/targets/<key>/fix-patches/<slug>.patch` | optional: a patch for the defender fix step to check in place of writing one |
 | `<data_dir>/lyrik/targets/<key>/fix-reproductions/<slug>.sh` or `.py` | optional: a reproduction for the defender fix step |
@@ -223,9 +224,12 @@ config found there is not read.
 | `<repo>/.lyrik/state/runs/<run-id>/ledger/` | the copy of the ledger staged for a run's walks to read; nothing reads it back |
 | `<repo>/.lyrik/state/runs/<run-id>/` | `findings.json`, `rejections.jsonl`, `audit.log`, `proposed/`, staging; the only place a run's agents may `write_file` |
 
-The run config names the provider, not its key:
-`phases.framing.provider: "privatemode"` resolves through the vault. Lyrik
-never sees a credential.
+The run config names the provider, not its key. Keyed providers resolve
+`<provider>-api-key` through the vault and fail closed when it is absent.
+Keyless OpenAI-compatible endpoints (`ollama`, `custom`, `privatemode`, and
+`openai` pointed at `localhost`, `127.0.0.1`, or `[::1]`) follow
+`LlmConfig::needs_api_key()` and run without a vault entry (reading one if
+`vault.db` already holds it). Lyrik never sees a credential.
 
 ## The run config (`config.json`)
 
@@ -509,9 +513,17 @@ walks come from is set once, in `lyrik.json`, for every target. The runner reads
 installed walk files and never writes them; each run stages its own copy
 under the run directory.
 
-Each walk runs as its own task gated by a semaphore. Every walk's agent shares
-the run-level session id (`lyrik-<run-id>`, a `/` in a nested run id written as `-`), so all walk turns land in one
-signed audit chain however many run in parallel. Per-walk staging lives under
+Each walk runs as its own task gated by a semaphore. Run-level events
+(sign-off, preflight probe, Semgrep seeds, and runner-direct sandbox calls)
+land on the root session lane `lyrik-<run-id>` (a `/` in a nested run id
+written as `-`). Each walk runs on its own conversation lane
+`lyrik-<run-id>/walk/<walk-name>` (replays on `lyrik-<run-id>/replay/...`
+and defender fix agents on `lyrik-<run-id>/fix/...`) so concurrent walks do
+not interleave messages on one lane and `wirken sessions verify` can replay
+every walk independently. Inference, cost, and audit aggregation read across
+all lanes of the run, and `<data_dir>/lyrik/runs/<sha256(session_id)>.json`
+records the target workspace, staged skill paths, staging root public key,
+and lane list for offline verification. Per-walk staging lives under
 `.lyrik/state/runs/<run-id>/staging/<walk-name>/`.
 
 The staged copy of a walk opens with a short section ahead of the installed
@@ -537,8 +549,15 @@ file: it must parse, no field may be blank, `evidence` may not be empty,
 `code_revision` must be the run's `target_sha` when the run has one, and
 `prior` must name the file before it. A file that fails is recorded as
 `lyrik.step.refused` in the audit log with the reason, and the walk's other
-records stand. Accepted records are carried in `findings.json` under
-`step_records`. A `check` that names a command is held to the run's chain: it
+records stand. A walk that writes no step records is recorded as
+`lyrik.step.missing`. Accepted records are carried in `findings.json` under
+`step_records`. The runner summarizes each walk's step-record state
+(`complete`, `incomplete`, `invalid`, or `missing`, with `accepted`, `refused`,
+`checks_not_executed`, and `refused_files`), stamps `step_records` onto each
+finding from that walk (with `by_walk` when dedup merges findings across
+walks), includes it in each `walk_summary` entry and the printed run summary,
+and writes a top-level `step_records_summary` block in `findings.json`. A
+`check` that names a command is held to the run's chain: it
 is a read when it opens with `read`, `read_file`, `list_files` or a file of
 the target, and a command otherwise, and a command must be one an `exec` call
 of the citing walk ran: a line the walk ran is split into its simple commands
@@ -695,6 +714,15 @@ answer: a walk is not offered an interpreter the image lacks, is told each
 tool that is not there with what to use in its place (`grep -rn` for `rg`,
 `read_file` for `grep` and `jq`, `list_files` for `find`), and is told when
 the shell does not expand braces, without being shown the form.
+
+Every runner-direct sandbox execution in a Lyrik run — the pre-run sandbox
+probe (`sandbox_probe`), C memory-safety executed reproductions (`lyrik_cexec`
+and `cexec_cleanup`), the reproduction and origin tracer (`trace`,
+`trace_origin`), and the lifetime preprocessor (`lifetime_preprocess`) — is
+recorded on the run's root session log as a paired `assistant_tool_calls`
+(call id `runner-<step>-<uuid>`, tool `exec`) and `tool_result` (carrying
+`sandbox` metadata) row, so every sandbox command executed during a run is
+on the signed hash chain alongside agent tool calls.
 
 A run's `exec` runs only under sandbox `mode: gvisor` or `mode: kata`. Its
 commands are built from the target: harnesses, proofs of concept and test
@@ -1189,10 +1217,13 @@ the binary. On this route:
   from do not reach it
   (`the_child_gets_a_named_environment_and_nothing_else`,
   `crates/agent/src/runtime/plan_child.rs`).
-- Wirken does not see the model call. Each call the child reports is an
-  `llm_response` row with `reported` set and no `llm_request`, carrying the
-  step, the model and the token counts
-  (`each_reported_step_is_a_marked_row_with_step_model_and_tokens`). A step
+- Wirken does not proxy the child's wire request, so `request_bytes` is null
+  and no `credential_id` is recorded, but each call the child reports writes a
+  paired `llm_request` row (`provider`, `model`, `step`, `messages_hash`,
+  `tools_hash`, `tools_hash_version: v3`) and `llm_response` row with
+  `reported` set carrying the step, the model and the token counts
+  (`each_reported_step_writes_a_paired_llm_request_row`,
+  `each_reported_step_is_a_marked_row_with_step_model_and_tokens`). A step
   whose reported model is not the pinned one fails the walk
   (`a_step_by_another_model_fails_the_walk`).
 - The child runs on the host as the operator, not in a container. What holds
@@ -2745,9 +2776,10 @@ surface: its subcommands, flags, run output, and the fields `findings.json`
 carries outside the schema can change in any minor release. A schema
 contract changes only with a new schema tag.
 
-Lyrik has its own version, 1.0.1; it was 1.0.0 in Wirken 3.4.0. It is the
+Lyrik has its own version, 1.1.0; it was 1.0.1 previously and 1.0.0 in Wirken
+3.4.0. It is the
 first line of
-the sign-off summary (`Lyrik 1.0.1 run <id> on <target>`), the
+the sign-off summary (`Lyrik 1.1.0 run <id> on <target>`), the
 `lyrik_version` field at the top of `findings.json`, and the
 `lyrik_version` field of the `lyrik.run.started` row, where
 `driver_version` is the Wirken version. What it covers: the tag-pinned
@@ -2772,6 +2804,16 @@ class names), `location.file` (workspace-relative), `location.line_start`
 `"injection"`. Closed enums: `tier` is `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`;
 `detection_source`, optional but enforced when present, is `static_prescreen`,
 `model_reasoning` or `both`.
+
+Optional additive `cvss_v4` on a finding (enforced by `wirken lyrik validate`
+when present): an object with `status` (`valid`, `invalid`, or `missing`). Each
+walk emits a CVSS v4.0 vector string from its own evidence; the runner
+validates the vector, ignores any model-supplied score, and computes the
+CVSS-B `base_score` (0.0 to 10.0) and `severity` (`NONE`, `LOW`, `MEDIUM`,
+`HIGH`, `CRITICAL`) itself. When the vector is missing or invalid, the runner
+records `status: "missing"` or `status: "invalid"` with `reason` (and raw
+`vector` when invalid), emits `lyrik.cvss.missing` or `lyrik.cvss.invalid` to
+`audit.log`, and never guesses a score.
 
 `detection_source` records the origin of the candidate: `static_prescreen`
 when the scanner raised the location and the model ruled it a real bug,
@@ -2835,16 +2877,18 @@ without a marker and exits zero.
 
 ### Carried outside the schema
 
-Sixteen additions sit outside the schema contract. The validator tolerates unknown
+Seventeen additions sit outside the schema contract. The validator tolerates unknown
 keys, so they do not change `schema_version`, and a later minor release may
 change them:
 
 - `walk_summary`, a top-level array with one entry per walk: `walk`,
   `findings_staged`, `truncations`, `kept_at_truncation`, `continuations`,
   `coverage_continuations`, `claims_registered`, `registered_as_distinct`, `refused_at_registration`,
-  `refused_at_aggregation`, `completed`, `incomplete_at_tool_rounds` for a
-  walk stopped at the tool round limit, and `stopped_at_cost_ceiling` with
-  `ceiling_reached` for a walk stopped at any of the run's ceilings.
+  `refused_at_aggregation`, `step_records` (the walk's `status`, `accepted`,
+  `refused`, `checks_not_executed`, and `refused_files`), `completed`,
+  `incomplete_at_tool_rounds` for a walk stopped at the tool round limit, and
+  `stopped_at_cost_ceiling` with `ceiling_reached` for a walk stopped at any
+  of the run's ceilings.
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
@@ -2898,7 +2942,13 @@ change them:
   walk wrote (see "Step records" under `walks` above). Each entry carries
   `walk`, `file`, `step`, `claim`, `code_revision`, `check`, `evidence`,
   `open_questions` and, from the second record of a walk on, `prior`; a
-  record whose `check` names a command also carries `check_status`.
+  record whose `check` names a command also carries `check_status`. Each
+  finding also carries `step_records` summarizing its originating walk's
+  record state (with `by_walk` on merged findings).
+- `step_records_summary`, a top-level object mapping each walk name to its
+  step-record summary (`status`: `complete`, `incomplete`, `invalid`, or
+  `missing`, plus `accepted`, `refused`, `checks_not_executed`, and
+  `refused_files` when non-empty).
 - `reproductions`, a top-level array, one entry per reproduction record a
   walk wrote, with the fresh-context replay beside it when one ran: `walk`,
   `file`, the record's `stable_id`, `command`, `harness`, `expected` and
@@ -2937,10 +2987,20 @@ change them:
 ```bash
 wirken lyrik report --format sarif --run <run-id> --output findings.sarif
 wirken lyrik validate --path findings.json
+wirken sessions verify lyrik-<run-id>
+wirken sessions verify lyrik-<run-id>/walk/<walk-name>
 ```
 
 Rejected candidates appear in SARIF as suppressed results. See
-[lyrik-brocards.md](lyrik-brocards.md#sarif).
+[lyrik-brocards.md](lyrik-brocards.md#sarif). Finding results in SARIF carry
+`properties.lyrik.cvss_v4` whenever `cvss_v4` is present on the finding, and
+set the standard `properties["security-severity"]` string (formatted to one
+decimal place, e.g. `"8.7"`) only when `cvss_v4.status` is `"valid"`.
+
+`wirken sessions verify lyrik-<run-id>` verifies the run's root lane and every
+recorded walk lane against the target workspace and staged skills saved under
+`<data_dir>/lyrik/runs/` (never falling back to `provider.json`, the default
+workspace, or default skills); see [audit-cli.md](audit-cli.md#wirken-sessions-verify).
 
 A written assessment drawn from one or more runs follows
 [lyrik-report-template.md](lyrik-report-template.md): the three statuses, a

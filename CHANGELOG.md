@@ -28,6 +28,30 @@ tagged.
   per finding or record and stage ([lyrik.md](docs/lyrik.md#how-to-decide-a-stored-run-again)).
 - `fix.run: false` in a Lyrik run config turns defender mode's fix step off,
   for a run that only detects.
+- Additive CVSS v4.0 support in Lyrik (`cvss_v4` on findings in `findings.json`,
+  validated by `wirken lyrik validate` and defined in
+  `docs/lyrik-json-schema.json`, and exported in SARIF as
+  `properties.lyrik.cvss_v4` plus `properties["security-severity"]` on valid
+  scores). Walks emit vectors from their own evidence; the runner validates
+  each vector and computes the CVSS-B base score and severity itself, recording
+  missing or invalid vectors explicitly without guessing a score.
+- Per-walk step-record checking in Lyrik: the runner checks each walk's
+  `steps/step-NN.json` files (`complete`, `incomplete`, `invalid`, or
+  `missing`), stamps `step_records` onto findings and `walk_summary`, writes a
+  top-level `step_records_summary`, and records `lyrik.step.missing` alongside
+  `lyrik.step.refused` and `lyrik.step.check_not_executed`.
+- Per-walk session lanes (`lyrik-<run-id>/walk/<walk-name>`) and run
+  verification metadata under `<data_dir>/lyrik/runs/` so concurrent walks do
+  not interleave on a single lane and `wirken sessions verify lyrik-<run-id>`
+  verifies the root lane and every walk lane offline against the run's target
+  workspace and staged skills (and individual lanes can be verified directly).
+- Runner-direct sandbox executions in Lyrik (`sandbox_probe`, `lyrik_cexec`,
+  `cexec_cleanup`, `trace`, `trace_origin`, and `lifetime_preprocess`) now
+  record paired `assistant_tool_calls` (`runner-*`) and `tool_result` rows on
+  the run's signed session log.
+- Anthropic plan child turns now write paired `llm_request` rows (`provider`,
+  `model`, `step`, `messages_hash`, `tools_hash`, `request_bytes: null`)
+  alongside their reported `llm_response` rows.
 
 ### Changed
 
@@ -58,6 +82,17 @@ tagged.
 - Lyrik's lifetime review sends each site still without a verdict after its
   batch rounds alone, one a turn, and records an `undecided` answer as
   unreviewed with the walk's reason.
+- `wirken lyrik run` now uses `LlmConfig::needs_api_key()` when resolving
+  provider credentials, allowing keyless OpenAI-compatible endpoints
+  (`ollama`, `custom`, `privatemode`, and loopback `openai`) to run without a
+  dummy vault key while keeping hosted key-bearing providers fail-closed.
+- `wirken sessions verify` on `lyrik-<run-id>` sessions now resolves the run's
+  target workspace and staged skills from `<data_dir>/lyrik/runs/` instead of
+  falling back to `provider.json` or default workspace/skills, reporting
+  unverifiable runs (including legacy single-lane multi-walk runs) with their
+  reason and exit `6`.
+- Bumped `LYRIK_VERSION` from `1.0.1` to `1.1.0` for the additive run output
+  fields, per-walk session lanes, verification metadata, and CVSS v4.0 export.
 - In defender mode a brocard rule cannot remove a Lyrik finding in C source
   until the runner has tried to reproduce it by execution; a failed attempt
   lets the removal stand.

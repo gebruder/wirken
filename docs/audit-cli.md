@@ -42,7 +42,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `assistant_message` | `agent_id` | Final assistant text for a turn. |
 | `assistant_tool_calls` | `agent_id`, `adapter_id`, `sender_id` | Model requested one or more tool calls. `step` is the step of a run the calls were made for, as on the `llm_request` whose reply carried them, when the caller names one. Adapter and sender carry the originating channel so a SIEM need not join to the sibling `UserMessage`. `text` is what the model said in the same message as the calls; absent when it said nothing. `reasoning` is the reasoning the provider returned with that message; absent when it returned none. |
 | `tool_result` | `agent_id`, `adapter_id`, `sender_id` | Result of a tool call. `sandbox` says where an `exec` ran; absent for every tool that runs in the gateway's own process. |
-| `llm_request` | `agent_id`, `credential_id`, `sender_id` | Pre-call row carrying `messages_hash`, `tools_hash` and `tools_hash_version` for replay, and `request_bytes`, the size of the messages and tool definitions those hashes cover. `purpose` is absent for a turn of the conversation and names any other call: `compaction_summary` when trimmed messages are summarised, `tool_call_probe` for the Lyrik preflight; `sessions verify` replays turns only. `step` is the step of a run the call was made for, when the caller names one: a Lyrik run writes the walk's name on a walk's calls, `replay` on a replay's and `probe` on the preflight probe's. `credential_id` is the vault entry name, never the secret. `sender_id` is the platform-side human the call is on behalf of; `None` for CLI, cron and subagent sessions. |
+| `llm_request` | `agent_id`, `credential_id`, `sender_id` | Pre-call row carrying `messages_hash`, `tools_hash` and `tools_hash_version` for replay, and `request_bytes`, the size of the messages and tool definitions those hashes cover (`null` on Anthropic plan child turns, which record paired `llm_request` rows with no `credential_id` for each reported child call). `purpose` is absent for a turn of the conversation and names any other call: `compaction_summary` when trimmed messages are summarised, `tool_call_probe` for the Lyrik preflight; `sessions verify` replays turns only. `step` is the step of a run the call was made for, when the caller names one: a Lyrik run writes the walk's name on a walk's calls, `replay` on a replay's and `probe` on the preflight probe's. `credential_id` is the vault entry name, never the secret. `sender_id` is the platform-side human the call is on behalf of; `None` for CLI, cron and subagent sessions. |
 | `llm_response` | `agent_id`, `credential_id`, `sender_id` | Token usage, latency, and per-call cost. See [cost monitoring](cost-monitoring.md). `step` is the same value as on the `llm_request` it answers. |
 | `llm_request_failed` | `agent_id`, `credential_id`, `sender_id` | The model call an `llm_request` started failed: refused before it was sent, answered with an error status, or not sent or read. Written in place of the `llm_response`, with the same `request_id`, the error (cut to 1024 bytes; one carrying a stored secret is replaced by a notice naming the credential) and the latency. The turn ends with the error. Not forwarded by default; `warn` when an include list brings it. |
 | `budget_exceeded` | `agent_id`, `credential_id` | A budget ceiling reached. `action` is `alerted` or `blocked`. `model_time` is present when the ceiling is the model-time one, with `window_model_seconds` and `ceiling_model_seconds`; the USD fields then carry the window's USD spend and ceiling beside it, `0` where none is set. A USD row has no `model_time`. |
@@ -601,10 +601,36 @@ to. A second `verify` of the same session finds the same rows and writes
 nothing new. The SIEM forwarder sends these rows by default; see
 [siem-forwarder](siem-forwarder.md#variant-policy).
 
-Exit codes: `3` broken chain, `1` divergences, `6` a `tools_hash` that could
-not be recomputed, `2` unverifiable under `--strict`, `5` cross-check
+Exit codes: `3` broken chain, `1` divergences, `6` unverifiable session (a
+`tools_hash` that could not be recomputed, such as an agent with MCP servers,
+or a Lyrik session whose target workspace, staged skills, or per-walk lanes
+cannot be verified), `2` unverifiable under `--strict`, `5` cross-check
 disagreement in either direction (`--with-parent` or `--with-children`), `4` no such
 agent or no events, `7` an archived body of a proxy session failed its check.
+
+#### Lyrik runs (`lyrik-<run-id>`)
+
+A `wirken lyrik run` records verification metadata at
+`<data_dir>/lyrik/runs/<sha256(session_id)>.json` carrying the run's target
+workspace, staged skill directories, `staging_root_pub`, and per-walk session
+lanes (`lyrik-<run-id>/walk/<walk-name>`).
+
+When `wirken sessions verify` is given a `lyrik-<run-id>` session (or an
+individual lane `lyrik-<run-id>/walk/<walk-name>`), it resolves the target
+workspace and staged skills from that metadata and verifies each staged skill's
+signature against the recorded `staging_root_pub`; it never falls back to
+`provider.json`, the default workspace, or default skills. On a multi-walk run,
+`wirken sessions verify lyrik-<run-id>` verifies the root lane and every
+recorded walk lane independently, reporting each walk's verdict without
+stopping at the first divergence. Runner-direct sandbox calls (`runner-*`) and
+harness-recorded calls (`harness-*`) remain on the hash chain and are skipped
+when projecting conversation messages for `messages_hash` replay.
+
+If the metadata is missing, the target workspace or staged skills are absent
+or fail signature verification, a recorded lane has no events, or the session
+is a legacy single-lane multi-walk run with interleaved conversations, `verify`
+reports the session as unverifiable with the reason and exits `6` (never
+verified or divergent).
 
 #### Agents with MCP servers
 
