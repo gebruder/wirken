@@ -4479,6 +4479,12 @@ fn every_session_event() -> Vec<SessionEvent> {
             last_cause: crate::session_log::AdapterRestartCause::ProcessExited,
             last_exit: String::new(),
         },
+        SessionEvent::AdapterUnconfined {
+            adapter_id: String::new(),
+            channel: String::new(),
+            platform: String::new(),
+            reason: String::new(),
+        },
         SessionEvent::InboundSenderRefused {
             channel: String::new(),
             adapter_id: String::new(),
@@ -4738,6 +4744,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::AdapterDisconnect { .. } => "AdapterDisconnect",
         SessionEvent::AdapterRestart { .. } => "AdapterRestart",
         SessionEvent::AdapterRestartAbandoned { .. } => "AdapterRestartAbandoned",
+        SessionEvent::AdapterUnconfined { .. } => "AdapterUnconfined",
         SessionEvent::InboundSenderRefused { .. } => "InboundSenderRefused",
         SessionEvent::InboundSenderAdded { .. } => "InboundSenderAdded",
         SessionEvent::InboundSenderRemoved { .. } => "InboundSenderRemoved",
@@ -4798,7 +4805,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 116;
+const SESSION_EVENT_VARIANTS: usize = 117;
 
 /// The list covers the enum.
 #[test]

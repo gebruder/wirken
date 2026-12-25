@@ -1856,24 +1856,33 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                         ),
                         Arc::new(|_: &std::path::Path| {}),
                     ) {
-                        Ok(supervision) => Some(supervision),
+                        Ok(supervision) => supervision,
                         Err(e) => {
-                            tracing::warn!(
-                                "adapter {adapter_id} runs without its Landlock rules: {e}"
+                            // On Linux, Landlock confinement is mandatory:
+                            // refuse to start an unconfined adapter.
+                            tracing::error!(
+                                "adapter {adapter_id} refused: Landlock confinement unavailable: {e}"
                             );
-                            None
+                            return Err(std::io::Error::other(format!(
+                                "adapter {adapter_id} refused: Landlock confinement unavailable: {e}"
+                            )));
                         }
                     }
                 };
                 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 let mut child = adapter_handoff::spawn_with_handoff(&mut cmd, handoff)?;
                 #[cfg(target_os = "linux")]
-                if let Some(supervision) = supervision
-                    && let Err(e) = supervision.start()
-                {
+                if let Err(e) = supervision.start() {
                     let _ = child.start_kill();
                     return Err(std::io::Error::other(format!("adapter not started: {e}")));
                 }
+                #[cfg(not(target_os = "linux"))]
+                record_adapter_unconfined(
+                    restart_log.as_ref(),
+                    &adapter_id,
+                    &channel,
+                    "Landlock confinement is only available on Linux",
+                );
                 Ok(child)
             };
             supervise_adapter(
@@ -4238,6 +4247,42 @@ fn mcp_proxy_handoff(
 /// server holds for the injected credential `name`.
 fn placeholder_name(name: &str) -> String {
     format!("{name} (placeholder)")
+}
+
+/// Record that an adapter started without OS confinement (non-Linux
+/// hosts where Landlock is absent). On Linux, confinement failure
+/// refuses to start the adapter instead of calling this.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn record_adapter_unconfined(
+    log: &dyn wirken_audit::SessionLog,
+    adapter_id: &str,
+    channel: &str,
+    reason: &str,
+) {
+    tracing::warn!(
+        adapter_id,
+        channel,
+        platform = std::env::consts::OS,
+        reason,
+        "adapter running unconfined"
+    );
+    let handle = log.handle_for(wirken_audit::SessionId::new(ADAPTER_LIFECYCLE_SESSION));
+    if let Err(e) = log.append(
+        &handle,
+        wirken_audit::TrustLevel::System,
+        wirken_audit::SessionEvent::AdapterUnconfined {
+            adapter_id: adapter_id.to_string(),
+            channel: channel.to_string(),
+            platform: std::env::consts::OS.to_string(),
+            reason: reason.to_string(),
+        },
+    ) {
+        tracing::error!(
+            adapter_id,
+            error = %e,
+            "could not record AdapterUnconfined row"
+        );
+    }
 }
 
 /// How long the MCP proxy gets to stop its servers at shutdown.
@@ -9897,6 +9942,35 @@ mod proxy_handoff_tests {
             leak.find("a lin-api-token-0001 b").as_deref(),
             Some("linear-token")
         );
+    }
+
+    /// `record_adapter_unconfined` writes an `AdapterUnconfined` row on
+    /// the adapter lifecycle lane naming the adapter, channel, platform
+    /// and reason.
+    #[test]
+    fn record_adapter_unconfined_writes_lifecycle_row() {
+        use wirken_audit::{ADAPTER_LIFECYCLE_SESSION, SessionEvent, SessionId, SessionLog as _};
+        let log = wirken_audit::SqliteSessionLog::open_in_memory().unwrap();
+        super::record_adapter_unconfined(
+            &log,
+            "slack",
+            "slack",
+            "Landlock confinement is only available on Linux",
+        );
+        let handle = log.handle_for(SessionId::new(ADAPTER_LIFECYCLE_SESSION));
+        let rows = log.get_since(&handle, 0).unwrap();
+        assert!(rows.iter().any(|r| matches!(
+            &r.event,
+            SessionEvent::AdapterUnconfined {
+                adapter_id,
+                channel,
+                platform,
+                reason,
+            } if adapter_id == "slack"
+                && channel == "slack"
+                && platform == std::env::consts::OS
+                && reason.contains("Landlock")
+        )));
     }
 
     /// A credential bound to a model provider is never handed to the

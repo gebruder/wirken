@@ -6956,6 +6956,7 @@ pub fn session_events(
             SessionEvent::AdapterDisconnect { .. } => None,
             SessionEvent::AdapterRestart { .. } => None,
             SessionEvent::AdapterRestartAbandoned { .. } => None,
+            SessionEvent::AdapterUnconfined { .. } => None,
             // Gateway lanes, not conversations.
             SessionEvent::InboundSenderRefused { .. } => None,
             SessionEvent::InboundSenderAdded { .. } => None,

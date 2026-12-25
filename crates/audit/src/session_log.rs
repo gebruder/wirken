@@ -2354,6 +2354,16 @@ pub enum SessionEvent {
         last_cause: AdapterRestartCause,
         last_exit: String,
     },
+    /// An adapter process was started without OS confinement (on a
+    /// non-Linux host where Landlock is unavailable), recorded on
+    /// [`ADAPTER_LIFECYCLE_SESSION`]. On Linux, a missing Landlock ABI
+    /// refuses to start the adapter instead of writing this row.
+    AdapterUnconfined {
+        adapter_id: String,
+        channel: String,
+        platform: String,
+        reason: String,
+    },
     /// An inbound message dropped at the sender allowlist, on the
     /// [`INBOUND_SENDERS_SESSION`] lane. Rate-limited; `suppressed` and
     /// `suppressed_on_lane` count drops since the previous row for this

@@ -108,6 +108,21 @@ pub fn legacy_row(stored: &StoredSessionEvent) -> Option<AuditEvent> {
                 "last_exit": last_exit,
             }),
         ),
+        SessionEvent::AdapterUnconfined {
+            adapter_id,
+            channel,
+            platform,
+            reason,
+        } => (
+            "adapter.unconfined",
+            adapter_id,
+            channel,
+            serde_json::json!({
+                "adapter_id": adapter_id,
+                "platform": platform,
+                "reason": reason,
+            }),
+        ),
         _ => return None,
     };
     let mut row = AuditEvent::new(ActorKind::Service, "gateway", action, adapter_id)

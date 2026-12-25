@@ -311,6 +311,7 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         SessionEvent::AdapterDisconnect { .. } => true,
         SessionEvent::AdapterRestart { .. } => true,
         SessionEvent::AdapterRestartAbandoned { .. } => true,
+        SessionEvent::AdapterUnconfined { .. } => true,
         // A gate outcome that turned a message away before any session.
         SessionEvent::InboundSenderRefused { .. } => true,
         // Who can drive an agent changed, by the operator's hand.
@@ -424,6 +425,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AdapterDisconnect { .. } => "adapter_disconnect",
         SessionEvent::AdapterRestart { .. } => "adapter_restart",
         SessionEvent::AdapterRestartAbandoned { .. } => "adapter_restart_abandoned",
+        SessionEvent::AdapterUnconfined { .. } => "adapter_unconfined",
         SessionEvent::InboundSenderRefused { .. } => "inbound_sender_refused",
         SessionEvent::InboundSenderAdded { .. } => "inbound_sender_added",
         SessionEvent::InboundSenderRemoved { .. } => "inbound_sender_removed",

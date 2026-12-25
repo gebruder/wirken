@@ -933,7 +933,8 @@ fn extract_identity_for_sentinel(
         SessionEvent::AdapterConnect { adapter_id, .. }
         | SessionEvent::AdapterDisconnect { adapter_id, .. }
         | SessionEvent::AdapterRestart { adapter_id, .. }
-        | SessionEvent::AdapterRestartAbandoned { adapter_id, .. } => {
+        | SessionEvent::AdapterRestartAbandoned { adapter_id, .. }
+        | SessionEvent::AdapterUnconfined { adapter_id, .. } => {
             (Some(adapter_id.clone()), None, None)
         }
         // Adapter and sender; no agent, dropped before routing.
@@ -1367,6 +1368,12 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "adapter_restart_abandoned adapter={adapter_id} attempts={attempts} last_cause={last_cause:?}"
         ),
+        SessionEvent::AdapterUnconfined {
+            adapter_id,
+            platform,
+            reason,
+            ..
+        } => format!("adapter_unconfined adapter={adapter_id} platform={platform} reason={reason}"),
         SessionEvent::InboundSenderRefused {
             channel,
             sender_id,
@@ -1814,6 +1821,7 @@ pub(crate) fn typed_level(event: &crate::session_log::SessionEvent) -> &'static 
             Cause::ConnectionPanicked | Cause::SpawnFailed => "error",
         },
         SessionEvent::AdapterRestartAbandoned { .. } => "error",
+        SessionEvent::AdapterUnconfined { .. } => "warn",
         SessionEvent::InboundSenderRefused { .. } => "warn",
         SessionEvent::McpCredentialRefreshDiscarded { .. } => "warn",
         SessionEvent::CredentialDestinationRefused { .. } => "error",

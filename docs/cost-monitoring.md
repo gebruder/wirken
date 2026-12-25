@@ -101,6 +101,7 @@ Cost is metered per `agent_id` and per `credential_id`, so spend attributes to a
         "adapter_disconnect",
         "adapter_restart",
         "adapter_restart_abandoned",
+        "adapter_unconfined",
         "binary_installed",
         "update_refused",
         "exec_runtime_at_start",

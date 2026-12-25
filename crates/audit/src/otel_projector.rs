@@ -571,6 +571,7 @@ impl OtelProjector {
             SessionEvent::AdapterDisconnect { .. } => Vec::new(),
             SessionEvent::AdapterRestart { .. } => Vec::new(),
             SessionEvent::AdapterRestartAbandoned { .. } => Vec::new(),
+            SessionEvent::AdapterUnconfined { .. } => Vec::new(),
             // A message dropped before any run, and the operator's edits
             // to the allowlist that decides it.
             SessionEvent::InboundSenderRefused { .. } => Vec::new(),
