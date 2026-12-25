@@ -156,6 +156,21 @@ pub fn grant(name: &str, wanted: &Destinations) -> Result<()> {
         .with_context(|| format!("credential '{name}' not found"))?
         .1
         .binding;
+    let has_provider = !before.providers.is_empty()
+        || destinations
+            .iter()
+            .any(|d| matches!(d, Destination::Provider(_)));
+    let has_child_process = !before.mcp_servers.is_empty()
+        || !before.adapters.is_empty()
+        || destinations
+            .iter()
+            .any(|d| matches!(d, Destination::McpServer(_) | Destination::Adapter(_)));
+    if has_provider && has_child_process {
+        bail!(
+            "credential '{name}': a provider-bound credential may not also be granted to an \
+             MCP server or channel adapter"
+        );
+    }
     let mut added = Vec::new();
     let after = store.update_binding_exclusive(name, WRITE_WAIT, |current| {
         let mut next = current.clone();

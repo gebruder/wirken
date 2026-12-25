@@ -76,8 +76,18 @@ impl Handoff {
         for name in credential_names(adapter_id) {
             match store.retrieve_for(&name, &destination) {
                 Ok((secret, meta)) => {
-                    leak.learn(&name, secret.expose(), meta.kind);
-                    credentials.insert(name, secret);
+                    if !meta.binding.providers.is_empty() {
+                        super::destinations::refused(
+                            log,
+                            &name,
+                            &destination,
+                            &format!("adapter {adapter_id}"),
+                        );
+                        refused.push(name);
+                    } else {
+                        leak.learn(&name, secret.expose(), meta.kind);
+                        credentials.insert(name, secret);
+                    }
                 }
                 Err(VaultError::NotPermitted { .. }) => {
                     super::destinations::refused(

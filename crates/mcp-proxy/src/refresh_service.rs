@@ -310,6 +310,11 @@ impl RefreshService {
             .map_err(|_| "vault mutex poisoned".to_string())?
             .retrieve(name)
             .map_err(|e| e.to_string())?;
+        if !meta.binding.providers.is_empty() {
+            return Err(format!(
+                "'{name}' is bound to a model provider and is not handed to the MCP proxy"
+            ));
+        }
         // The entries it may still go to, checked against the binding the
         // decryption just authenticated.
         let servers = match self.pins.get(name) {

@@ -4127,18 +4127,29 @@ fn mcp_proxy_handoff(
                     }
                 };
                 let mut allowed = std::collections::BTreeSet::new();
+                let provider_bound = !binding.providers.is_empty();
+                if provider_bound {
+                    tracing::warn!(
+                        credential = %name,
+                        "provider-bound credential is not handed to the MCP proxy"
+                    );
+                }
                 for (_, server, digest) in wanted.uses.iter().filter(|(n, _, _)| n == name) {
                     let destination = super::destinations::mcp_server(
                         server,
                         digest.as_deref().unwrap_or("unsigned"),
                     );
                     // An injected credential is sent as one header
-                    // value, which only a plain secret is.
+                    // value, which only a plain secret is. A credential
+                    // bound to a model provider never leaves the gateway
+                    // for an MCP server, even if also bound to one.
                     let injectable = !wanted.injected.contains(&(name.clone(), server.clone()))
                         || (kind == wirken_vault::CredentialKind::Secret
                             && !wanted.oauth.contains(name));
                     match digest {
-                        Some(entry) if injectable && binding.permits(&destination) => {
+                        Some(entry)
+                            if !provider_bound && injectable && binding.permits(&destination) =>
+                        {
                             allowed.insert(ServerPin {
                                 server: server.clone(),
                                 entry: entry.clone(),
@@ -9883,6 +9894,40 @@ mod proxy_handoff_tests {
             leak.find("a lin-api-token-0001 b").as_deref(),
             Some("linear-token")
         );
+    }
+
+    /// A credential bound to a model provider is never handed to the
+    /// MCP proxy, even when its binding also names an MCP server.
+    #[test]
+    fn a_provider_bound_credential_is_not_handed_to_the_mcp_proxy() {
+        let (_tmp, store) = store();
+        let mut binding = bound_to("github", "sha256:aa");
+        binding.grant(crate::commands::destinations::provider(
+            "anthropic",
+            "https://api.anthropic.com",
+        ));
+        put(
+            &store,
+            "anthropic-api-key",
+            "sk-ant-not-real-00001",
+            &binding,
+        );
+        let wanted = ConfiguredCredentials {
+            names: BTreeSet::from(["anthropic-api-key".to_string()]),
+            oauth: BTreeSet::new(),
+            uses: uses(&[("anthropic-api-key", "github", Some("sha256:aa"))]),
+            injected: BTreeSet::new(),
+        };
+        let leak = wirken_gateway::leak::LeakMatcher::new();
+        let (mut handoff, pins) = mcp_proxy_handoff(
+            Some(&std::sync::Mutex::new(store)),
+            &wanted,
+            "t",
+            &leak,
+            None,
+        );
+        assert!(handoff.take("anthropic-api-key").is_none());
+        assert!(!pins.contains_key("anthropic-api-key"));
     }
 
     /// A credential an entry's `inject` block binds is handed over with
