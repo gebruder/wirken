@@ -1645,4 +1645,113 @@ print("connects", ok)
             );
         }
     }
+
+    /// A confined child under `IpPolicy::GlobalOnly` has `connect` to
+    /// `127.0.0.1`, `::1`, `::ffff:127.0.0.1` and `0.0.0.0` refused
+    /// with `EACCES`, while a `connect` to a global-unicast address is
+    /// admitted by the supervisor rather than refused with `EACCES`.
+    #[test]
+    fn a_confined_child_refuses_loopback_and_unspecified_and_admits_global() {
+        if abi() < REQUIRED_ABI || !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipping: no Landlock ABI {REQUIRED_ABI} or no python3");
+            return;
+        }
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_port = v4.local_addr().unwrap().port();
+        let v6 = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_port = v6
+            .as_ref()
+            .map(|l| l.local_addr().unwrap().port())
+            .unwrap_or(v4_port);
+
+        let rules = Rules {
+            read_exec: system(),
+            read_write: vec![PathBuf::from("/dev/null")],
+            network: Network::Admitted,
+        };
+        let channel = NotifyChannel::new().unwrap();
+        let prepared =
+            std::sync::Arc::new(Prepared::new(&rules, None, false, Some(&channel)).unwrap());
+
+        let script = format!(
+            concat!(
+                "import errno, socket\n",
+                "def probe(name, family, socktype, addr, v6only=None, nonblock=False):\n",
+                "    s = socket.socket(family, socktype)\n",
+                "    try:\n",
+                "        if v6only is not None:\n",
+                "            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)\n",
+                "        if nonblock:\n",
+                "            s.setblocking(False)\n",
+                "            rc = s.connect_ex(addr)\n",
+                "            print(name, 'ok' if rc == 0 else f'err={{rc}}')\n",
+                "        else:\n",
+                "            s.connect(addr)\n",
+                "            print(name, 'ok')\n",
+                "    except OSError as e:\n",
+                "        print(name, f'err={{e.errno}}')\n",
+                "    finally:\n",
+                "        s.close()\n",
+                "probe('v4_loopback', socket.AF_INET, socket.SOCK_STREAM, ('127.0.0.1', {v4_port}))\n",
+                "probe('v6_loopback', socket.AF_INET6, socket.SOCK_STREAM, ('::1', {v6_port}))\n",
+                "probe('v4_mapped', socket.AF_INET6, socket.SOCK_STREAM, ('::ffff:127.0.0.1', {v4_port}), v6only=0)\n",
+                "probe('unspecified', socket.AF_INET, socket.SOCK_STREAM, ('0.0.0.0', {v4_port}))\n",
+                "probe('global_udp', socket.AF_INET, socket.SOCK_DGRAM, ('93.184.216.34', 443))\n",
+                "probe('global_tcp', socket.AF_INET, socket.SOCK_STREAM, ('93.184.216.34', 443), nonblock=True)\n",
+            ),
+            v4_port = v4_port,
+            v6_port = v6_port,
+        );
+
+        let mut cmd = std::process::Command::new("/usr/bin/python3");
+        cmd.arg("-c")
+            .arg(&script)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let p = prepared.clone();
+        // SAFETY: Prepared::apply is written for pre_exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || p.apply());
+        }
+        let child = cmd.spawn().unwrap();
+        let notify = channel.receive(std::time::Duration::from_secs(5)).unwrap();
+        let _supervisor = ConnectSupervisor::start(
+            notify,
+            ConnectPolicy::Admit {
+                unix: Vec::new(),
+                ip: IpPolicy::GlobalOnly { allow: Vec::new() },
+                admitted: std::sync::Arc::new(|_: &Path| {}),
+            },
+        );
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child failed: {text}\n{stderr}");
+
+        let eacces = format!("err={}", libc::EACCES);
+        let line_for = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("missing probe line for {name} in:\n{text}"))
+        };
+        for refused in ["v4_loopback", "v6_loopback", "v4_mapped", "unspecified"] {
+            assert_eq!(
+                line_for(refused),
+                eacces,
+                "{refused} must be refused with EACCES:\n{text}"
+            );
+        }
+        // Global-unicast connects clear `admit_connect` and reach the
+        // kernel: UDP connect returns 0 (or ENETUNREACH offline) and
+        // non-blocking TCP returns 0 / EINPROGRESS / ENETUNREACH — never
+        // the supervisor's EACCES.
+        for admitted in ["global_udp", "global_tcp"] {
+            let result = line_for(admitted);
+            assert_ne!(
+                result, eacces,
+                "{admitted} must be admitted, not refused with EACCES:\n{text}"
+            );
+        }
+        drop((v4, v6));
+    }
 }
