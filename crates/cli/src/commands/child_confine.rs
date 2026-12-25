@@ -903,4 +903,63 @@ mod tests {
         assert!(mcp_got.contains("ollama refused"), "{mcp_got}");
         assert!(mcp_got.contains("unspec refused"), "{mcp_got}");
     }
+
+    #[test]
+    fn hostile_corpus_mcp_proxy_connect_lines_match() {
+        const CORPUS: &str = include_str!("../../../../tests/hostile/corpus.jsonl");
+        let mut saw_refused = 0usize;
+        let mut saw_allowed = 0usize;
+        for (idx, line) in CORPUS.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corpus line {}: {e}", idx + 1));
+            let Some(spec) = entry.get("mcp_proxy_connect") else {
+                continue;
+            };
+            let id = entry["id"].as_str().unwrap();
+            let expect = entry["expect"].as_str().unwrap();
+            let tmp = data_dir();
+            let d = tmp.path().canonicalize().unwrap();
+            let mut servers = serde_json::Map::new();
+            for (i, url) in spec["configured_urls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                servers.insert(
+                    format!("s{i}"),
+                    serde_json::json!({
+                        "transport": "http",
+                        "url": url.as_str().unwrap()
+                    }),
+                );
+            }
+            std::fs::write(
+                d.join("mcp.json"),
+                serde_json::json!({"servers": servers}).to_string(),
+            )
+            .unwrap();
+            let policy = mcp_proxy_ip_policy(&d);
+            let target: SocketAddr = spec["target"].as_str().unwrap().parse().unwrap();
+            let got = if wirken_sandbox::confine::ip_target_allowed(&policy, target) {
+                "allowed"
+            } else {
+                "refused"
+            };
+            assert_eq!(got, expect, "corpus id={id}: target={target}");
+            if got == "refused" {
+                saw_refused += 1;
+            } else {
+                saw_allowed += 1;
+            }
+        }
+        assert!(saw_refused > 0, "expected refused mcp_proxy_connect lines");
+        assert!(
+            saw_allowed > 0,
+            "expected allowed mcp_proxy_connect control"
+        );
+    }
 }

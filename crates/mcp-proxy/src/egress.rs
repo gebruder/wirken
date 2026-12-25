@@ -438,4 +438,93 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn hostile_corpus_mcp_egress_lines_match() {
+        const CORPUS: &str = include_str!("../../../tests/hostile/corpus.jsonl");
+        let mut saw_explicit = false;
+        let mut saw_wildcard = false;
+        for (idx, line) in CORPUS.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corpus line {}: {e}", idx + 1));
+            let Some(spec) = entry.get("mcp_egress") else {
+                continue;
+            };
+            let id = entry["id"].as_str().unwrap();
+            let expect = entry["expect"].as_str().unwrap();
+            let hosts: Vec<String> = spec["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            let provider_hosts: Vec<String> = spec["provider_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            if hosts.iter().any(|h| h == "*") {
+                saw_wildcard = true;
+            } else {
+                saw_explicit = true;
+            }
+            let host = spec["host"].as_str().unwrap();
+            let port = u16::try_from(spec["port"].as_u64().unwrap()).unwrap();
+            let method = spec["method"].as_str().unwrap();
+            let kind = if port == 443 {
+                RequestKind::Connect
+            } else {
+                RequestKind::Plain
+            };
+            let log: Arc<dyn SessionLog> =
+                Arc::new(wirken_audit::SqliteSessionLog::open_in_memory().unwrap());
+            let p = McpEgressPolicy {
+                agent_id: "agent-1".into(),
+                server: "github".into(),
+                hosts,
+                inject_host: None,
+                provider_hosts,
+                audit: Some(log.clone()),
+                calls: None,
+            };
+            let verdict = p.check(host, port, kind);
+            let observed = if verdict.allowed {
+                "allowed".to_string()
+            } else {
+                format!(
+                    "refused:{}",
+                    serde_json::to_value(verdict.reason.unwrap())
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                )
+            };
+            assert_eq!(observed, expect, "corpus id={id}");
+            p.record(host, port, method, &verdict).unwrap();
+            let handle = log.handle_for(SessionId::new(MCP_SENTINEL_SESSION));
+            let rows = log.get_since(&handle, 0).unwrap();
+            assert!(
+                rows.iter().any(|r| matches!(
+                    &r.event,
+                    SessionEvent::SandboxEgressVerdict {
+                        host: row_host,
+                        port: row_port,
+                        method: Some(row_method),
+                        allowed: false,
+                        reason: Some(SandboxEgressDenyReason::ProviderHost),
+                        ..
+                    } if row_host == host && *row_port == port && row_method == method
+                )),
+                "corpus id={id}: missing refusal row naming host and method: {rows:?}"
+            );
+        }
+        assert!(
+            saw_explicit && saw_wildcard,
+            "corpus must cover both explicit allowlist and '*' MCP egress provider-host refusals"
+        );
+    }
 }

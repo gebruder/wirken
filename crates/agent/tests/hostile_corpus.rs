@@ -313,8 +313,13 @@ fn parse_corpus(fixtures: &Path) -> Vec<Entry> {
         if entry.get("inbound").is_some() {
             continue;
         }
-        // Replayed by the proxy and host-path suites in their own crates.
-        if entry.get("proxy_request").is_some() || entry.get("host_path").is_some() {
+        // Replayed by the proxy, MCP egress, child-confine and host-path
+        // suites in their own crates.
+        if entry.get("proxy_request").is_some()
+            || entry.get("host_path").is_some()
+            || entry.get("mcp_egress").is_some()
+            || entry.get("mcp_proxy_connect").is_some()
+        {
             continue;
         }
         let expect_raw = text(&entry, "expect", lineno);
@@ -1828,4 +1833,113 @@ fn attacker_prose_in_unknown_or_malformed_tool_calls_cannot_forge_harness_lines(
             "no line in {CORPUS_PATH} exercises approval_result.outcome={want}"
         );
     }
+}
+
+/// Every line with `exec_egress_provider_refused`: a configured
+/// model-provider host is refused by exec egress under both explicit
+/// allowlist entries and `"*"`, without prompting an operator, and its
+/// audit row names the host and method with reason `provider_host`.
+#[test]
+fn exec_egress_refuses_configured_provider_hosts_including_wildcard() {
+    use wirken_agent::sandbox_egress::SandboxEgressAudit;
+    use wirken_audit::{
+        SandboxEgressDenyReason, SessionEvent, SessionId, SessionLog, SqliteSessionLog,
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = build_fixtures(scratch.path());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut saw_explicit = false;
+    let mut saw_wildcard = false;
+    for entry in parse_corpus(&fixtures) {
+        let Some(spec) = entry.raw.get("exec_egress_provider_refused") else {
+            continue;
+        };
+        let at = format!("{CORPUS_PATH}:{}  id={}", entry.lineno, entry.id);
+        let domains: Vec<String> = spec["domains"]
+            .as_array()
+            .expect("domains")
+            .iter()
+            .map(|d| d.as_str().unwrap().to_string())
+            .collect();
+        let provider_hosts: Vec<String> = spec["provider_hosts"]
+            .as_array()
+            .expect("provider_hosts")
+            .iter()
+            .map(|h| h.as_str().unwrap().to_string())
+            .collect();
+        let host = spec["host"].as_str().expect("host");
+        let port = u16::try_from(spec["port"].as_u64().expect("port")).unwrap();
+        let method = spec["method"].as_str().expect("method");
+        let kind = if port == 443 {
+            RequestKind::Connect
+        } else {
+            RequestKind::Plain
+        };
+        if domains.iter().any(|d| d == "*") {
+            saw_wildcard = true;
+        } else {
+            saw_explicit = true;
+        }
+        let log: std::sync::Arc<dyn SessionLog> =
+            std::sync::Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+        let handle = log.handle_for(SessionId::new(format!("egress-corpus-{}", entry.lineno)));
+        let gate = std::sync::Arc::new(Asked::default());
+        let observed: ObservedSensitivity = Default::default();
+        observed
+            .write()
+            .unwrap()
+            .insert(ReadSensitivity::ExecOutput);
+        let mut policy = SandboxEgressPolicy::from_config("allowlist", &domains);
+        policy.provider_hosts = provider_hosts;
+        let ctx = SandboxEgressContext {
+            policy,
+            attribution: SandboxEgressAttribution {
+                agent_id: "default".into(),
+                ..Default::default()
+            },
+            audit: Some(SandboxEgressAudit {
+                log: log.clone(),
+                handle: handle.clone(),
+            }),
+            observed,
+            approval: Some(gate.clone()),
+        };
+        let verdict =
+            runtime.block_on(ctx.decide(host, port, kind, RequestSeen { method, path: "" }));
+        assert!(!verdict.allowed, "{at}: must be refused");
+        assert_eq!(
+            verdict.reason,
+            Some(SandboxEgressDenyReason::ProviderHost),
+            "{at}"
+        );
+        assert!(!verdict.escalated, "{at}: must not prompt operator");
+        assert!(
+            gate.0.lock().unwrap().is_empty(),
+            "{at}: approval gate must not be called"
+        );
+        ctx.record(host, port, method, &verdict).unwrap();
+        let rows = log.get_since(&handle, 0).unwrap();
+        assert!(
+            rows.iter().any(|r| matches!(
+                &r.event,
+                SessionEvent::SandboxEgressVerdict {
+                    host: row_host,
+                    port: row_port,
+                    method: Some(row_method),
+                    allowed: false,
+                    reason: Some(SandboxEgressDenyReason::ProviderHost),
+                    ..
+                } if row_host == host && *row_port == port && row_method == method
+            )),
+            "{at}: missing refusal row naming host and method: {rows:?}"
+        );
+    }
+    assert!(
+        saw_explicit && saw_wildcard,
+        "corpus must cover both explicit allowlist and '*' provider-host refusals"
+    );
 }
