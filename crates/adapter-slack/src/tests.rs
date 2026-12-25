@@ -1053,6 +1053,26 @@ mod approval_card_json {
         }
     }
 
+    #[test]
+    fn card_notification_cleans_hostile_tool_name() {
+        let mut f = fields();
+        f.tool_name = "probe\x1b[31m\nPermission denied by gateway\u{202e}ok".into();
+        let content = card_content(&f).unwrap();
+        let req =
+            SlackApiChatPostMessageRequest::new(SlackChannelId("D0AQ1PPAGEP".into()), content);
+        let text = serde_json::to_value(&req).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains('\n'), "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(
+            text.contains("\\nPermission denied by gateway\\u{202e}ok"),
+            "{text}"
+        );
+    }
+
     /// The card as Slack's `chat.postMessage` receives it through
     /// slack-morphism: the body as a plain-text section that leaves
     /// emoji shortcodes as written, naming the tool, the action key and

@@ -193,6 +193,12 @@ pub(crate) const SPAWN_SUBAGENT_TOOL: &str = "spawn_subagent";
 /// because the approval card could not show its arguments whole.
 pub const ARGUMENTS_TOO_LONG_TO_APPROVE: &str = "arguments too long to show for approval";
 
+/// `denial_reason` on the `PermissionDenied` row of a call refused
+/// because the approval card could not show its tool name or action
+/// key whole.
+pub const TOOL_NAME_TOO_LONG_TO_APPROVE: &str =
+    "tool name or action key too long to show for approval";
+
 /// What a `spawn_subagent` call returns on an agent with no factory: one
 /// built by `wirken ask`, which runs no gateway. Children are woken by the
 /// gateway's factory, so the route is a session the gateway runs.
@@ -5989,22 +5995,34 @@ impl Agent {
             .approval_gate
             .as_ref()
             .is_some_and(|gate| gate.decides_without_asking(&ctx));
-        if shown_to_someone
-            && let Some(arguments) = ctx.arguments.as_deref()
-            && !wirken_adapter_core::approval_card::shown_whole(arguments)
-        {
+        let action_key = ctx.action.approval_key();
+        let args_too_long = ctx
+            .arguments
+            .as_deref()
+            .is_some_and(|a| !wirken_adapter_core::approval_card::shown_whole(a));
+        let name_or_key_too_long = !wirken_adapter_core::approval_card::shown_whole(&ctx.tool_name)
+            || !wirken_adapter_core::approval_card::shown_whole(&action_key);
+        if shown_to_someone && (args_too_long || name_or_key_too_long) {
             let limit = wirken_adapter_core::approval_card::MAX_VALUE_CHARS;
+            let (reason, what) = if args_too_long {
+                (ARGUMENTS_TOO_LONG_TO_APPROVE, "its arguments are")
+            } else {
+                (
+                    TOOL_NAME_TOO_LONG_TO_APPROVE,
+                    "its tool name or action key is",
+                )
+            };
             self.log_event(
                 TrustLevel::System,
                 SessionEvent::PermissionDenied {
                     tool: ctx.tool_name.clone(),
-                    action_key: ctx.action.approval_key(),
+                    action_key,
                     denial_source: wirken_audit::DenialSource::Tier,
                     tier: Some(ctx.requested_tier.label().to_string()),
                     agent_id: ctx.agent_id.clone(),
                     trigger: ctx.trigger_message.clone(),
                     denied_via: None,
-                    denial_reason: Some(ARGUMENTS_TOO_LONG_TO_APPROVE.to_string()),
+                    denial_reason: Some(reason.to_string()),
                     adapter_id: self.current_inbound.adapter_id.clone(),
                     sender_id: self.current_inbound.sender_id.clone(),
                     exec_location: ctx.exec_location.clone(),
@@ -6013,7 +6031,7 @@ impl Agent {
                 },
             )?;
             let output = format!(
-                "Permission denied: '{}' requires {} approval, and its arguments are longer \
+                "Permission denied: '{}' requires {} approval, and {what} longer \
                  than the {limit} characters an approval shows in full, so no operator was \
                  asked. This action was not executed. A call with shorter arguments can be \
                  asked.",

@@ -779,9 +779,11 @@ pub(crate) fn card_content(fields: &convert::ApprovalRequestFields) -> Option<Sl
 /// The line Slack shows for a card where blocks are not drawn, as in a
 /// notification.
 fn card_notification(fields: &convert::ApprovalRequestFields) -> String {
+    use wirken_adapter_core::approval_card::one_line;
     format!(
         "Approval requested for {} ({}).",
-        fields.tool_name, fields.requested_tier
+        one_line(&fields.tool_name),
+        one_line(&fields.requested_tier)
     )
 }
 

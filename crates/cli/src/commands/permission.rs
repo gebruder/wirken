@@ -118,8 +118,11 @@ pub async fn pending_list() -> Result<()> {
 }
 
 /// The `pending list` table: a header, then one row per request. The
-/// action key is last, since it can be as long as a file path.
+/// action key is last, since it can be as long as a file path. Every
+/// field passes through `one_line` so a crafted tool name or action key
+/// cannot emit terminal escapes, bidi controls, or extra table rows.
 fn pending_table(entries: &[wirken_ipc::permissions::PendingSummary]) -> Vec<String> {
+    use wirken_adapter_core::approval_card::one_line;
     let mut lines = vec![format!(
         "{:<36}  {:<14}  {:<18}  {:<6}  {:<6}  ACTION",
         "REQUEST", "AGENT", "TOOL", "TIER", "AGE"
@@ -129,12 +132,12 @@ fn pending_table(entries: &[wirken_ipc::permissions::PendingSummary]) -> Vec<Str
         // it appears nowhere else.
         lines.push(format!(
             "{:<36}  {:<14}  {:<18}  {:<6}  {:<6}  {}",
-            e.request_id,
-            e.agent_id,
-            e.tool_name,
-            e.requested_tier,
+            one_line(&e.request_id),
+            one_line(&e.agent_id),
+            one_line(&e.tool_name),
+            one_line(&e.requested_tier),
             format!("{}s", e.age_seconds),
-            e.action_key,
+            one_line(&e.action_key),
         ));
     }
     lines

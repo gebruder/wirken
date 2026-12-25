@@ -1657,10 +1657,10 @@ function approvalSentence(ev) {
     // The gate names its own reason on the event as the trigger text:
     // sandbox egress to {host}:{port} after reading {basis}. Show that,
     // not a paraphrase of it.
-    const reason = String(ev.trigger_message || '').replace(/^sandbox egress to /, '');
+    const reason = oneLine(String(ev.trigger_message || '').replace(/^sandbox egress to /, ''));
     return 'Network egress from the sandbox' + (reason ? ' · escalated: ' + reason + '.' : '.') + tail;
   }
-  return String(ev.tool_name || 'This tool') + ' needs approval.' + tail;
+  return oneLine(ev.tool_name || 'This tool') + ' needs approval.' + tail;
 }
 
 // What the agent wants, in one phrase per action family: the families
@@ -1673,7 +1673,7 @@ function approvalWants(ev) {
   if (key.startsWith('cross_channel_memory:')) return 'read another channel’s memory';
   if (key.startsWith('file:')) return 'reach a file outside the workspace';
   if (ev.tool_name === 'sandbox_egress') return 'reach the network from the sandbox';
-  return 'use ' + String(ev.tool_name || 'a tool');
+  return 'use ' + oneLine(ev.tool_name || 'a tool');
 }
 // What runs, as the call names it: the command for a shell call, else
 // the arguments as sent. Nothing when the action key is the whole ask.
@@ -10078,6 +10078,10 @@ mod tests {
         assert!(lines.contains("'(none; the action key is the whole ask)'"));
         assert!(script.contains("if (runtime === 'gvisor') return 'gVisor (runsc)';"));
         assert!(script.contains("line.claim ? ' approval-claim' : ''"));
+        assert!(
+            script.contains("return oneLine(ev.tool_name || 'This tool') + ' needs approval.'")
+        );
+        assert!(script.contains("return 'use ' + oneLine(ev.tool_name || 'a tool');"));
         assert!(HTML.contains(".approval-claim .approval-value { font-style: italic;"));
     }
 
