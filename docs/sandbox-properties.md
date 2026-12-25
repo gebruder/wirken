@@ -23,7 +23,7 @@ at [`crates/agent/src/sandbox.rs:40`](../crates/agent/src/sandbox.rs)):
 | `GVisor` | no | Docker `runsc` | Same container settings; the OCI runtime is gVisor. Every guest syscall is intercepted by gVisor's userspace kernel (`Sentry`) instead of reaching the host kernel directly. The seccomp profile is not applied to the workload; see [gVisor delta](#gvisor-delta-sandboxmodegvisor). |
 | `Kata` | no | Docker `kata` | Same container settings; the OCI runtime is Kata Containers, which starts each container in a virtual machine with its own kernel. See [Kata mode](#kata-mode-sandboxmodekata). |
 | `Landlock` | no | none: Linux Landlock and seccomp | The `exec` tool runs on this host with no container runtime, as a child confined before it execs. See [Landlock mode](#landlock-mode-sandboxmodelandlock). |
-| `Off` | no | none | No sandboxing. Opt-in via `"mode":"off"` in `~/.wirken/sandbox.json`. The shell process runs as the agent's UID with the agent's privileges. |
+| `Off` | no | none | No sandboxing. Opt-in via `"mode":"off"` in `~/.wirken/sandbox.json`. The shell process runs as the agent's UID with the agent's privileges. `"mode": "off"` has no network isolation and reaches local services such as Ollama directly. |
 
 A `mode` that is none of the five is refused when `sandbox.json` is
 loaded, with an error naming the file and the value, and `wirken run` does
