@@ -479,173 +479,174 @@ pub async fn verify(
                 Vec::new(),
             )
         } else if agent_id.starts_with("lyrik-") {
-        let is_top_level_run = !session_id.contains('/');
-        let root_has_events = session_log
-            .last_index(&probe_handle)
-            .context("session log query failed")?
-            .is_some();
-        let unverifiable = |reason: &str| -> ! {
-            let chain_status = session_log
-                .verify(&probe_handle)
-                .unwrap_or(wirken_audit::SessionVerifyResult::Empty);
-            println!();
-            println!("  wirken sessions verify {session_id}");
-            println!("  ──────────────────────");
-            println!("  agent:               {agent_id}");
-            println!("  status:              unverifiable");
-            println!("  reason:              {reason}");
-            match &chain_status {
-                wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
-                    println!("  chain:               OK ({rows_verified} rows)");
+            let is_top_level_run = !session_id.contains('/');
+            let root_has_events = session_log
+                .last_index(&probe_handle)
+                .context("session log query failed")?
+                .is_some();
+            let unverifiable = |reason: &str| -> ! {
+                let chain_status = session_log
+                    .verify(&probe_handle)
+                    .unwrap_or(wirken_audit::SessionVerifyResult::Empty);
+                println!();
+                println!("  wirken sessions verify {session_id}");
+                println!("  ──────────────────────");
+                println!("  agent:               {agent_id}");
+                println!("  status:              unverifiable");
+                println!("  reason:              {reason}");
+                match &chain_status {
+                    wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
+                        println!("  chain:               OK ({rows_verified} rows)");
+                    }
+                    wirken_audit::SessionVerifyResult::Empty => {
+                        println!("  chain:               EMPTY");
+                    }
+                    wirken_audit::SessionVerifyResult::Broken {
+                        seq,
+                        expected_hash,
+                        actual_hash,
+                        ..
+                    } => {
+                        println!(
+                            "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                        );
+                        println!();
+                        std::process::exit(3);
+                    }
                 }
-                wirken_audit::SessionVerifyResult::Empty => {
-                    println!("  chain:               EMPTY");
-                }
-                wirken_audit::SessionVerifyResult::Broken {
-                    seq,
-                    expected_hash,
-                    actual_hash,
-                    ..
-                } => {
-                    println!(
-                        "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
-                    );
-                    println!();
-                    std::process::exit(3);
-                }
-            }
-            println!();
-            std::process::exit(6);
-        };
-        let meta = match super::lyrik::load_run_verify_metadata(&cfg.data_dir, &agent_id) {
-            Ok(Some(meta)) => meta,
-            Ok(None) => {
-                if !root_has_events {
-                    eprintln!("  No events for session '{session_id}'.");
-                    std::process::exit(4);
-                }
-                unverifiable(&format!(
-                    "no Lyrik run metadata found for '{agent_id}'; target workspace and staged \
-                     skills cannot be resolved offline"
-                ))
-            }
-            Err(e) => {
-                if !root_has_events {
-                    eprintln!("  No events for session '{session_id}'.");
-                    std::process::exit(4);
-                }
-                unverifiable(&e)
-            }
-        };
-        let any_lane_has_events = meta.lanes.iter().any(|l| {
-            let h = session_log.handle_for(wirken_audit::SessionId::new(l.session_id.clone()));
-            session_log.last_index(&h).ok().flatten().is_some()
-        });
-        if !root_has_events && !(is_top_level_run && any_lane_has_events) {
-            eprintln!("  No events for session '{session_id}'.");
-            std::process::exit(4);
-        }
-        let staged_skills = match super::lyrik::load_staged_run_skills_for_verify(&meta) {
-            Ok(skills) => skills,
-            Err(reason) => unverifiable(&reason),
-        };
-        if is_top_level_run && !meta.lanes.is_empty() {
-            let code = verify_lyrik_multi_lane(
-                &meta,
-                &staged_skills,
-                session_id,
-                strict,
-                session_log.clone(),
-            )
-            .await?;
-            if code != 0 {
-                std::process::exit(code);
-            }
-            return Ok(());
-        }
-        let rows = session_log
-            .get_since(&probe_handle, 0)
-            .context("session log query failed")?;
-        let mut system_prompts = 0usize;
-        let mut turn_steps = std::collections::BTreeSet::new();
-        for r in &rows {
-            match &r.event {
-                wirken_audit::SessionEvent::SystemPromptSet { .. } => system_prompts += 1,
-                wirken_audit::SessionEvent::LlmRequest {
-                    purpose,
-                    step: Some(step),
-                    ..
-                } if purpose.is_turn() => {
-                    turn_steps.insert(step.clone());
-                }
-                _ => {}
-            }
-        }
-        if system_prompts > 1 || turn_steps.len() > 1 {
-            let steps: Vec<&str> = turn_steps.iter().map(String::as_str).collect();
-            let detail = if turn_steps.len() > 1 {
-                format!(
-                    "multiple Lyrik walk/replay conversations ({}) share one session lane",
-                    steps.join(", ")
-                )
-            } else {
-                format!(
-                    "{system_prompts} interleaved Lyrik agent conversations share one session lane"
-                )
+                println!();
+                std::process::exit(6);
             };
-            unverifiable(&format!(
-                "session '{session_id}' is not linearly replayable: {detail}, so per-turn \
+            let meta = match super::lyrik::load_run_verify_metadata(&cfg.data_dir, &agent_id) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => {
+                    if !root_has_events {
+                        eprintln!("  No events for session '{session_id}'.");
+                        std::process::exit(4);
+                    }
+                    unverifiable(&format!(
+                        "no Lyrik run metadata found for '{agent_id}'; target workspace and staged \
+                     skills cannot be resolved offline"
+                    ))
+                }
+                Err(e) => {
+                    if !root_has_events {
+                        eprintln!("  No events for session '{session_id}'.");
+                        std::process::exit(4);
+                    }
+                    unverifiable(&e)
+                }
+            };
+            let any_lane_has_events = meta.lanes.iter().any(|l| {
+                let h = session_log.handle_for(wirken_audit::SessionId::new(l.session_id.clone()));
+                session_log.last_index(&h).ok().flatten().is_some()
+            });
+            if !root_has_events && !(is_top_level_run && any_lane_has_events) {
+                eprintln!("  No events for session '{session_id}'.");
+                std::process::exit(4);
+            }
+            let staged_skills = match super::lyrik::load_staged_run_skills_for_verify(&meta) {
+                Ok(skills) => skills,
+                Err(reason) => unverifiable(&reason),
+            };
+            if is_top_level_run && !meta.lanes.is_empty() {
+                let code = verify_lyrik_multi_lane(
+                    &meta,
+                    &staged_skills,
+                    session_id,
+                    strict,
+                    session_log.clone(),
+                )
+                .await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+            let rows = session_log
+                .get_since(&probe_handle, 0)
+                .context("session log query failed")?;
+            let mut system_prompts = 0usize;
+            let mut turn_steps = std::collections::BTreeSet::new();
+            for r in &rows {
+                match &r.event {
+                    wirken_audit::SessionEvent::SystemPromptSet { .. } => system_prompts += 1,
+                    wirken_audit::SessionEvent::LlmRequest {
+                        purpose,
+                        step: Some(step),
+                        ..
+                    } if purpose.is_turn() => {
+                        turn_steps.insert(step.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if system_prompts > 1 || turn_steps.len() > 1 {
+                let steps: Vec<&str> = turn_steps.iter().map(String::as_str).collect();
+                let detail = if turn_steps.len() > 1 {
+                    format!(
+                        "multiple Lyrik walk/replay conversations ({}) share one session lane",
+                        steps.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{system_prompts} interleaved Lyrik agent conversations share one session lane"
+                    )
+                };
+                unverifiable(&format!(
+                    "session '{session_id}' is not linearly replayable: {detail}, so per-turn \
                  messages_hash cannot be recomputed across separate conversations"
-            ));
-        }
-        let lane_override = meta.lanes.iter().find(|l| l.session_id == session_id);
-        let model = lane_override
-            .and_then(|l| l.model.as_deref())
-            .unwrap_or(&meta.model);
-        let mut llm = LlmConfig::from_provider(&meta.provider, &meta.base_url, model);
-        llm.context_window = lane_override
-            .and_then(|l| l.context_window)
-            .unwrap_or(meta.context_window);
-        let run_dir = meta
-            .target
-            .join(".lyrik")
-            .join("state")
-            .join("runs")
-            .join(&meta.run_id);
-        (
-            meta.target,
-            llm,
-            Default::default(),
-            staged_skills,
-            vec![run_dir],
-        )
-    } else {
-        // Fall back to provider.json (the default agent's config).
-        if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir) {
-            tracing::warn!("{e}");
-        }
-        let provider_path = cfg.data_dir.join("provider.json");
-        if !provider_path.exists() {
-            eprintln!("  No agent '{agent_id}' configured. Run `wirken setup` first.");
-            std::process::exit(4);
-        }
-        let provider_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&provider_path)?)?;
-        let provider = provider_json["provider"].as_str().unwrap_or("ollama");
-        let model = provider_json["model"].as_str().unwrap_or("llama3");
-        let base_url = provider_json["base_url"]
-            .as_str()
-            .unwrap_or("http://localhost:11434/v1");
-        (
-            cfg.data_dir.join("workspace"),
-            LlmConfig::from_provider(provider, base_url, model),
-            // The provider.json fallback has no AgentConfig row, so
-            // it has no ceilings to carry.
-            Default::default(),
-            super::skills_for_default_agent(&cfg)?,
-            Vec::new(),
-        )
-    };
+                ));
+            }
+            let lane_override = meta.lanes.iter().find(|l| l.session_id == session_id);
+            let model = lane_override
+                .and_then(|l| l.model.as_deref())
+                .unwrap_or(&meta.model);
+            let mut llm = LlmConfig::from_provider(&meta.provider, &meta.base_url, model);
+            llm.context_window = lane_override
+                .and_then(|l| l.context_window)
+                .unwrap_or(meta.context_window);
+            let run_dir = meta
+                .target
+                .join(".lyrik")
+                .join("state")
+                .join("runs")
+                .join(&meta.run_id);
+            (
+                meta.target,
+                llm,
+                Default::default(),
+                staged_skills,
+                vec![run_dir],
+            )
+        } else {
+            // Fall back to provider.json (the default agent's config).
+            if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir)
+            {
+                tracing::warn!("{e}");
+            }
+            let provider_path = cfg.data_dir.join("provider.json");
+            if !provider_path.exists() {
+                eprintln!("  No agent '{agent_id}' configured. Run `wirken setup` first.");
+                std::process::exit(4);
+            }
+            let provider_json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&provider_path)?)?;
+            let provider = provider_json["provider"].as_str().unwrap_or("ollama");
+            let model = provider_json["model"].as_str().unwrap_or("llama3");
+            let base_url = provider_json["base_url"]
+                .as_str()
+                .unwrap_or("http://localhost:11434/v1");
+            (
+                cfg.data_dir.join("workspace"),
+                LlmConfig::from_provider(provider, base_url, model),
+                // The provider.json fallback has no AgentConfig row, so
+                // it has no ceilings to carry.
+                Default::default(),
+                super::skills_for_default_agent(&cfg)?,
+                Vec::new(),
+            )
+        };
 
     // MCP tool definitions come from the running servers and are not
     // on the chain, so with servers configured the offered tool set
