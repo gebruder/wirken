@@ -7094,6 +7094,12 @@ impl Agent {
         );
         let dryrun_handle = dryrun_log.handle_for(wirken_audit::SessionId::new("dryrun"));
 
+        let mutable_prefixes: Vec<PathBuf> = opts
+            .mutable_read_prefixes
+            .iter()
+            .map(|p| crate::file_scope::resolve(p))
+            .collect();
+
         let mut events_verified = 0usize;
         let mut events_unverifiable = 0usize;
         let mut divergences: Vec<DivergenceRecord> = Vec::new();
@@ -7191,7 +7197,17 @@ impl Agent {
                                 )
                         });
                         let args = find_call_arguments(&rows, call_id);
-                        if redacted {
+                        let under_mutable_prefix = !mutable_prefixes.is_empty()
+                            && args
+                                .as_deref()
+                                .and_then(|a| self.fs_axis_for_call(tool_name, a))
+                                .is_some_and(|(_, p)| {
+                                    let resolved = crate::file_scope::resolve(&p);
+                                    mutable_prefixes
+                                        .iter()
+                                        .any(|prefix| resolved.starts_with(prefix))
+                                });
+                        if redacted || under_mutable_prefix {
                             events_unverifiable += 1;
                         } else if let Some(args) = args.as_deref()
                             && self.gates_refuse(tool_name, args)
@@ -8470,13 +8486,21 @@ pub struct VerifyReport {
 }
 
 /// What a caller knows about a session that its chain does not carry.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
     /// The tools the session was offered included definitions the
     /// verifier cannot rebuild, such as an MCP server's, which come
     /// from the running server and are not on the chain. Each
     /// `tools_hash` is then reported as unverifiable, never divergent.
     pub tools_unrecomputable: bool,
+    /// Absolute path prefixes under the workspace that the run itself
+    /// writes and mutates during execution (for example a Lyrik run's
+    /// `.lyrik/state/runs/<run-id>` staging directory). Deterministic
+    /// read tools targeting paths under these prefixes are marked
+    /// unverifiable instead of being re-executed against the post-run
+    /// workspace, while reads of the scanned target outside them stay
+    /// strictly verified.
+    pub mutable_read_prefixes: Vec<PathBuf>,
 }
 
 impl VerifyReport {

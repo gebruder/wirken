@@ -622,9 +622,13 @@ signature against the recorded `staging_root_pub`; it never falls back to
 `provider.json`, the default workspace, or default skills. On a multi-walk run,
 `wirken sessions verify lyrik-<run-id>` verifies the root lane and every
 recorded walk lane independently, reporting each walk's verdict without
-stopping at the first divergence. Runner-direct sandbox calls (`runner-*`) and
-harness-recorded calls (`harness-*`) remain on the hash chain and are skipped
-when projecting conversation messages for `messages_hash` replay.
+stopping at the first divergence. Runner-direct sandbox calls (`runner-*`) and harness-recorded calls
+(`harness-*`) remain on the hash chain and are skipped when projecting
+conversation messages for `messages_hash` replay. Deterministic reads
+(`read_file`, `list_files`) targeting the run's own mutable
+`.lyrik/state/runs/<run-id>/` directory are counted unverifiable rather than
+re-executed against post-run cleaned staging, while reads of the scanned
+target remain strictly verified.
 
 If the metadata is missing, the target workspace or staged skills are absent
 or fail signature verification, a recorded lane has no events, or the session

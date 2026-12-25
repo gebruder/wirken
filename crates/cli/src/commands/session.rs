@@ -464,19 +464,21 @@ pub async fn verify(
     // permission blocks, and its sub-agent ceilings. Rebuilding any of
     // them differently reports a divergence for a session that was
     // recorded correctly.
-    let (workspace, llm_config, allowed_subagents, skills) = if agent_config_path.exists()
-        && let Ok(store) = AgentConfigStore::open(&agent_config_path)
-        && let Ok(agent_cfg) = store.get(&agent_id)
-    {
-        // A `v2` `tools_hash` covers `spawn_subagent`, which the agent
-        // is offered only when a ceiling is configured.
-        (
-            cfg.agent_workspace(&agent_cfg.id),
-            super::llm_config_for_agent(&agent_cfg),
-            agent_cfg.allowed_subagents.clone(),
-            super::skills_for_agent(&cfg, &agent_cfg)?,
-        )
-    } else if agent_id.starts_with("lyrik-") {
+    let (workspace, llm_config, allowed_subagents, skills, mutable_read_prefixes) =
+        if agent_config_path.exists()
+            && let Ok(store) = AgentConfigStore::open(&agent_config_path)
+            && let Ok(agent_cfg) = store.get(&agent_id)
+        {
+            // A `v2` `tools_hash` covers `spawn_subagent`, which the agent
+            // is offered only when a ceiling is configured.
+            (
+                cfg.agent_workspace(&agent_cfg.id),
+                super::llm_config_for_agent(&agent_cfg),
+                agent_cfg.allowed_subagents.clone(),
+                super::skills_for_agent(&cfg, &agent_cfg)?,
+                Vec::new(),
+            )
+        } else if agent_id.starts_with("lyrik-") {
         let is_top_level_run = !session_id.contains('/');
         let root_has_events = session_log
             .last_index(&probe_handle)
@@ -604,7 +606,19 @@ pub async fn verify(
         llm.context_window = lane_override
             .and_then(|l| l.context_window)
             .unwrap_or(meta.context_window);
-        (meta.target, llm, Default::default(), staged_skills)
+        let run_dir = meta
+            .target
+            .join(".lyrik")
+            .join("state")
+            .join("runs")
+            .join(&meta.run_id);
+        (
+            meta.target,
+            llm,
+            Default::default(),
+            staged_skills,
+            vec![run_dir],
+        )
     } else {
         // Fall back to provider.json (the default agent's config).
         if let Err(e) = wirken_gateway::agent_config::move_hetzner_provider_json(&cfg.data_dir) {
@@ -629,6 +643,7 @@ pub async fn verify(
             // it has no ceilings to carry.
             Default::default(),
             super::skills_for_default_agent(&cfg)?,
+            Vec::new(),
         )
     };
 
@@ -695,6 +710,7 @@ pub async fn verify(
     let report = agent
         .verify_with(wirken_agent::VerifyOptions {
             tools_unrecomputable: mcp_config.is_some(),
+            mutable_read_prefixes,
         })
         .await
         .context("verify failed")?;
@@ -1073,9 +1089,16 @@ async fn verify_lyrik_multi_lane(
                 )
             })?;
         let agent = agent_arc.lock().await;
+        let run_dir = meta
+            .target
+            .join(".lyrik")
+            .join("state")
+            .join("runs")
+            .join(&meta.run_id);
         let report = agent
             .verify_with(wirken_agent::VerifyOptions {
                 tools_unrecomputable: false,
+                mutable_read_prefixes: vec![run_dir],
             })
             .await
             .with_context(|| format!("verify failed for lane '{}'", lane.session_id))?;

@@ -345,3 +345,143 @@ fn sessions_verify_on_legacy_single_lane_multi_walk_session_exits_6_unverifiable
         "expected unverifiable message:\n{output}"
     );
 }
+
+#[test]
+fn sessions_verify_does_not_diverge_when_walk_lists_or_reads_own_staging_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, data, target) = (
+        tmp.path().join("home"),
+        tmp.path().join("data"),
+        tmp.path().join("target"),
+    );
+    let run_id = "verify-staging-reads";
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(target.join("src")).unwrap();
+    std::fs::write(
+        target.join("src/app.py"),
+        "def run_expr(x):\n    return eval(x)\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let walk_dir = data.join("lyrik/walks/sink-walk");
+    std::fs::create_dir_all(&walk_dir).unwrap();
+    std::fs::write(
+        walk_dir.join("SKILL.md"),
+        "---\nname: sink-walk\ndescription: test walk\n---\n\n# sink-walk\n",
+    )
+    .unwrap();
+
+    let staging_rel = format!(".lyrik/state/runs/{run_id}/staging/sink-walk");
+    let step_rel = format!("{staging_rel}/steps/step-01.json");
+    let step_body = serde_json::json!({
+        "step": "target_selection",
+        "claim": "src/app.py calls eval on its argument",
+        "code_revision": "none",
+        "check": "read_file src/app.py",
+        "evidence": ["src/app.py:2: return eval(x)"],
+        "open_questions": [],
+    })
+    .to_string();
+
+    // During the walk, list_files on staging/sink-walk sees steps/,
+    // rejections/, reproductions/, replays/, findings/ — which
+    // aggregation removes at the end of the run — and read_file reads
+    // step-01.json before steps/ is removed. Target reads (src/app.py)
+    // must still be strictly verified.
+    let model = ScriptedModel::start(vec![
+        call(
+            "call_probe",
+            "probe_ping",
+            serde_json::json!({"marker": "ok"}),
+        ),
+        call(
+            "call_list_staging",
+            "list_files",
+            serde_json::json!({"path": staging_rel}),
+        ),
+        call(
+            "call_read_target",
+            "read_file",
+            serde_json::json!({"path": "src/app.py"}),
+        ),
+        call(
+            "call_write_step",
+            "write_file",
+            serde_json::json!({"path": step_rel, "content": step_body}),
+        ),
+        call(
+            "call_read_step",
+            "read_file",
+            serde_json::json!({"path": step_rel}),
+        ),
+        serde_json::json!({"role": "assistant", "content": "Done."}),
+    ]);
+    let pin = serde_json::json!({
+        "provider": "ollama",
+        "model": "scripted",
+        "base_url": model.base_url,
+    });
+    std::fs::create_dir_all(target.join(".lyrik")).unwrap();
+    std::fs::write(
+        common::lyrik_config(&data, &target),
+        serde_json::json!({
+            "scope": {"include": ["src/**/*"], "exclude": []},
+            "phases": {"framing": pin},
+            "walks": ["sink-walk"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = wirken(&data)
+        .args([
+            "lyrik",
+            "run",
+            "--target",
+            &target.display().to_string(),
+            "--run",
+            run_id,
+            "--bench",
+        ])
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .env_remove("WIRKEN_ALLOW_UNSIGNED_SKILLS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "lyrik run failed ({:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let session_id = format!("lyrik-{run_id}");
+    let (code, output) = verify_session(&data, &home, &session_id);
+    assert_eq!(
+        code,
+        Some(0),
+        "expected clean verify (exit 0) when walk reads/lists its own mutable staging dir:\n{output}"
+    );
+    let walk_lane = format!("{session_id}/walk/sink-walk");
+    let (lane_code, lane_output) = verify_session(&data, &home, &walk_lane);
+    assert_eq!(
+        lane_code,
+        Some(0),
+        "expected clean single-lane verify (exit 0):\n{lane_output}"
+    );
+
+    // Target reads outside `.lyrik/state/runs/<run_id>` must still be
+    // strictly verified: editing `src/app.py` must cause divergence.
+    std::fs::write(
+        target.join("src/app.py"),
+        "def run_expr(x):\n    return int(x)\n",
+    )
+    .unwrap();
+    let (div_code, div_output) = verify_session(&data, &home, &session_id);
+    assert_eq!(
+        div_code,
+        Some(1),
+        "expected divergence (exit 1) after modifying target file:\n{div_output}"
+    );
+}
