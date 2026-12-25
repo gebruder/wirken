@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.9] - 2026-12-25
+
 ### Added
 
 - `wirken doctor --sandbox` runs boundary probes inside the configured sandbox
@@ -226,6 +228,11 @@ tagged.
 
 ### Fixed
 
+- `wirken sessions verify` skips mutable Lyrik staging reads so offline
+  verification does not fail on staging files written during the run
+  (`b4bff6d9`).
+- Lyrik step-record checking accepts and normalizes a `steps/` prefix in
+  `prior` (`54a10c63`).
 - Stopping an agent or cancelling a turn ends it before its next model call
   (non-streaming, streaming, compaction summary, `plan_child`, and sub-agent
   turns), before writing another `llm_request` row or sending the request to
@@ -276,6 +283,23 @@ tagged.
   directory rather than `/tmp`; and sanitizer frames count as the target's
   when a binary-offset frame names an assembly symbol defined in a cited file
   or when a frame sits inside a harness's copy of a cited C file's function.
+
+### Deferred
+
+- Dependabot alerts #29 and #30, against rsa 0.9.10 (RUSTSEC-2023-0071),
+  stay open. The fix is rsa 0.10.0, which no release of sev or tinfoil takes;
+  only public-key verification is reachable here, as `deny.toml` records.
+- Dependabot alerts #31 to #37, against protobuf 4.25.9, setuptools 79.0.1,
+  opentelemetry-api 1.25.0 and wcmatch 8.5.2 (PR #335 closed), stay open.
+  They are in `.github/semgrep-requirements.txt`, the Semgrep 1.95.0
+  environment CI runs the pqc rule tests in; nothing in it ships. Staying on
+  Semgrep 1.95.0 because newer releases pin `mcp==1.29.0`, which carries five
+  open advisories including one high.
+- Dependabot PR #339 (`slack-morphism` 2.34.0 to 2.35.0) is held inside
+  `crates/adapter-slack`.
+- rustls-platform-verifier stays at 0.6.2 until the Google Chat, iMessage,
+  Matrix, Teams and WhatsApp adapters have each passed a live round-trip on
+  0.7.1.
 
 ## [3.6.8] - 2026-12-15
 
