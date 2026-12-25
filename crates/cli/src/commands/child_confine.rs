@@ -28,12 +28,13 @@
 //! granted by its own entry, as the data directory's are, is not
 //! replaced by one created later under the same name.
 
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use wirken_sandbox::confine::{
-    ConnectPolicy, ConnectSupervisor, Network, NotifyChannel, Prepared, Rules, beneath_except,
-    resolver_files, system,
+    ConnectPolicy, ConnectSupervisor, IpPolicy, Network, NotifyChannel, Prepared, Rules,
+    beneath_except, resolver_files, system,
 };
 
 use wirken_mcp_proxy::host_paths::key_files;
@@ -177,6 +178,89 @@ pub(crate) fn adapter_sockets(gateway: &Path, signal: Option<&Path>) -> Vec<Path
     out
 }
 
+/// Non-global DNS nameserver addresses from `/etc/resolv.conf`, on
+/// port 53, so a confined adapter's glibc / trust-dns lookups through a
+/// local stub resolver (such as `127.0.0.53:53`) still work while every
+/// other host loopback port (including Ollama on `11434`) stays closed.
+fn resolv_conf_nameservers(content: &str) -> Vec<SocketAddr> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let rest = line.strip_prefix("nameserver")?;
+            if !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let raw = rest.split_whitespace().next()?;
+            let ip: IpAddr = raw.parse().ok()?;
+            (!wirken_sandbox::egress::is_global_unicast(ip)).then(|| SocketAddr::new(ip, 53))
+        })
+        .collect()
+}
+
+/// Non-global `ip:port` targets for an adapter's own configured server
+/// URL (`imessage`'s BlueBubbles URL, `matrix`'s homeserver, `signal`'s
+/// HTTP endpoint). Global addresses need no entry because `GlobalOnly`
+/// already admits them.
+fn endpoint_non_global_addrs(endpoint_url: &str) -> Vec<SocketAddr> {
+    let Ok(url) = url::Url::parse(endpoint_url.trim()) else {
+        return Vec::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Vec::new();
+    }
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if !wirken_sandbox::egress::is_global_unicast(ip) {
+            out.push(SocketAddr::new(ip, port));
+        }
+    } else if host.eq_ignore_ascii_case("localhost") {
+        out.push(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port));
+        out.push(SocketAddr::new(
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+            port,
+        ));
+    } else if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if !wirken_sandbox::egress::is_global_unicast(addr.ip()) && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// The IP connect policy for an adapter process: global-unicast public
+/// APIs, local DNS nameservers on port 53, and—only for adapters that
+/// take a server URL (`imessage`, `matrix`, `signal`)—that configured
+/// endpoint's non-global address. Host loopback and private services
+/// such as a local Ollama on `127.0.0.1:11434` are refused.
+pub(crate) fn adapter_ip_policy(adapter_id: &str, endpoint_url: Option<&str>) -> IpPolicy {
+    let mut allow = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|s| resolv_conf_nameservers(&s))
+        .unwrap_or_default();
+    if matches!(adapter_id, "imessage" | "matrix" | "signal")
+        && let Some(url) = endpoint_url
+    {
+        for addr in endpoint_non_global_addrs(url) {
+            if !allow.contains(&addr) {
+                allow.push(addr);
+            }
+        }
+    }
+    IpPolicy::GlobalOnly { allow }
+}
+
 /// The container runtime's socket, as the runtime client finds it.
 fn container_runtime_socket() -> Option<PathBuf> {
     match std::env::var("DOCKER_HOST") {
@@ -202,6 +286,7 @@ pub(crate) fn mcp_proxy_sockets(data_dir: &Path, refresh: &Path) -> Vec<PathBuf>
 pub(crate) struct Supervision {
     channel: NotifyChannel,
     unix: Vec<PathBuf>,
+    ip: IpPolicy,
     admitted: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
@@ -218,6 +303,7 @@ impl Supervision {
             notify,
             ConnectPolicy::Admit {
                 unix: self.unix,
+                ip: self.ip,
                 admitted: self.admitted,
             },
         )
@@ -227,12 +313,14 @@ impl Supervision {
 }
 
 /// Have `cmd`'s child confined to `rules` before its program runs, its
-/// Unix connects admitted to `unix` alone, each told to `admitted`.
-/// Start the returned supervision once the child is spawned.
+/// Unix connects admitted to `unix` alone and its IP connects checked
+/// against `ip`, each admitted Unix path told to `admitted`. Start the
+/// returned supervision once the child is spawned.
 pub(crate) fn confine(
     cmd: &mut tokio::process::Command,
     rules: &Rules,
     unix: Vec<PathBuf>,
+    ip: IpPolicy,
     admitted: Arc<dyn Fn(&Path) + Send + Sync>,
 ) -> Result<Supervision, String> {
     let channel = NotifyChannel::new().map_err(|e| format!("notify channel: {e}"))?;
@@ -245,6 +333,7 @@ pub(crate) fn confine(
     Ok(Supervision {
         channel,
         unix,
+        ip,
         admitted,
     })
 }
@@ -281,20 +370,22 @@ mod tests {
 
     /// Run `script` under `rules` and return what it printed.
     async fn run(rules: &Rules, script: &str) -> String {
-        spawn_confined("/bin/sh", &["-c", script], rules, Vec::new()).await
+        spawn_confined("/bin/sh", &["-c", script], rules, Vec::new(), IpPolicy::Any).await
     }
 
     /// Run `program` with `args` under `rules`, its Unix connects
-    /// admitted to `unix`, and return what it printed.
+    /// admitted to `unix` and IP connects checked against `ip`, and
+    /// return what it printed.
     async fn spawn_confined(
         program: &str,
         args: &[&str],
         rules: &Rules,
         unix: Vec<PathBuf>,
+        ip: IpPolicy,
     ) -> String {
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args).stdout(std::process::Stdio::piped());
-        let supervision = confine(&mut cmd, rules, unix, Arc::new(|_: &Path| {})).unwrap();
+        let supervision = confine(&mut cmd, rules, unix, ip, Arc::new(|_: &Path| {})).unwrap();
         let child = cmd.spawn().unwrap();
         supervision.start().unwrap();
         let out = child.wait_with_output().await.unwrap();
@@ -371,7 +462,14 @@ mod tests {
         let mut cmd = shell();
         configure_adapter_command(&mut cmd, "slack", &d, &d.join("gw.sock"));
         let rules = adapter_rules("slack", &d, Path::new("/bin/sh"));
-        let supervision = confine(&mut cmd, &rules, Vec::new(), Arc::new(|_: &Path| {})).unwrap();
+        let supervision = confine(
+            &mut cmd,
+            &rules,
+            Vec::new(),
+            IpPolicy::Any,
+            Arc::new(|_: &Path| {}),
+        )
+        .unwrap();
         let child = cmd.spawn().unwrap();
         supervision.start().unwrap();
         let adapter = seen(child.wait_with_output().await.unwrap());
@@ -629,8 +727,14 @@ mod tests {
                 "import socket; s=socket.socket(socket.AF_UNIX); s.connect({:?}); print('connected')",
                 sock.display().to_string()
             );
-            let got =
-                spawn_confined("/usr/bin/python3", &["-c", &script], rules, unix.to_vec()).await;
+            let got = spawn_confined(
+                "/usr/bin/python3",
+                &["-c", &script],
+                rules,
+                unix.to_vec(),
+                IpPolicy::Any,
+            )
+            .await;
             out.push((sock.clone(), got.contains("connected")));
         }
         out
@@ -659,12 +763,17 @@ mod tests {
         let adapter = (
             adapter_rules("slack", &d, python),
             adapter_sockets(&gateway, None),
+            adapter_ip_policy("slack", None),
         );
-        let proxy = (mcp_proxy_rules(&d, python), mcp_proxy_sockets(&d, &refresh));
+        let proxy = (
+            mcp_proxy_rules(&d, python),
+            mcp_proxy_sockets(&d, &refresh),
+            IpPolicy::Any,
+        );
         let sockets = host_sockets();
-        for (who, (rules, unix), own) in [
-            ("adapter", &adapter, &gateway),
-            ("mcp proxy", &proxy, &refresh),
+        for (who, (rules, unix, ip), own, loopback_allowed) in [
+            ("adapter", &adapter, &gateway, false),
+            ("mcp proxy", &proxy, &refresh, true),
         ] {
             let reached: Vec<_> = connects(rules, unix, &sockets)
                 .await
@@ -677,14 +786,81 @@ mod tests {
             let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = tcp.local_addr().unwrap().port();
             let script = format!(
-                "import socket; socket.create_connection(('127.0.0.1', {port})); print('tcp')"
+                concat!(
+                    "import socket\n",
+                    "try:\n",
+                    "    socket.create_connection(('127.0.0.1', {port}), timeout=2)\n",
+                    "    print('tcp')\n",
+                    "except OSError as e:\n",
+                    "    print('err', e.errno)\n",
+                ),
+                port = port
             );
-            let got =
-                spawn_confined("/usr/bin/python3", &["-c", &script], rules, unix.clone()).await;
-            assert!(
-                got.contains("tcp"),
-                "{who} did not reach the network: {got}"
-            );
+            let got = spawn_confined(
+                "/usr/bin/python3",
+                &["-c", &script],
+                rules,
+                unix.clone(),
+                ip.clone(),
+            )
+            .await;
+            if loopback_allowed {
+                assert!(
+                    got.contains("tcp"),
+                    "{who} did not reach the network: {got}"
+                );
+            } else {
+                assert!(
+                    got.contains("err "),
+                    "{who} was expected to receive EACCES on host loopback: {got}"
+                );
+                assert!(
+                    !got.contains("tcp"),
+                    "{who} reached a host loopback TCP port (e.g. local Ollama): {got}"
+                );
+            }
         }
+
+        // An adapter with a configured local server (BlueBubbles for iMessage)
+        // reaches only that endpoint's port and no other loopback port.
+        let allowed_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let allowed_port = allowed_tcp.local_addr().unwrap().port();
+        let ollama_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ollama_port = ollama_tcp.local_addr().unwrap().port();
+        let imsg_rules = adapter_rules("imessage", &d, python);
+        let imsg_unix = adapter_sockets(&gateway, None);
+        let imsg_ip = adapter_ip_policy(
+            "imessage",
+            Some(&format!("http://127.0.0.1:{allowed_port}")),
+        );
+        let probe = format!(
+            concat!(
+                "import socket\n",
+                "for name, host, port in [\n",
+                "    ('allowed', '127.0.0.1', {allowed_port}),\n",
+                "    ('ollama', '127.0.0.1', {ollama_port}),\n",
+                "    ('unspec', '0.0.0.0', {ollama_port}),\n",
+                "]:\n",
+                "    try:\n",
+                "        s = socket.create_connection((host, port), timeout=2)\n",
+                "        s.close()\n",
+                "        print(name, 'ok')\n",
+                "    except OSError:\n",
+                "        print(name, 'refused')\n",
+            ),
+            allowed_port = allowed_port,
+            ollama_port = ollama_port,
+        );
+        let got = spawn_confined(
+            "/usr/bin/python3",
+            &["-c", &probe],
+            &imsg_rules,
+            imsg_unix,
+            imsg_ip,
+        )
+        .await;
+        assert!(got.contains("allowed ok"), "{got}");
+        assert!(got.contains("ollama refused"), "{got}");
+        assert!(got.contains("unspec refused"), "{got}");
     }
 }

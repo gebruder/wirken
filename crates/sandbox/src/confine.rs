@@ -217,8 +217,26 @@ fn rule(conditions: Vec<SeccompCondition>) -> Result<SeccompRule, String> {
 /// The refusing filter for `network`.
 fn socket_filter(network: Network) -> Result<Option<BpfProgram>, String> {
     let mut rules = std::collections::BTreeMap::new();
+    let fast_open = libc::MSG_FASTOPEN as u64;
     match network {
-        Network::Admitted => {}
+        Network::Admitted => {
+            // Refuse TCP Fast Open sends so a child cannot open a TCP
+            // connection past the `connect` supervisor.
+            for (call, flags_arg) in [
+                (libc::SYS_sendto, 3u8),
+                (libc::SYS_sendmsg, 2),
+                (libc::SYS_sendmmsg, 3),
+            ] {
+                rules.insert(
+                    call,
+                    vec![rule(vec![cond(
+                        flags_arg,
+                        SeccompCmpOp::MaskedEq(fast_open),
+                        fast_open,
+                    )?])?],
+                );
+            }
+        }
         // Every call to `socket` matches, whatever its family.
         Network::None => {
             rules.insert(libc::SYS_socket, Vec::new());
@@ -238,7 +256,6 @@ fn socket_filter(network: Network) -> Result<Option<BpfProgram>, String> {
             rules.insert(libc::SYS_socket, refused);
             rules.insert(libc::SYS_bind, Vec::new());
             rules.insert(libc::SYS_listen, Vec::new());
-            let fast_open = libc::MSG_FASTOPEN as u64;
             for (call, flags_arg) in [
                 (libc::SYS_sendto, 3u8),
                 (libc::SYS_sendmsg, 2),
@@ -364,6 +381,48 @@ impl NotifyChannel {
     }
 }
 
+/// Which IPv4 and IPv6 destinations a [`ConnectPolicy::Admit`] child
+/// may connect to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum IpPolicy {
+    /// Any IPv4 or IPv6 destination (used by the MCP proxy, which may
+    /// connect to operator-configured local HTTP MCP servers).
+    #[default]
+    Any,
+    /// Only global-unicast addresses (per
+    /// [`crate::egress::is_global_unicast`]), plus the specific
+    /// non-global `ip:port` endpoints named in `allow` (such as local
+    /// DNS stub resolvers on port 53 or an adapter's own configured
+    /// local server). Blocks host loopback and private-network services
+    /// such as a local Ollama on `127.0.0.1:11434`.
+    GlobalOnly { allow: Vec<std::net::SocketAddr> },
+}
+
+/// Normalize an IPv4-mapped IPv6 address to its IPv4 equivalent so
+/// `[::ffff:127.0.0.1]:11434` is judged identically to `127.0.0.1:11434`.
+fn normalize_socket_addr(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr {
+        std::net::SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, v6.port())),
+            None => std::net::SocketAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+/// Whether `policy` allows connecting to `addr`. Pure, so callers and
+/// regression tests can assert the IP policy without spawning a child.
+pub fn ip_target_allowed(policy: &IpPolicy, addr: std::net::SocketAddr) -> bool {
+    match policy {
+        IpPolicy::Any => true,
+        IpPolicy::GlobalOnly { allow } => {
+            let target = normalize_socket_addr(addr);
+            crate::egress::is_global_unicast(target.ip())
+                || allow.iter().any(|a| normalize_socket_addr(*a) == target)
+        }
+    }
+}
+
 /// What a [`ConnectSupervisor`] does with each `connect`.
 pub enum ConnectPolicy {
     /// For a [`Network::Proxied`] child: connect a socket of the
@@ -378,14 +437,15 @@ pub enum ConnectPolicy {
     },
     /// For a [`Network::Admitted`] child: connect the child's own
     /// socket, from the parent. The family is read from the socket, not
-    /// from the address: an IPv4 or IPv6 socket is connected to the
-    /// address it names, a Unix one only to a path in `unix`, compared
-    /// resolved, which is told to `admitted`; any other is refused. The
-    /// socket connected is the one checked, so a descriptor swapped
-    /// after the check gains nothing, and an address rewritten after it
-    /// reaches one the policy admits or nothing.
+    /// from the address: an IPv4 or IPv6 socket is checked against `ip`,
+    /// a Unix one only to a path in `unix`, compared resolved, which is
+    /// told to `admitted`; any other is refused. The socket connected is
+    /// the one checked, so a descriptor swapped after the check gains
+    /// nothing, and an address rewritten after it reaches one the policy
+    /// admits or nothing.
     Admit {
         unix: Vec<PathBuf>,
+        ip: IpPolicy,
         admitted: std::sync::Arc<dyn Fn(&Path) + Send + Sync>,
     },
 }
@@ -501,14 +561,19 @@ fn supervise(
             ConnectPolicy::Admit { .. } => {
                 let (notify, policy) = (notify.clone(), policy.clone());
                 std::thread::spawn(move || {
-                    let ConnectPolicy::Admit { unix, admitted } = policy.as_ref() else {
+                    let ConnectPolicy::Admit { unix, ip, admitted } = policy.as_ref() else {
                         return;
                     };
-                    let error =
-                        match admit_connect(notify.as_raw_fd(), &notif, unix, admitted.as_ref()) {
-                            Ok(()) => 0,
-                            Err(e) => -e.raw_os_error().unwrap_or(libc::EACCES),
-                        };
+                    let error = match admit_connect(
+                        notify.as_raw_fd(),
+                        &notif,
+                        unix,
+                        ip,
+                        admitted.as_ref(),
+                    ) {
+                        Ok(()) => 0,
+                        Err(e) => -e.raw_os_error().unwrap_or(libc::EACCES),
+                    };
                     answer(notify.as_raw_fd(), notif.id, error);
                 });
             }
@@ -543,6 +608,7 @@ fn admit_connect(
     notify: RawFd,
     notif: &libc::seccomp_notif,
     unix: &[PathBuf],
+    ip_policy: &IpPolicy,
     admitted: &(dyn Fn(&Path) + Send + Sync),
 ) -> std::io::Result<()> {
     let last = || std::io::Error::last_os_error();
@@ -651,9 +717,40 @@ fn admit_connect(
             admitted_path = Some(resolved);
             (raw, size)
         }
-        // The socket's own family: whatever the address says, it reaches
-        // an address of that family.
-        libc::AF_INET | libc::AF_INET6 => (buf[..read].to_vec(), read),
+        // The socket's own family: check against `ip_policy` before
+        // connecting the copied bytes, so a child under `GlobalOnly`
+        // cannot reach host loopback or private services such as a
+        // local Ollama.
+        libc::AF_INET | libc::AF_INET6 => {
+            if !matches!(ip_policy, IpPolicy::Any) {
+                let sa_family = u16::from_ne_bytes([buf[0], buf[1]]) as i32;
+                if sa_family != libc::AF_UNSPEC {
+                    let target = match (domain, sa_family) {
+                        (libc::AF_INET, libc::AF_INET)
+                            if read >= std::mem::size_of::<libc::sockaddr_in>() =>
+                        {
+                            let port = u16::from_be_bytes([buf[2], buf[3]]);
+                            let ip = std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+                            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port))
+                        }
+                        (libc::AF_INET6, libc::AF_INET6)
+                            if read >= std::mem::size_of::<libc::sockaddr_in6>() =>
+                        {
+                            let port = u16::from_be_bytes([buf[2], buf[3]]);
+                            let mut octets = [0u8; 16];
+                            octets.copy_from_slice(&buf[8..24]);
+                            let ip = std::net::Ipv6Addr::from(octets);
+                            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0))
+                        }
+                        _ => return Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+                    };
+                    if !ip_target_allowed(ip_policy, target) {
+                        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                    }
+                }
+            }
+            (buf[..read].to_vec(), read)
+        }
         _ => return Err(std::io::Error::from_raw_os_error(libc::EACCES)),
     };
     // SAFETY: connect the copied socket to an address this function
@@ -1469,6 +1566,7 @@ print("connects", ok)
         };
         let admit = || ConnectPolicy::Admit {
             unix: vec![root.join("gateway.sock")],
+            ip: IpPolicy::Any,
             admitted: std::sync::Arc::new(|_: &Path| {}),
         };
         let mut outputs = Vec::new();
@@ -1507,5 +1605,44 @@ print("connects", ok)
         assert!(made(&outputs[0]) > 0, "{outputs:?}");
         assert!(made(&outputs[2]) > 0, "{outputs:?}");
         assert_eq!(made(&outputs[1]), 0, "{outputs:?}");
+    }
+
+    #[test]
+    fn global_only_ip_policy_blocks_local_ollama_and_allows_global_and_explicit() {
+        let policy = IpPolicy::GlobalOnly {
+            allow: vec![
+                "127.0.0.53:53".parse().unwrap(),
+                "127.0.0.1:1234".parse().unwrap(),
+            ],
+        };
+        for denied in [
+            "127.0.0.1:11434",
+            "[::1]:11434",
+            "[::ffff:127.0.0.1]:11434",
+            "0.0.0.0:11434",
+            "[::]:11434",
+            "169.254.169.254:80",
+            "10.0.0.1:11434",
+            "192.168.1.10:11434",
+            "127.0.0.1:18791",
+            "127.0.0.53:11434",
+        ] {
+            assert!(
+                !ip_target_allowed(&policy, denied.parse().unwrap()),
+                "{denied} must be refused"
+            );
+        }
+        for allowed in [
+            "93.184.216.34:443",
+            "[2606:2800:220:1:248:1893:25c8:1946]:443",
+            "127.0.0.53:53",
+            "127.0.0.1:1234",
+            "[::ffff:127.0.0.1]:1234",
+        ] {
+            assert!(
+                ip_target_allowed(&policy, allowed.parse().unwrap()),
+                "{allowed} must be allowed"
+            );
+        }
     }
 }

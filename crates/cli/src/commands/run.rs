@@ -1822,22 +1822,38 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
                 // it reaches.
                 #[cfg(target_os = "linux")]
                 let supervision = {
-                    let signal = (channel == "signal").then(|| {
-                        let endpoint = handoff
+                    let signal_endpoint = (channel == "signal").then(|| {
+                        handoff
                             .peek(&format!("{channel}-endpoint"))
                             .map(str::to_string)
-                            .unwrap_or_else(|| super::channel::default_signal_endpoint(&data_dir));
-                        std::path::PathBuf::from(
-                            endpoint
-                                .strip_prefix("unix://")
-                                .unwrap_or(&endpoint)
-                                .to_string(),
-                        )
+                            .unwrap_or_else(|| super::channel::default_signal_endpoint(&data_dir))
                     });
+                    let signal_unix = signal_endpoint
+                        .as_deref()
+                        .filter(|e| !e.starts_with("http://") && !e.starts_with("https://"))
+                        .map(|e| std::path::PathBuf::from(e.strip_prefix("unix://").unwrap_or(e)));
+                    let endpoint_url: Option<String> = match channel.as_str() {
+                        "imessage" => Some(
+                            handoff
+                                .peek(&format!("{channel}-bluebubbles-url"))
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "http://localhost:1234".into()),
+                        ),
+                        "matrix" => handoff
+                            .peek(&format!("{channel}-homeserver"))
+                            .map(str::to_string),
+                        "signal" => signal_endpoint
+                            .filter(|e| e.starts_with("http://") || e.starts_with("https://")),
+                        _ => None,
+                    };
                     match super::child_confine::confine(
                         &mut cmd,
                         &super::child_confine::adapter_rules(&adapter_id, &data_dir, &exe),
-                        super::child_confine::adapter_sockets(&sock, signal.as_deref()),
+                        super::child_confine::adapter_sockets(&sock, signal_unix.as_deref()),
+                        super::child_confine::adapter_ip_policy(
+                            &adapter_id,
+                            endpoint_url.as_deref(),
+                        ),
                         Arc::new(|_: &std::path::Path| {}),
                     ) {
                         Ok(supervision) => Some(supervision),
