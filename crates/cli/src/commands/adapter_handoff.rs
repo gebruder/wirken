@@ -721,4 +721,48 @@ mod tests {
             .is_ok()
         );
     }
+
+    /// A credential bound to a model provider is refused at adapter
+    /// handoff even when its binding also names that adapter, and the
+    /// refusal is recorded on the credentials lane.
+    #[test]
+    fn a_provider_bound_credential_is_refused_at_adapter_handoff() {
+        use wirken_audit::{CREDENTIALS_SESSION, SessionEvent, SessionId, SessionLog as _};
+        let dir = tempfile::tempdir().unwrap();
+        let store = full_vault(dir.path());
+        store
+            .update_binding_exclusive("slack-token", std::time::Duration::from_secs(1), |b| {
+                let mut b = b.clone();
+                b.grant(crate::commands::destinations::provider(
+                    "anthropic",
+                    "https://api.anthropic.com",
+                ));
+                Some(b)
+            })
+            .unwrap();
+        let log = wirken_audit::SqliteSessionLog::open_in_memory().unwrap();
+        let refused = Handoff::resolve(
+            &store,
+            "slack",
+            &wirken_gateway::leak::LeakMatcher::new(),
+            Some(&log),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(refused, vec!["slack-token".to_string()]);
+        let rows = log
+            .get_since(&log.handle_for(SessionId::new(CREDENTIALS_SESSION)), 0)
+            .unwrap();
+        assert!(rows.iter().any(|r| matches!(
+            &r.event,
+            SessionEvent::CredentialDestinationRefused {
+                credential,
+                destination_kind,
+                destination,
+                ..
+            } if credential == "slack-token"
+                && destination_kind == "adapter"
+                && destination == "slack"
+        )));
+    }
 }

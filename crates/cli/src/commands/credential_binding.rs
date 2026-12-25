@@ -156,21 +156,7 @@ pub fn grant(name: &str, wanted: &Destinations) -> Result<()> {
         .with_context(|| format!("credential '{name}' not found"))?
         .1
         .binding;
-    let has_provider = !before.providers.is_empty()
-        || destinations
-            .iter()
-            .any(|d| matches!(d, Destination::Provider(_)));
-    let has_child_process = !before.mcp_servers.is_empty()
-        || !before.adapters.is_empty()
-        || destinations
-            .iter()
-            .any(|d| matches!(d, Destination::McpServer(_) | Destination::Adapter(_)));
-    if has_provider && has_child_process {
-        bail!(
-            "credential '{name}': a provider-bound credential may not also be granted to an \
-             MCP server or channel adapter"
-        );
-    }
+    check_grant_policy(name, &before, &destinations)?;
     let mut added = Vec::new();
     let after = store.update_binding_exclusive(name, WRITE_WAIT, |current| {
         let mut next = current.clone();
@@ -393,6 +379,31 @@ pub fn offer_repin(server: &str, names: &[String]) {
     }
 }
 
+/// A provider-bound credential may not also be granted to an MCP server
+/// or channel adapter, in either order or in the same grant.
+fn check_grant_policy(
+    name: &str,
+    before: &wirken_vault::Binding,
+    destinations: &[Destination],
+) -> Result<()> {
+    let has_provider = !before.providers.is_empty()
+        || destinations
+            .iter()
+            .any(|d| matches!(d, Destination::Provider(_)));
+    let has_child_process = !before.mcp_servers.is_empty()
+        || !before.adapters.is_empty()
+        || destinations
+            .iter()
+            .any(|d| matches!(d, Destination::McpServer(_) | Destination::Adapter(_)));
+    if has_provider && has_child_process {
+        bail!(
+            "credential '{name}': a provider-bound credential may not also be granted to an \
+             MCP server or channel adapter"
+        );
+    }
+    Ok(())
+}
+
 /// Record that `name` was allowed `destination`, on the credentials lane.
 pub fn record_granted(name: &str, destination: &Destination) -> Result<()> {
     let row = SessionEvent::CredentialDestinationGranted {
@@ -402,4 +413,51 @@ pub fn record_granted(name: &str, destination: &Destination) -> Result<()> {
         granted_by: local_operator(),
     };
     open_signed_session_log(&config()).and_then(|log| record(&log, vec![row]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wirken_vault::Binding;
+
+    fn provider_dest() -> Destination {
+        crate::commands::destinations::provider("anthropic", "https://api.anthropic.com")
+    }
+
+    fn mcp_dest() -> Destination {
+        crate::commands::destinations::mcp_server("github", "sha256:aa")
+    }
+
+    fn adapter_dest() -> Destination {
+        Destination::Adapter("slack".into())
+    }
+
+    /// A credential bound to a model provider is refused when granted to
+    /// an MCP server or channel adapter, and vice versa.
+    #[test]
+    fn provider_bound_credential_is_refused_at_grant_for_mcp_or_adapter() {
+        let mut provider_only = Binding::default();
+        provider_only.grant(provider_dest());
+        assert!(check_grant_policy("anthropic-api-key", &provider_only, &[mcp_dest()]).is_err());
+        assert!(
+            check_grant_policy("anthropic-api-key", &provider_only, &[adapter_dest()]).is_err()
+        );
+
+        let mut mcp_only = Binding::default();
+        mcp_only.grant(mcp_dest());
+        assert!(check_grant_policy("github-token", &mcp_only, &[provider_dest()]).is_err());
+
+        let mut adapter_only = Binding::default();
+        adapter_only.grant(adapter_dest());
+        assert!(check_grant_policy("slack-token", &adapter_only, &[provider_dest()]).is_err());
+
+        let empty = Binding::default();
+        assert!(check_grant_policy("shared", &empty, &[provider_dest(), mcp_dest()]).is_err());
+        assert!(check_grant_policy("shared", &empty, &[provider_dest(), adapter_dest()]).is_err());
+
+        // Non-conflicting grants are allowed.
+        assert!(check_grant_policy("anthropic-api-key", &empty, &[provider_dest()]).is_ok());
+        assert!(check_grant_policy("github-token", &empty, &[mcp_dest()]).is_ok());
+        assert!(check_grant_policy("slack-token", &empty, &[adapter_dest()]).is_ok());
+    }
 }

@@ -1272,4 +1272,28 @@ mod tests {
         assert_eq!(meta.channel, "oauth");
         assert!(discarded(&audit).is_empty());
     }
+
+    /// A credential bound to a model provider is refused when the MCP
+    /// proxy asks the refresh service for its current value.
+    #[cfg_attr(miri, ignore = "touches the filesystem; miri has none")]
+    #[tokio::test]
+    async fn a_provider_bound_credential_is_refused_on_refresh_fetch() {
+        let gw = gateway("tok", std::process::id());
+        gw.store
+            .lock()
+            .unwrap()
+            .update_binding_exclusive("linear-token", std::time::Duration::from_secs(1), |b| {
+                let mut b = b.clone();
+                b.grant(wirken_vault::Destination::Provider(
+                    wirken_vault::ProviderGrant {
+                        provider: "anthropic".into(),
+                        origin: "https://api.anthropic.com".into(),
+                    },
+                ));
+                Some(b)
+            })
+            .unwrap();
+        let err = gw.service.current("linear-token").unwrap_err();
+        assert!(err.contains("model provider"), "{err}");
+    }
 }
