@@ -543,7 +543,10 @@ impl wirken_sandbox::egress::EgressDecider for InjectedHosts {
         kind: RequestKind,
         seen: RequestSeen<'_>,
     ) -> Verdict {
-        if self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        // Compared as DNS compares names, so a trailing root dot or
+        // case variant is not a way round the injected route.
+        let bare = host.strip_suffix('.').unwrap_or(host);
+        if self.hosts.iter().any(|h| h.eq_ignore_ascii_case(bare)) {
             return Verdict::deny(SandboxEgressDenyReason::InjectedHost);
         }
         self.inner.decide(host, port, kind, seen).await
@@ -790,5 +793,40 @@ mod tests {
         assert!(!SandboxEgressMode::None.needs_proxy());
         assert!(SandboxEgressMode::Allowlist.needs_proxy());
         assert!(SandboxEgressMode::Open.needs_proxy());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn injected_hosts_refuses_trailing_dot_and_case_variants() {
+        use wirken_sandbox::egress::EgressDecider;
+        let decider = InjectedHosts {
+            inner: SandboxEgressContext {
+                policy: SandboxEgressPolicy::from_config("allowlist", &["*".into()]),
+                attribution: Default::default(),
+                audit: None,
+                observed: Default::default(),
+                approval: None,
+            },
+            hosts: vec!["api.github.com".into()],
+        };
+        let seen = RequestSeen {
+            method: "CONNECT",
+            path: "",
+        };
+        for spelling in ["api.github.com", "API.GitHub.com", "api.github.com."] {
+            assert_eq!(
+                decider
+                    .decide(spelling, 443, RequestKind::Connect, seen)
+                    .await,
+                Verdict::deny(SandboxEgressDenyReason::InjectedHost),
+                "{spelling}"
+            );
+        }
+        assert!(
+            decider
+                .decide("uploads.github.com", 443, RequestKind::Connect, seen)
+                .await
+                .allowed
+        );
     }
 }
