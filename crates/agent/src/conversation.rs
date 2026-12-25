@@ -200,8 +200,18 @@ impl Conversation {
         });
     }
 
-    /// Add an assistant message with tool calls.
+    /// Add an assistant message with tool calls. Any compaction fence
+    /// tag carried inside a call's name or arguments is broken here,
+    /// matching every other message entering the conversation.
     pub fn add_assistant_tool_calls(&mut self, tool_calls: Vec<ToolCallRequest>) {
+        let tool_calls = tool_calls
+            .into_iter()
+            .map(|mut call| {
+                call.name = without_compaction_fence(&call.name).into_owned();
+                call.arguments = without_compaction_fence(&call.arguments).into_owned();
+                call
+            })
+            .collect();
         self.messages.push(Message {
             role: Role::Assistant,
             content: String::new(),

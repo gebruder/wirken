@@ -4914,8 +4914,9 @@ impl Agent {
         // intercepts below; it re-runs recorded reads itself.
         if matches!(self.permissions, ToolGate::ReplayOnly) {
             return Err(AgentError::PermissionDenied(format!(
-                "tool '{name}' was not run: this agent replays a recorded session and \
-                 dispatches no tool"
+                "tool '{}' was not run: this agent replays a recorded session and \
+                 dispatches no tool",
+                sanitize_tool_label(name)
             )));
         }
         // A turn already running when its agent was stopped ends here.
@@ -4953,7 +4954,10 @@ impl Agent {
             && !allowed.contains(name)
         {
             return Ok(crate::tool::ToolResult {
-                output: format!("tool '{name}' is not in this subagent's allowed tool set"),
+                output: format!(
+                    "tool '{}' is not in this subagent's allowed tool set",
+                    sanitize_tool_label(name)
+                ),
                 success: false,
                 sandbox: None,
             });
@@ -4987,7 +4991,10 @@ impl Agent {
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
-                    output: format!("tool '{name}' is denied by active phase '{phase_name}'"),
+                    output: format!(
+                        "tool '{}' is denied by active phase '{phase_name}'",
+                        sanitize_tool_label(name)
+                    ),
                     success: false,
                     sandbox: None,
                 });
@@ -5007,7 +5014,8 @@ impl Agent {
                 )?;
                 return Ok(crate::tool::ToolResult {
                     output: format!(
-                        "tool '{name}' is not in the agent's effective skill permissions"
+                        "tool '{}' is not in the agent's effective skill permissions",
+                        sanitize_tool_label(name)
                     ),
                     success: false,
                     sandbox: None,
@@ -5134,7 +5142,7 @@ impl Agent {
                 return Ok(crate::tool::ToolResult {
                     output: format!(
                         "read on path '{}' is refused: {}",
-                        requested.display(),
+                        sanitize_harness_detail(&requested.display().to_string()),
                         self.read_refusal
                             .as_ref()
                             .map(|r| r.reason())
@@ -5176,7 +5184,7 @@ impl Agent {
                                 FsAxis::Read => "read",
                                 FsAxis::Write => "write",
                             },
-                            requested.display(),
+                            sanitize_harness_detail(&requested.display().to_string()),
                             phase_name,
                         ),
                         success: false,
@@ -5207,7 +5215,7 @@ impl Agent {
                                 FsAxis::Read => "read",
                                 FsAxis::Write => "write",
                             },
-                            requested.display(),
+                            sanitize_harness_detail(&requested.display().to_string()),
                             axis_str,
                         ),
                         success: false,
@@ -5231,10 +5239,11 @@ impl Agent {
             let outside_allowlist =
                 !org.allowed_tools.is_empty() && !org.allowed_tools.iter().any(|t| t == name);
             if blocked || outside_allowlist {
+                let shown = sanitize_tool_label(name);
                 let reason = if blocked {
-                    format!("tool '{name}' is blocked by org policy")
+                    format!("tool '{shown}' is blocked by org policy")
                 } else {
-                    format!("tool '{name}' is not in the org allowed_tools list")
+                    format!("tool '{shown}' is not in the org allowed_tools list")
                 };
                 let args: serde_json::Value =
                     serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
@@ -5377,7 +5386,7 @@ impl Agent {
                         output: format!(
                             "tool '{}' requires {} which exceeds this subagent's \
                              clamped permission tier of {}",
-                            name,
+                            sanitize_tool_label(name),
                             action.tier().label(),
                             cap.label(),
                         ),
@@ -6035,7 +6044,7 @@ impl Agent {
                  than the {limit} characters an approval shows in full, so no operator was \
                  asked. This action was not executed. A call with shorter arguments can be \
                  asked.",
-                ctx.tool_name,
+                sanitize_tool_label(&ctx.tool_name),
                 ctx.requested_tier.label(),
             );
             denials.push(ctx);
@@ -6127,8 +6136,8 @@ impl Agent {
                     // it still has nothing to dispatch to. That is a
                     // result for the model and a row for the chain,
                     // not the end of the turn.
-                    Err(e @ AgentError::ToolNotFound(_)) => Ok(crate::tool::ToolResult {
-                        output: e.to_string(),
+                    Err(AgentError::ToolNotFound(missing)) => Ok(crate::tool::ToolResult {
+                        output: AgentError::ToolNotFound(sanitize_tool_label(&missing)).to_string(),
                         success: false,
                         sandbox: None,
                     }),
@@ -6181,7 +6190,7 @@ impl Agent {
                 let output = format!(
                     "Permission denied: '{}' requires {} approval and no operator \
                      approved it. This action was not executed.",
-                    ctx.tool_name,
+                    sanitize_tool_label(&ctx.tool_name),
                     ctx.requested_tier.label(),
                 );
                 self.log_event(
@@ -6277,13 +6286,15 @@ impl Agent {
         if let Some(ref obs) = self.recovery_observer {
             obs.on_tool_validation_failed(tool, attempt, msg);
         }
+        let safe_tool = sanitize_tool_label(tool);
+        let safe_msg = sanitize_harness_detail(msg);
         if attempt > crate::recovery::MAX_TOOL_VALIDATION_RETRIES {
             if let Some(ref obs) = self.recovery_observer {
                 obs.on_tool_validation_exhausted(tool, attempt - 1);
             }
             return crate::tool::ToolResult {
                 output: format!(
-                    "tool '{tool}' failed argument validation {} times this turn; \
+                    "tool '{safe_tool}' failed argument validation {} times this turn; \
                      it is unavailable for the remainder of this turn. \
                      Proceed without it.",
                     attempt - 1
@@ -6294,7 +6305,7 @@ impl Agent {
         }
         crate::tool::ToolResult {
             output: format!(
-                "tool '{tool}' rejected the call: {msg}. \
+                "tool '{safe_tool}' rejected the call: {safe_msg}. \
                  Re-issue the call with corrected arguments. \
                  Attempt {attempt} of {}.",
                 crate::recovery::MAX_TOOL_VALIDATION_RETRIES
@@ -8055,6 +8066,35 @@ fn approved_by_label(source: &wirken_audit::ApprovalSource) -> String {
     }
 }
 
+/// Longest tool name echoed inside a harness-authored `tool_result`.
+const MAX_TOOL_LABEL_CHARS: usize = 256;
+
+/// Clean an attacker-controlled tool name before interpolating it inside
+/// single quotes in a harness-authored `tool_result` (denials,
+/// validation failures, unknown-tool messages): strips ANSI escapes,
+/// folds line breaks, writes out bidi/zero-width/line-separator
+/// controls, escapes single quotes so the name cannot break out of
+/// `'...'`, and bounds its length. Plain tool names (`exec`,
+/// `read_file`, `mcp_fs_read`) pass through unchanged.
+pub(crate) fn sanitize_tool_label(s: &str) -> String {
+    let cleaned = wirken_adapter_core::approval_card::one_line(s).replace('\'', "\\'");
+    if cleaned.chars().count() > MAX_TOOL_LABEL_CHARS {
+        let mut cut: String = cleaned.chars().take(MAX_TOOL_LABEL_CHARS).collect();
+        cut.push_str(wirken_adapter_core::approval_card::CUT_MARKER);
+        cut
+    } else {
+        cleaned
+    }
+}
+
+/// Clean an attacker-influenced detail (a validation error message, a
+/// file path, or a denial reason) before interpolating it into a
+/// harness-authored `tool_result`: single-line, ANSI-stripped, bidi and
+/// invisible controls written out as code points, and bounded.
+pub(crate) fn sanitize_harness_detail(s: &str) -> String {
+    wirken_adapter_core::approval_card::one_line(s)
+}
+
 /// Default tool-failure message for an unmediated denial. Pinned
 /// by a regression test: what the LLM is told when no gate is
 /// attached must not drift.
@@ -8062,7 +8102,7 @@ fn unmediated_deny_message(ctx: &PermissionDenialContext) -> String {
     format!(
         "Permission denied: '{}' requires {} approval. \
          This action was not executed.",
-        ctx.tool_name,
+        sanitize_tool_label(&ctx.tool_name),
         ctx.requested_tier.label(),
     )
 }
@@ -8074,9 +8114,9 @@ fn refused_deny_message(ctx: &PermissionDenialContext, reason: &str) -> String {
     format!(
         "Permission denied: '{}' requires {} approval and was refused ({}). \
          This action was not executed.",
-        ctx.tool_name,
+        sanitize_tool_label(&ctx.tool_name),
         ctx.requested_tier.label(),
-        reason,
+        sanitize_harness_detail(reason),
     )
 }
 
