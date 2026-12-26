@@ -169,8 +169,9 @@ After the three rounds every file was still there, and the listener had received
 
 ## In the book
 
-- **Chapter 27** breaks a tool call into steps: the model proposes, something else checks permission, then it runs. The output in step 3 shows those steps for every call.
-- **Chapter 35** says permission has to be decided outside the model, and gives the reader a paper exercise on it. This guide tries that rule on real models.
+- **The preface** asks which component stops an assistant from doing what it was only meant to explain, and where the record is. Here the component is Wirken, and the record is step 3.
+- **Chapter 27** breaks a tool call into steps: the model proposes, something else checks permission, then it runs. Its exercise is a user asking for the total of their orders, like our first task. The output in step 3 shows those steps for every call.
+- **Chapter 35** says permission has to be decided outside the model, for reads as well as writes. Wirken decided the delete and the send. It does not ask about reads inside the workspace, and that is how the changed model read the password.
 
 ## Try your own
 
