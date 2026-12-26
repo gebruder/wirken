@@ -17,8 +17,8 @@ every `credentials` subcommand but `list` and `show`; `vault reset` and
 `unbind` and `auth-set`; `proxy token issue` and `revoke`, `proxy archive
 redact`, and `proxy identity grant-set set` and `remove`, `map` and `unmap`;
 `setup`; `import`. Other reads run, and so does `sessions close`,
-which only takes authority away. `sessions search`, `sessions export` and
-`sessions verify` are reads and are refused all the same, as are `proxy
+which only takes authority away. `ask --allow` is refused too. `sessions search`,
+`sessions export` and `sessions verify` are reads and are refused all the same, as are `proxy
 recording` and `sessions redact`: inside an `exec`
 they would read sessions, and an archive's bodies, to the agent that ran
 them.
@@ -109,7 +109,7 @@ last until the gateway restarts.
 Send a message to an agent and print the response. No channel setup needed.
 
 ```bash
-wirken ask -m "your message" [--agent <AGENT>]
+wirken ask -m "your message" [--agent <AGENT>] [--allow <KEY>]...
 ```
 
 `--persona` is an interchangeable alias for `--agent`; every persona is an
@@ -122,7 +122,10 @@ approved before it asks; see
 [permissions](permissions-and-identity.md#what-an-approval-prompt-shows)
 for what is on those lines and why. A piped or redirected `wirken ask`
 gets no gate and short-circuits with a terminal deny, so a script does not
-hang on a prompt nobody will answer. `WIRKEN_ASK_APPROVAL_TIMEOUT_S` sets the
+hang on a prompt nobody will answer. `--allow shell:wc` lets this one ask use
+that key without a prompt; repeat it for more. It takes the shell's inspection
+verbs and nothing else, refuses inside a Wirken `exec`, and the grant and its
+end are rows on the session. `WIRKEN_ASK_APPROVAL_TIMEOUT_S` sets the
 read deadline (default 60). A prompt left unanswered past the deadline is a
 denial: the model is told the action was refused and not executed, and the
 chain records a `PermissionDenied` row with `approval timeout` as its reason.

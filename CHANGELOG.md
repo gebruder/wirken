@@ -10,6 +10,11 @@ tagged.
 
 ## [Unreleased]
 
+### Added
+
+- `wirken ask --allow <KEY>` lets one ask use a shell inspection verb without a
+  prompt, for a run with nobody at the terminal.
+
 ### Fixed
 
 - An operator's approval covers the one call it was given for, with the

@@ -108,6 +108,11 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
     ),
     ("sessions", "search", &["sessions", "search", "password"]),
     (
+        "ask",
+        "--allow",
+        &["ask", "-m", "hi", "--allow", "shell:ls"],
+    ),
+    (
         "sessions",
         "export",
         &["sessions", "export", "default", "--format", "atif"],

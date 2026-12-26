@@ -206,6 +206,12 @@ enum Commands {
         /// same row. (default: "default")
         #[arg(long, visible_alias = "persona", default_value = "default")]
         agent: String,
+        /// An action key this one ask may use without being asked for,
+        /// such as `shell:wc`. Repeat for more. Only the keys an
+        /// approval can be stored for a chat are taken: the shell's
+        /// inspection verbs. Refuses inside a Wirken `exec`.
+        #[arg(long, value_name = "KEY")]
+        allow: Vec<String>,
     },
 
     /// Chat with an agent in the terminal, through the running gateway
@@ -2126,6 +2132,8 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
                 | ZirkelCommands::Calibrate { .. } => return None,
             },
         ),
+        // The grant an ask is given is its caller's to give.
+        Commands::Ask { allow, .. } if !allow.is_empty() => ("ask", "--allow"),
         // Not changes of authority, and refused all the same: inside an
         // `exec` these would read sessions, and an archive's bodies, to
         // the agent that ran them, across channels.
@@ -2986,7 +2994,11 @@ async fn main() -> Result<()> {
             CronCommands::Pause { id } => commands::cron::pause(&id).await,
             CronCommands::Resume { id } => commands::cron::resume(&id).await,
         },
-        Commands::Ask { message, agent } => commands::agent::send(&message, &agent).await,
+        Commands::Ask {
+            message,
+            agent,
+            allow,
+        } => commands::agent::send(&message, &agent, &allow).await,
         Commands::Import { archive, sealed } => commands::import::run(&archive, sealed).await,
         Commands::Doctor { sandbox } => commands::doctor::run(sandbox).await,
         Commands::Status => {

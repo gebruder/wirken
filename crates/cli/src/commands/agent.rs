@@ -66,7 +66,60 @@ fn seal_session(log: &Arc<wirken_audit::SqliteSessionLog>, session_id: &str) {
     }
 }
 
-pub async fn send(message: &str, agent_id: &str) -> Result<()> {
+/// Grants `keys` to this ask alone: in its own store, which goes with
+/// the process, with a row each on the ask's lane.
+fn allow_for_this_ask(
+    perms: &wirken_gateway::permissions::PermissionStore,
+    keys: &[String],
+    agent_id: &str,
+    log: &dyn wirken_audit::SessionLog,
+) -> Result<()> {
+    if let Some(key) = keys
+        .iter()
+        .find(|key| !wirken_gateway::permissions::is_chat_grantable_key(key))
+    {
+        anyhow::bail!(
+            "--allow {key}: only the shell's inspection verbs can be allowed beforehand, \
+             such as shell:ls or shell:wc. Anything else is asked for each time."
+        );
+    }
+    let handle = log.handle_for(wirken_audit::SessionId::new(agent_id.to_string()));
+    for key in keys {
+        wirken_gateway::permissions::approve_and_log_by_key_with_expiry(
+            perms,
+            key,
+            agent_id,
+            "",
+            &super::local_operator(),
+            wirken_gateway::permissions::ApprovalScope::Session {
+                session_id: agent_id.to_string(),
+            },
+            log,
+            &handle,
+            None,
+            None,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that what [`allow_for_this_ask`] granted ended with the ask.
+fn end_ask_grants(log: &dyn wirken_audit::SessionLog, session_id: &str, granted: usize) {
+    use wirken_gateway::permissions as p;
+    if granted > 0
+        && let Err(e) = p::emit_session_scoped_approvals_cleared(
+            log,
+            session_id,
+            granted as u32,
+            p::SESSION_CLEAR_REASON_ENDED,
+        )
+    {
+        tracing::warn!("could not record that this ask's grants ended: {e}");
+    }
+}
+
+pub async fn send(message: &str, agent_id: &str, allow: &[String]) -> Result<()> {
     let cfg = config();
     // The rates a cost in another currency is recorded at. `ask` runs
     // no budget; a budget.json that does not load leaves the cost in
@@ -81,7 +134,7 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
         && let Ok(store) = AgentConfigStore::open(&agent_config_path)
         && let Ok(agent_cfg) = store.get(agent_id)
     {
-        return send_with_agent_config(message, &agent_cfg, &cfg).await;
+        return send_with_agent_config(message, &agent_cfg, &cfg, allow).await;
     }
 
     // Fall back to legacy provider.json for "default" agent
@@ -124,6 +177,7 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
             &entry,
             super::skills_for_default_agent(&cfg)?,
             &cfg,
+            allow,
         )
         .await;
     }
@@ -186,6 +240,7 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     // The gateway's permission store, so tier gating applies on the
     // ask path as on every other; an agent cannot be built without one.
     let perms = open_permission_store(&cfg)?;
+    allow_for_this_ask(&perms, allow, "default", &*session_log)?;
     let mut agent = Agent::new_with_sandbox(
         "default".into(),
         workspace.clone(),
@@ -238,6 +293,7 @@ pub async fn send(message: &str, agent_id: &str) -> Result<()> {
     // Seal before reporting, and on the error path too: the rows the
     // turn already wrote are real, and a failed turn is exactly the one
     // an operator will want to verify.
+    end_ask_grants(&*session_log_concrete, "default", allow.len());
     seal_session(&session_log_concrete, "default");
     match outcome {
         // B2: strip ANSI / C1 control sequences at the print
@@ -265,6 +321,7 @@ async fn send_with_agent_config(
     message: &str,
     agent_cfg: &wirken_gateway::agent_config::AgentConfig,
     cfg: &wirken_gateway::config::GatewayConfig,
+    allow: &[String],
 ) -> Result<()> {
     let llm_config = super::llm_config_for_agent(agent_cfg);
     if let Some(refusal) = super::agent_without_key(agent_cfg, &llm_config) {
@@ -282,6 +339,7 @@ async fn send_with_agent_config(
             &super::plan_sign_in::agent_plan_entry(agent_cfg),
             super::skills_for_agent(cfg, agent_cfg)?,
             cfg,
+            allow,
         )
         .await;
     }
@@ -332,6 +390,7 @@ async fn send_with_agent_config(
     }
 
     let perms = open_permission_store(cfg)?;
+    allow_for_this_ask(&perms, allow, &agent_cfg.id, &*session_log)?;
     let mut agent = Agent::new_with_sandbox(
         agent_cfg.id.clone(),
         workspace.clone(),
@@ -392,6 +451,7 @@ async fn send_with_agent_config(
     // Seal before reporting, and on the error path too: the rows the
     // turn already wrote are real, and a failed turn is exactly the one
     // an operator will want to verify.
+    end_ask_grants(&*session_log_concrete, &agent_cfg.id, allow.len());
     seal_session(&session_log_concrete, &agent_cfg.id);
     match outcome {
         // B2: strip ANSI / C1 control sequences at the print
@@ -420,6 +480,7 @@ async fn send_with_agent_config(
 /// source over `entry`, which refreshes under the vault's write lock,
 /// so an ask running beside the gateway never spends a refresh token
 /// the gateway already spent.
+#[allow(clippy::too_many_arguments)]
 async fn send_on_plan(
     message: &str,
     agent_id: &str,
@@ -428,6 +489,7 @@ async fn send_on_plan(
     entry: &str,
     skills: Vec<wirken_agent::skill::Skill>,
     cfg: &wirken_gateway::config::GatewayConfig,
+    allow: &[String],
 ) -> Result<()> {
     wirken_mcp_proxy::host_paths::check_workspace(&workspace, &cfg.data_dir)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -436,6 +498,7 @@ async fn send_on_plan(
     let session_log: std::sync::Arc<dyn wirken_audit::SessionLog> = session_log_concrete.clone();
 
     let perms = open_permission_store(cfg)?;
+    allow_for_this_ask(&perms, allow, agent_id, &*session_log)?;
     let mut agent = Agent::new_with_sandbox(
         agent_id.to_string(),
         workspace,
@@ -477,6 +540,7 @@ async fn send_on_plan(
     println!();
     let inbound_id = wirken_agent::ask_inbound_id();
     let outcome = agent.process_message(message, inbound_id).await;
+    end_ask_grants(&*session_log_concrete, agent_id, allow.len());
     seal_session(&session_log_concrete, agent_id);
     match outcome {
         Ok(result) => println!(
