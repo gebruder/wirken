@@ -479,3 +479,66 @@ fn a_broken_chain_fails_the_wake() {
         (1, Some(PermissionTier::Tier1), vec!["read_file".into()])
     );
 }
+
+fn poisoned_log() -> AuditError {
+    AuditError::LockPoisoned
+}
+
+/// Whichever operation of a wake or a spawn fails, and however, a
+/// sub-agent is handed back only with the depth, tier cap and tools its
+/// parent allowed.
+#[tokio::test]
+async fn a_sub_agent_never_starts_wider_than_its_parent_allows() {
+    let allowed = (
+        1,
+        Some(PermissionTier::Tier2),
+        vec!["list_files".to_string(), "read_file".to_string()],
+    );
+    let sorted = |agent: &AsyncMutex<Agent>| {
+        let mut got = limits(agent);
+        got.2.sort();
+        got
+    };
+    for error in [io_error, undecodable, poisoned_log] {
+        let mut failed = 0;
+        for after in 0.. {
+            assert!(after < 50, "the spawn never succeeded");
+            let log = FailOnce::new(memory_log());
+            let (factory, _tmp) = factory(log.clone());
+            log.fail(None, after, error);
+            let spawned = factory.wake_subagent("child", CHILD, spawn_binding()).await;
+            let met = log.met();
+            assert_eq!(spawned.is_err(), met, "spawn, operation {after}");
+            if let Ok(agent) = spawned {
+                assert_eq!(sorted(&agent), allowed);
+                break;
+            }
+            failed += 1;
+            let again = factory
+                .wake_subagent("child", CHILD, spawn_binding())
+                .await
+                .unwrap();
+            assert_eq!(sorted(&again), allowed);
+        }
+        assert!(failed > BINDING_READ, "{failed}");
+
+        let log = FailOnce::new(memory_log());
+        append(&*log, CHILD, bound("tier2", &["list_files", "read_file"]));
+        let (factory, _tmp) = factory(log.clone());
+        let mut failed = 0;
+        for after in 0.. {
+            assert!(after < 50, "the wake never succeeded");
+            log.fail(None, after, error);
+            let woken = factory.wake("child", CHILD);
+            let met = log.met();
+            assert_eq!(woken.is_err(), met, "wake, operation {after}");
+            if let Ok(agent) = woken {
+                assert_eq!(sorted(&agent), allowed);
+                break;
+            }
+            failed += 1;
+            assert_eq!(sorted(&factory.wake("child", CHILD).unwrap()), allowed);
+        }
+        assert!(failed > BINDING_READ, "{failed}");
+    }
+}
