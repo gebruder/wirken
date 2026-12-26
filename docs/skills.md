@@ -218,6 +218,9 @@ the host emits it on every turn end and the skill is not allowed to forge it.
 Result is `{"status":"ok"}` or
 `{"status":"error","reason":"no_active_phase"}`.
 
+A phase whose `phase_entered` row cannot be written fails the turn, so nothing
+runs in a phase that is not on the chain.
+
 The host clears the overlay on every turn end whether or not the skill exited
 cleanly, so a skill that crashes mid-phase does not leave a stale deny set
 active for the next turn. The audit chain is replayed on wake: an active phase

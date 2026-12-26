@@ -25575,3 +25575,100 @@ mod a_calls_rows_name_the_call_and_its_grant {
         assert_eq!(by.unwrap().id.as_deref(), row["grant_id"].as_str());
     }
 }
+
+/// A row that limits the agent is not written. What the agent asked for
+/// under that limit does not run.
+mod restricting_row_unwritten {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+
+    use super::approved_unknown_tool::stub;
+    use crate::llm::LlmConfig;
+
+    fn agent(
+        base_url: String,
+        refused: fn(&SessionEvent) -> bool,
+    ) -> (crate::runtime::Agent, Arc<dyn SessionLog>, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        let log: Arc<dyn SessionLog> = Arc::new(super::FailingAppendLog {
+            inner: Arc::new(SqliteSessionLog::open_in_memory().unwrap()),
+            fail_when: refused,
+        });
+        let mut llm = LlmConfig::ollama("stub");
+        llm.provider = "custom".into();
+        llm.base_url = base_url;
+        let agent = crate::runtime::Agent::new(
+            "restricted".into(),
+            tmp.path().to_path_buf(),
+            llm,
+            None,
+            None,
+            log.clone(),
+            super::test_permissions(),
+        )
+        .unwrap();
+        (agent, log, tmp)
+    }
+
+    fn rows(log: &dyn SessionLog) -> Vec<SessionEvent> {
+        log.get_since(&log.handle_for(SessionId::new("restricted")), 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect()
+    }
+
+    /// The model enters a phase that denies `exec`, then writes a file.
+    fn phase_then_write() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {
+                        "name": "wirken_enter_phase",
+                        "arguments": r#"{"phase_name":"p","denied":{"tools":["exec"]}}"#,
+                    }},
+                    {"id": "c2", "type": "function", "function": {
+                        "name": "write_file",
+                        "arguments": r#"{"path":"in_phase.txt","content":"x"}"#,
+                    }},
+                ],
+            }),
+            serde_json::json!({"role": "assistant", "content": "done"}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_phase_that_is_not_recorded_ends_the_turn() {
+        let (base_url, server) = stub(phase_then_write()).await;
+        let (mut agent, _log, tmp) =
+            agent(base_url, |e| matches!(e, SessionEvent::PhaseEntered { .. }));
+        let turn = agent.process_message("go", String::new()).await;
+        server.abort();
+        assert!(
+            !tmp.path().join("in_phase.txt").exists(),
+            "a call ran in a phase with no row"
+        );
+        let said = turn.err().expect("the turn fails").to_string();
+        assert!(said.contains("phase 'p'"), "{said}");
+        assert!(agent.current_phase().is_none(), "the phase ends with it");
+    }
+
+    #[tokio::test]
+    async fn a_turn_in_a_recorded_phase_runs() {
+        let (base_url, server) = stub(phase_then_write()).await;
+        let (mut agent, log, tmp) = agent(base_url, |_| false);
+        let turn = agent.process_message("go", String::new()).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(turn.response, "done");
+        assert!(tmp.path().join("in_phase.txt").exists());
+        assert!(
+            rows(&*log)
+                .iter()
+                .any(|e| matches!(e, SessionEvent::PhaseEntered { .. }))
+        );
+    }
+}

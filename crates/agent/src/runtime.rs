@@ -6772,21 +6772,21 @@ impl Agent {
                 // entries; the sync clears any stale push from a
                 // prior phase in that case.
                 self.sync_phase_overlay_to_egress();
-                if let Err(err) = self.log_event(
+                // A wake restores the phase from this row. Without it
+                // the turn ends here, the overlay with it.
+                self.log_event(
                     TrustLevel::System,
                     SessionEvent::PhaseEntered {
                         skill_id,
                         phase_name: phase_name.clone(),
                         denied: denied_audit,
                     },
-                ) {
-                    tracing::warn!(
-                        agent_id = %self.id,
-                        %phase_name,
-                        error = %err,
-                        "agent: failed to emit PhaseEntered; overlay already active in memory"
-                    );
-                }
+                )
+                .map_err(|e| {
+                    AgentError::SessionLog(format!(
+                        "phase '{phase_name}' could not be recorded, so nothing runs in it: {e}"
+                    ))
+                })?;
                 Ok(crate::tool::ToolResult {
                     output: serde_json::json!({"status": "ok"}).to_string(),
                     success: true,
