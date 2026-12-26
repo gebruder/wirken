@@ -15,6 +15,10 @@ tagged.
 - An operator's approval covers the one call it was given for, with the
   arguments shown. After a chat grant is revoked, the next call with that verb
   is asked for.
+- A streamed reply is complete only when the provider says so: a
+  `finish_reason` or `[DONE]` on the OpenAI shape, `message_stop` on
+  Anthropic's, `done: true` on Ollama's. A stream that closes without it is
+  recorded with stop reason `incomplete`, and none of its tool calls run.
 
 ## [3.6.9] - 2026-12-25
 

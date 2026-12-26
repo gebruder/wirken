@@ -376,6 +376,10 @@ pub enum StopReason {
     MaxTokens,
     /// The provider or its safety system declined to answer.
     Refusal,
+    /// A streamed reply whose connection closed before the provider
+    /// said it was finished. Wirken's word, not a provider's: any call
+    /// in it may hold only part of what the model was writing.
+    Incomplete,
     StopSequence,
     /// A reason this table does not name.
     Other,
@@ -388,6 +392,7 @@ impl StopReason {
             StopReason::ToolUse => "tool_use",
             StopReason::MaxTokens => "max_tokens",
             StopReason::Refusal => "refusal",
+            StopReason::Incomplete => "incomplete",
             StopReason::StopSequence => "stop_sequence",
             StopReason::Other => "other",
         }
@@ -488,7 +493,7 @@ pub struct LlmClient {
     observer: Mutex<Option<Arc<dyn RecoveryObserver>>>,
     /// The stop reason of the reply the last call returned. Set by
     /// each call, read by the runtime straight after it.
-    last_stop: Mutex<Option<(StopReason, String)>>,
+    last_stop: Mutex<Option<(StopReason, Option<String>)>>,
     /// How many times a request that failed in transport is sent
     /// again. Zero, the default, sends it once.
     transport_retries: std::sync::atomic::AtomicU32,
@@ -797,13 +802,21 @@ impl LlmClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|(_, raw)| raw.clone())
+            .and_then(|(_, raw)| raw.clone())
     }
 
     /// Record the stop word of the reply just read, or clear it.
     pub(crate) fn set_stop_reason(&self, raw: Option<&str>) {
         *self.last_stop.lock().unwrap_or_else(|e| e.into_inner()) =
-            raw.map(|raw| (StopReason::from_provider(raw), bounded_raw(raw)));
+            raw.map(|raw| (StopReason::from_provider(raw), Some(bounded_raw(raw))));
+    }
+
+    /// Record that the stream just read closed before the provider said
+    /// the reply was finished. A stop word it did send stays beside it.
+    pub(crate) fn set_incomplete(&self) {
+        let mut last = self.last_stop.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = last.take().and_then(|(_, raw)| raw);
+        *last = Some((StopReason::Incomplete, raw));
     }
 
     pub async fn complete(

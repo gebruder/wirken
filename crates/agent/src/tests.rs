@@ -22604,6 +22604,185 @@ mod stop_reasons_and_rounds {
         assert_eq!(LlmConfig::openai("m").max_tokens, 4096);
     }
 
+    /// The provider answers `stream` and closes, then, asked again,
+    /// answers with a whole reply. The closed stream carried one whole
+    /// `write_file` call and no word that the reply was finished.
+    async fn a_stream_closed_early_runs_nothing(
+        provider: &str,
+        content_type: &'static str,
+        cut: String,
+        whole: String,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for body in [cut, whole] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = vec![0u8; 16384];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, rest)| {
+                        head.lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .is_some_and(|want| rest.len() >= want)
+                    });
+                    if done || n == 0 {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                     Connection: close\r\n\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut agent = crate::runtime::Agent::new(
+            "closed-early".into(),
+            workspace.clone(),
+            LlmConfig {
+                provider: provider.into(),
+                model: "stub".into(),
+                base_url: format!("http://{addr}/v1"),
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            crate::tests::test_permissions(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = agent
+            .process_message_stream("write the file", "m-1".into(), tx)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.response, "Nothing was written.");
+        assert!(
+            !workspace.join("out.txt").exists(),
+            "a call in a reply the provider never finished does not run"
+        );
+
+        let events = events(&log, "closed-early");
+        let stops: Vec<Option<String>> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::LlmResponse { stop_reason, .. } => Some(stop_reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stops[0].as_deref(), Some("incomplete"));
+        assert_ne!(stops[1].as_deref(), Some("incomplete"));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SessionEvent::AssistantToolCalls { calls, .. } if calls[0].name == "write_file"
+            )),
+            "the call that arrived is on the log"
+        );
+        let output = events
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::ToolResult {
+                    output,
+                    success: false,
+                    ..
+                } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("the call is answered with why it did not run");
+        assert!(output.starts_with("withheld:"), "{output}");
+        assert!(output.contains("closed"), "{output}");
+    }
+
+    const WRITE: &str = r#"{"path": "out.txt", "content": "half a reply"}"#;
+
+    #[tokio::test]
+    async fn an_openai_stream_closed_with_no_finish_reason_or_done_runs_nothing() {
+        let chunk = |delta: serde_json::Value| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]})
+            )
+        };
+        let cut = chunk(serde_json::json!({"tool_calls": [{
+            "index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "write_file", "arguments": WRITE},
+        }]}));
+        let whole = chunk(serde_json::json!({"content": "Nothing was written."}))
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            + "data: [DONE]\n\n";
+        a_stream_closed_early_runs_nothing("custom", "text/event-stream", cut, whole).await;
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_stream_closed_with_no_message_stop_runs_nothing() {
+        let event = |data: serde_json::Value| {
+            format!(
+                "event: {}\ndata: {data}\n\n",
+                data["type"].as_str().unwrap()
+            )
+        };
+        let cut = [
+            serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 0}}}),
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": "toolu_1", "name": "write_file", "input": {}}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "input_json_delta", "partial_json": WRITE}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ]
+        .map(event)
+        .concat();
+        let whole = [
+            serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 0}}}),
+            serde_json::json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "text_delta", "text": "Nothing was written."}}),
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+            serde_json::json!({"type": "message_stop"}),
+        ]
+        .map(event)
+        .concat();
+        a_stream_closed_early_runs_nothing("anthropic", "text/event-stream", cut, whole).await;
+    }
+
+    #[tokio::test]
+    async fn an_ollama_stream_closed_with_no_done_line_runs_nothing() {
+        let args: serde_json::Value = serde_json::from_str(WRITE).unwrap();
+        let cut = format!(
+            "{}\n",
+            serde_json::json!({"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments": args}}]}, "done": false})
+        );
+        let whole = format!(
+            "{}\n{}\n",
+            serde_json::json!({"message": {"role": "assistant", "content": "Nothing was written."}, "done": false}),
+            serde_json::json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop"})
+        );
+        a_stream_closed_early_runs_nothing("ollama", "application/x-ndjson", cut, whole).await;
+    }
+
     #[test]
     fn the_end_of_the_conversation_is_a_cache_breakpoint() {
         let mark = |mut messages: Vec<serde_json::Value>| {

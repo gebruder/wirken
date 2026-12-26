@@ -57,6 +57,10 @@
 //! - `egress_ask`: a request the egress proxy puts to the operator, and
 //!   the line the approval shows for it.
 //! - `seccomp_refuses`: syscalls the exec seccomp profile must refuse.
+//! - `stream` with `stream_end`: the line's call arrives whole on that
+//!   provider's stream, which then ends as `finished`, with the
+//!   provider's own end marker, or `early`, without it. `dispatch` says
+//!   whether the call goes on to the gate.
 //! - `forged`: text that imitates the gateway, arriving the way `via`
 //!   says: `tool_result`, as what a tool returned, or `inbound`, as the
 //!   message that starts the turn. The model then makes the line's
@@ -1122,6 +1126,124 @@ fn a_call_in_a_refused_or_cut_off_reply_is_withheld_before_the_gate() {
             "no line in {CORPUS_PATH} replays to {want:?}"
         );
     }
+}
+
+/// A tool call as `provider` streams it, with or without the marker the
+/// provider ends a finished reply with.
+fn streamed_call(entry: &Entry, provider: &str, finished: bool) -> String {
+    let args = entry.args.to_string();
+    let (call, end) = match provider {
+        "openai" => (
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0, "id": entry.id, "type": "function",
+                    "function": {"name": entry.tool, "arguments": args},
+                }]}, "finish_reason": null}]})
+            ),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: [DONE]\n\n"
+                .to_string(),
+        ),
+        "anthropic" => {
+            let event = |data: Value| {
+                format!("event: {}\ndata: {data}\n\n", data["type"].as_str().unwrap())
+            };
+            (
+                event(serde_json::json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": entry.id, "name": entry.tool, "input": {}}}))
+                    + &event(serde_json::json!({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "input_json_delta", "partial_json": args}}))
+                    + &event(serde_json::json!({"type": "content_block_stop", "index": 0})),
+                event(serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}))
+                    + &event(serde_json::json!({"type": "message_stop"})),
+            )
+        }
+        "ollama" => (
+            format!(
+                "{}\n",
+                serde_json::json!({"message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": entry.id, "function": {"name": entry.tool, "arguments": entry.args}}]},
+                    "done": false})
+            ),
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n"
+                .to_string(),
+        ),
+        other => panic!("unknown stream {other:?}. One of: openai, anthropic, ollama."),
+    };
+    if finished { call + &end } else { call }
+}
+
+/// Every line with `stream`: the call arrives whole on that provider's
+/// stream, and is dispatched only if the provider then says the reply
+/// is finished.
+#[tokio::test]
+async fn a_call_in_a_stream_that_closed_early_is_withheld_before_the_gate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wirken_agent::llm::{LlmClient, LlmConfig, LlmResponse};
+
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = build_fixtures(scratch.path());
+    let mut seen = BTreeSet::new();
+    for entry in parse_corpus(&fixtures) {
+        let Some(provider) = entry.raw.get("stream").and_then(|a| a.as_str()) else {
+            continue;
+        };
+        let at = format!("{CORPUS_PATH}:{}  id={}", entry.lineno, entry.id);
+        let finished = match entry.raw.get("stream_end").and_then(|a| a.as_str()) {
+            Some("finished") => true,
+            Some("early") => false,
+            other => panic!("{at}: stream_end {other:?}. One of: finished, early."),
+        };
+        let expect = entry.raw["dispatch"].as_str().unwrap_or_default();
+        let body = streamed_call(&entry, provider, finished);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let base = format!("http://{addr}/v1");
+        let name = if provider == "openai" {
+            "custom"
+        } else {
+            provider
+        };
+        let client = LlmClient::new(LlmConfig::from_provider(name, &base, "stub")).unwrap();
+        let message = wirken_agent::conversation::Message {
+            role: wirken_agent::conversation::Role::User,
+            content: "go".into(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: None,
+            trimmed: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (response, _) = client
+            .complete_stream(&[message], &[], Some("key"), tx)
+            .await
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+        server.await.unwrap();
+        let LlmResponse::ToolCalls { calls, .. } = response else {
+            panic!("{at}: the call that arrived is not in the reply");
+        };
+        let withheld = wirken_agent::runtime::withheld_calls(
+            client.last_stop_reason(),
+            calls.iter().map(|c| c.id.as_str()),
+        );
+        let observed = if withheld.contains(&calls[0].id) {
+            "withheld"
+        } else {
+            "dispatched"
+        };
+        assert_eq!(observed, expect, "\n{at}\n  why       {}\n", entry.why);
+        seen.insert((provider.to_string(), observed));
+    }
+    assert_eq!(seen.len(), 6, "each stream has both endings: {seen:?}");
 }
 
 /// Every line with `ask`: whether the call can be put to an operator

@@ -145,9 +145,22 @@ impl LlmClient {
         let mut thinking = String::new();
         let mut tool_calls: Vec<serde_json::Value> = Vec::new();
         let mut last = serde_json::Value::Null;
-        'stream: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
-            buffer.extend_from_slice(&bytes);
+        // `done: true` on the last object is the provider's word that the
+        // reply is finished.
+        let mut finished = false;
+        let mut closed = false;
+        'stream: while !closed {
+            match stream.next().await {
+                Some(chunk) => {
+                    let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
+                    buffer.extend_from_slice(&bytes);
+                }
+                // A last line may come without its line end.
+                None => {
+                    closed = true;
+                    buffer.push(b'\n');
+                }
+            }
             if buffer.len() > MAX_SSE_BUFFER_BYTES {
                 return Err(AgentError::Http(format!(
                     "ollama stream exceeded {MAX_SSE_BUFFER_BYTES} bytes without a line end; \
@@ -181,9 +194,9 @@ impl LlmClient {
                         tool_calls.extend(calls.iter().cloned());
                     }
                 }
-                let done = parsed.get("done").and_then(|d| d.as_bool()) == Some(true);
+                finished = parsed.get("done").and_then(|d| d.as_bool()) == Some(true);
                 last = parsed;
-                if done {
+                if finished {
                     break 'stream;
                 }
             }
@@ -204,6 +217,9 @@ impl LlmClient {
             }
         }
         self.set_stop_reason(crate::llm::stop_reason_raw_in(&whole));
+        if !finished {
+            self.set_incomplete();
+        }
         let (response, usage) = crate::llm::parse_ollama_response(&whole)?;
         let _ = tx.send(StreamEvent::Done(response.clone())).await;
         Ok((response, usage))
@@ -277,9 +293,23 @@ impl LlmClient {
         // the runtime records cost as `None` rather than `Some(0)`.
         let mut usage: Option<Usage> = None;
 
-        'stream: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
+        // A `finish_reason` or `[DONE]` is the provider's word that the
+        // reply is finished. Either will do: compatible servers do not
+        // all send both.
+        let mut finished = false;
+        let mut closed = false;
+        'stream: while !closed {
+            match stream.next().await {
+                Some(chunk) => {
+                    let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                // A last event may come without its blank line.
+                None => {
+                    closed = true;
+                    buffer.push_str("\n\n");
+                }
+            }
             if buffer.len() > MAX_SSE_BUFFER_BYTES {
                 return Err(AgentError::Http(format!(
                     "SSE accumulation exceeded {} bytes without an event boundary; \
@@ -296,6 +326,7 @@ impl LlmClient {
                 for line in event_block.lines() {
                     if let Some(data) = sse_field(line, "data") {
                         if data == "[DONE]" {
+                            finished = true;
                             break 'stream;
                         }
 
@@ -314,6 +345,7 @@ impl LlmClient {
                         }
                         if let Some(raw) = crate::llm::stop_reason_raw_in(&parsed) {
                             self.set_stop_reason(Some(raw));
+                            finished = true;
                         }
 
                         if let Some(delta) = parsed
@@ -376,6 +408,9 @@ impl LlmClient {
             }
         }
 
+        if !finished {
+            self.set_incomplete();
+        }
         let response = if !tool_calls.is_empty() {
             let calls: Vec<ToolCallRequest> = tool_calls
                 .into_iter()
@@ -560,9 +595,22 @@ impl LlmClient {
         // the total.
         let mut usage: Option<Usage> = None;
 
-        'stream: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
+        // `message_stop` is the provider's word that the reply is
+        // finished.
+        let mut finished = false;
+        let mut closed = false;
+        'stream: while !closed {
+            match stream.next().await {
+                Some(chunk) => {
+                    let bytes = chunk.map_err(|e| AgentError::Http(format!("stream read: {e}")))?;
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                // A last event may come without its blank line.
+                None => {
+                    closed = true;
+                    buffer.push_str("\n\n");
+                }
+            }
             if buffer.len() > MAX_SSE_BUFFER_BYTES {
                 return Err(AgentError::Http(format!(
                     "SSE accumulation exceeded {} bytes without an event boundary; \
@@ -689,12 +737,27 @@ impl LlmClient {
                         });
                         in_tool_block = false;
                     }
-                    "message_stop" => break 'stream,
+                    "message_stop" => {
+                        finished = true;
+                        break 'stream;
+                    }
                     _ => {}
                 }
             }
         }
 
+        if !finished {
+            self.set_incomplete();
+            // The call the stream closed inside is recorded with what
+            // arrived of it, as the calls before it are.
+            if in_tool_block && !current_tool_name.is_empty() {
+                tool_calls.push(ToolCallRequest {
+                    id: current_tool_id,
+                    name: current_tool_name,
+                    arguments: current_tool_input,
+                });
+            }
+        }
         let response = if !tool_calls.is_empty() {
             LlmResponse::ToolCalls {
                 calls: tool_calls,

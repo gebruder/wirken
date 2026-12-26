@@ -1353,10 +1353,10 @@ impl Agent {
 
     /// Attach an operator-approval gate. When `Some`, `NeedsApproval`
     /// short-circuits trigger a gate consult instead of terminating
-    /// the call. On `Approved` the runtime retries that call once. On `Denied` or `Timeout` the call
-    /// fails with a refusal as the tool's failure output, carrying the
-    /// operator's reason when there is one. The audit
-    /// row records `approved_via: Some(gate.source())` or
+    /// the call. On `Approved` the runtime retries that call once. On
+    /// `Denied` or `Timeout` the call fails with a refusal as the
+    /// tool's failure output, carrying the operator's reason when there
+    /// is one. The audit row records `approved_via: Some(gate.source())` or
     /// `denied_via: Some(gate.source())` so SIEM detections can
     /// pivot per-surface.
     ///
@@ -4369,10 +4369,10 @@ impl Agent {
                         self.record_tool_result(&call.id, &call.name, &result)?;
                     }
 
-                    // A reply the provider ended as a refusal, or cut off at
-                    // the output limit, is not acted on: every call of a
-                    // refused reply, and the last call of a cut-off one, is
-                    // answered here with why it was withheld. This is ahead
+                    // A reply the provider ended as a refusal, never finished,
+                    // or cut off at the output limit is not acted on: every
+                    // call of the first two, and the last call of a cut-off
+                    // one, is answered here with why it was withheld. This is ahead
                     // of the permission gate, so nobody is asked to approve
                     // a call that will not run.
                     for call in calls
@@ -8207,16 +8207,20 @@ fn refused_deny_message(ctx: &PermissionDenialContext, reason: &str) -> String {
 
 /// The calls of a reply that are not dispatched because of how the
 /// provider says the reply ended. A refusal withholds every call: the
-/// provider declined the reply, and what it carried is not acted on. A
-/// reply cut off at the output token limit withholds its last call,
-/// the one the cut fell in. Any other ending withholds nothing.
+/// provider declined the reply, and what it carried is not acted on. So
+/// does a stream that closed before the provider said it was finished:
+/// nothing in it is known to be whole. A reply cut off at the output
+/// token limit withholds its last call, the one the cut fell in. Any
+/// other ending withholds nothing.
 pub fn withheld_calls<'a>(
     stop: Option<crate::llm::StopReason>,
     call_ids: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeSet<String> {
     let ids = call_ids.into_iter();
     match stop {
-        Some(crate::llm::StopReason::Refusal) => ids.map(str::to_string).collect(),
+        Some(crate::llm::StopReason::Refusal | crate::llm::StopReason::Incomplete) => {
+            ids.map(str::to_string).collect()
+        }
         Some(crate::llm::StopReason::MaxTokens) => {
             ids.last().map(str::to_string).into_iter().collect()
         }
@@ -8240,6 +8244,11 @@ fn withheld_tool_result(
              call's arguments were complete. Issue it again with less in one call, for \
              example a long file written in parts"
         ),
+        Some(crate::llm::StopReason::Incomplete) => {
+            "the connection closed before the provider said the reply was finished, so no \
+             tool call in it was run. Issue it again if it is still needed"
+                .to_string()
+        }
         _ => "the provider ended the reply as a refusal, so no tool call in it was run".to_string(),
     };
     crate::tool::ToolResult {
