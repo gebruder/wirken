@@ -10,6 +10,12 @@ tagged.
 
 ## [Unreleased]
 
+### Fixed
+
+- An operator's approval covers the one call it was given for, with the
+  arguments shown. After a chat grant is revoked, the next call with that verb
+  is asked for.
+
 ## [3.6.9] - 2026-12-25
 
 ### Added

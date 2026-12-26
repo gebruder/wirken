@@ -1930,7 +1930,7 @@ pub fn approve_and_log_by_key_with_expiry(
 /// writing to the permission store. This is the path the
 /// `ApprovalGate`-driven flow takes: an operator approved this one
 /// invocation via a specific surface (stdin, sse, channel-adapter),
-/// the agent retries the call once via the one-shot bypass, and the
+/// the agent retries that call once, carrying the approval, and the
 /// next call to the same tool prompts fresh. The lack of a store
 /// write is what makes this one-shot rather than session- or
 /// persistently-scoped.
@@ -1938,13 +1938,10 @@ pub fn approve_and_log_by_key_with_expiry(
 /// The audit row carries `approved_via: Some(source)` so a SIEM
 /// detection can pivot per-surface, and `approved_by` for the actor
 /// label (operator username when available, surface name otherwise).
-/// `scope` is `OneShot`. The runtime arms a bypass that the retry
-/// consumes, and nothing reaches the permission store, so the next
-/// call of the same action prompts again. The row said `Persisted`
-/// for wire-compat with prior approval rows, which made it disagree
-/// with both the store and the `one-shot bypass` the runtime logs on
-/// the same approval; the audit chain is this approval's only durable
-/// record, so it is the one place the scope has to be right.
+/// `scope` is `OneShot`. The retry carries the approval, and nothing
+/// reaches the permission store, so the next call of the same action
+/// prompts again. The audit chain is this approval's only durable
+/// record.
 ///
 /// Naming: sits alongside `approve_and_log` (Persisted) and a
 /// future `approve_and_log_with_scope(Session)` so the family is
@@ -3206,11 +3203,8 @@ mod tier_tests {
         }
     }
 
-    /// The operator gate arms a one-shot bypass and writes nothing
-    /// to the store, so the row has to say so. It said `Persisted`,
-    /// which disagreed with the store, with `wirken permissions
-    /// list`, and with the `one-shot bypass` the runtime logs on the
-    /// same approval.
+    /// The operator gate approves one call and writes nothing to the
+    /// store, so the row says `OneShot`.
     #[test]
     fn an_operator_approval_records_what_the_prompt_said() {
         use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};

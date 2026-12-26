@@ -24938,3 +24938,148 @@ mod exec_open_files {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// An approval covers the call it was given for: it does not outlive that
+// call, and it does not reach the same verb with other arguments.
+// ---------------------------------------------------------------------------
+mod an_approval_covers_one_call {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
+    use crate::error::PermissionDenialContext;
+    use wirken_audit::{ApprovalSource, SessionEvent, SessionId};
+    use wirken_gateway::permissions::PermissionStore;
+
+    const SESSION: &str = "default/webchat/c-0123456789ab";
+
+    /// Answers as WebChat's "allow for this chat" does: the session
+    /// grant is stored, then the request is approved. Only the first
+    /// request is allowed.
+    struct ChatGate {
+        store: Arc<Mutex<PermissionStore>>,
+        log: Arc<SqliteSessionLog>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalGate for ChatGate {
+        async fn request_approval(&self, ctx: &PermissionDenialContext) -> ApprovalOutcome {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(ctx.arguments.clone().unwrap_or_default());
+            if asked.len() > 1 {
+                return ApprovalOutcome::Denied {
+                    reason: None,
+                    actor: None,
+                };
+            }
+            wirken_gateway::permissions::approve_for_session_from_surface(
+                &self.store.lock().unwrap(),
+                &ctx.action.approval_key(),
+                "default",
+                SESSION,
+                "webchat:bearer",
+                ApprovalSource::Sse,
+                self.log.as_ref(),
+            )
+            .unwrap();
+            ApprovalOutcome::Approved { actor: None }
+        }
+
+        fn source(&self) -> ApprovalSource {
+            ApprovalSource::Sse
+        }
+    }
+
+    /// Allow `first` for the chat, revoke that grant, then make
+    /// `second`. Returns what was asked, and whether `second` ran.
+    async fn revoked_then(first: &str, second: &str) -> (Vec<String>, bool) {
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let store = crate::tests::test_permissions();
+        let mut agent = crate::runtime::Agent::new_with_sandbox(
+            SESSION.to_string(),
+            tmp.path().to_path_buf(),
+            LlmConfig {
+                provider: "custom".into(),
+                model: "unused".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::Off,
+                ..Default::default()
+            },
+            store.clone(),
+        )
+        .unwrap();
+        agent.set_agent_id("default");
+        let gate = Arc::new(ChatGate {
+            store: store.clone(),
+            log: log.clone(),
+            asked: Mutex::new(Vec::new()),
+        });
+        agent.set_approval_gate(gate.clone());
+
+        let allowed: BTreeSet<String> = ["exec".to_string()].into();
+        let mut ran = false;
+        for (id, command) in [("call-1", first), ("call-2", second)] {
+            let result = agent
+                .run_tool_for_client(
+                    id,
+                    "exec",
+                    &serde_json::json!({ "command": command }),
+                    &allowed,
+                    "test",
+                    None,
+                )
+                .await
+                .expect("the call is answered");
+            ran = result.success;
+            if id == "call-1" {
+                assert!(ran, "the approved call runs: {}", result.output);
+                assert!(
+                    store
+                        .lock()
+                        .unwrap()
+                        .revoke_session_key(SESSION, "shell:ls"),
+                    "the chat grant was there to revoke"
+                );
+            }
+        }
+        let denials = log
+            .get_since(&log.handle_for(SessionId::new(SESSION.to_string())), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r.event, SessionEvent::PermissionDenied { .. }))
+            .count();
+        assert_eq!(denials, usize::from(!ran));
+        let asked = gate.asked.lock().unwrap().clone();
+        (asked, ran)
+    }
+
+    #[tokio::test]
+    async fn the_same_verb_is_asked_again_after_its_chat_grant_is_revoked() {
+        let (asked, ran) = revoked_then("ls", "ls").await;
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(!ran, "the call the operator declined did not run");
+    }
+
+    #[tokio::test]
+    async fn an_approval_does_not_cover_the_same_verb_with_other_arguments() {
+        let (asked, ran) = revoked_then("ls", "ls -a").await;
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[1].contains("ls -a"), "{asked:?}");
+        assert!(!ran, "the call the operator declined did not run");
+    }
+}

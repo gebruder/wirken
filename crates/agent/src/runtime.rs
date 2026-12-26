@@ -625,7 +625,7 @@ pub struct Agent {
     /// unmediated behavior — `NeedsApproval` short-circuits with a
     /// terminal deny. `Some(gate)` enables the gate-consult flow:
     /// on `NeedsApproval`, the runtime asks the gate, on `Approved`
-    /// sets [`Self::approval_bypass`] and retries the call once.
+    /// retries that call once, carrying the approval.
     /// The `wirken ask` CLI path attaches a
     /// [`crate::cli_approval_gate::CliApprovalGate`] when stdin is a
     /// TTY; the webchat, Telegram and Signal adapters each install
@@ -633,14 +633,6 @@ pub struct Agent {
     approval_gate: Option<Arc<dyn crate::approval_gate::ApprovalGate>>,
     /// The `denial_reason` a refusal with no gate attached records.
     unmediated_denial_reason: Option<String>,
-    /// One-shot approval bypass. Set by
-    /// [`Self::dispatch_tool_with_approval`] right before the retry
-    /// after the gate returns `Approved`; checked and cleared by
-    /// `execute_tool` at the `NeedsApproval` site. The grant is
-    /// per-tool-call, not session-wide: it covers exactly one
-    /// execute_tool invocation, and the next call to the same tool
-    /// prompts the gate fresh.
-    approval_bypass: Option<wirken_gateway::permissions::Action>,
     /// Subscription to the active turn's stop and session-cancel
     /// watches, checked synchronously before every model call and
     /// before `LlmRequest` is written.
@@ -1051,7 +1043,6 @@ impl Agent {
             egress_dispatcher: Arc::new(wirken_gateway::egress_dispatcher::NoopEgressDispatcher),
             approval_gate: None,
             unmediated_denial_reason: None,
-            approval_bypass: None,
             active_turn_stop: None,
             max_turn_runtime: None,
             active_turn_clock: None,
@@ -1182,7 +1173,6 @@ impl Agent {
             egress_dispatcher: Arc::new(wirken_gateway::egress_dispatcher::NoopEgressDispatcher),
             approval_gate: None,
             unmediated_denial_reason: None,
-            approval_bypass: None,
             active_turn_stop: None,
             max_turn_runtime: None,
             active_turn_clock: None,
@@ -1363,8 +1353,7 @@ impl Agent {
 
     /// Attach an operator-approval gate. When `Some`, `NeedsApproval`
     /// short-circuits trigger a gate consult instead of terminating
-    /// the call. On `Approved` the runtime sets the one-shot bypass
-    /// and retries the call once. On `Denied` or `Timeout` the call
+    /// the call. On `Approved` the runtime retries that call once. On `Denied` or `Timeout` the call
     /// fails with a refusal as the tool's failure output, carrying the
     /// operator's reason when there is one. The audit
     /// row records `approved_via: Some(gate.source())` or
@@ -4970,6 +4959,19 @@ impl Agent {
         name: &str,
         arguments: &str,
     ) -> Result<crate::tool::ToolResult, AgentError> {
+        self.execute_approved_tool(name, arguments, None).await
+    }
+
+    /// [`Self::execute_tool`], with the action an operator approved for
+    /// this call, if one did. The approval is an argument and is stored
+    /// nowhere, so it ends with the call and covers the arguments the
+    /// operator was shown.
+    async fn execute_approved_tool(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        approved: Option<&wirken_gateway::permissions::Action>,
+    ) -> Result<crate::tool::ToolResult, AgentError> {
         // A session replay dispatches nothing, not even the in-process
         // intercepts below; it re-runs recorded reads itself.
         if matches!(self.permissions, ToolGate::ReplayOnly) {
@@ -5115,8 +5117,8 @@ impl Agent {
         // egress applies, at the same point, after the allowlist has
         // cleared the host. The operator is asked about the destination
         // at Tier 3 through the ordinary denial path, which records the
-        // answer and retries the call once with a bypass for exactly
-        // this host. No operator reachable means refused.
+        // answer and retries the call once, approved for exactly this
+        // host. No operator reachable means refused.
         if name == "http_request" {
             let mut basis = self.restricting_basis();
             if self.exempt_exec_mcp_output {
@@ -5153,9 +5155,7 @@ impl Agent {
                     .and_then(|u| u.host_str().map(str::to_string))
                     .unwrap_or_default();
                 let action = wirken_gateway::permissions::Action::NetworkRequest { domain: host };
-                if self.approval_bypass.as_ref() == Some(&action) {
-                    self.approval_bypass = None;
-                } else {
+                if approved != Some(&action) {
                     tracing::info!(
                         "http_request escalated to the operator after reading {}",
                         basis.join(", ")
@@ -5504,10 +5504,9 @@ impl Agent {
                     // expiry; record it before the denial so the
                     // chain distinguishes "never granted" from
                     // "granted, then lapsed". Emitted even when the
-                    // one-shot bypass below lets this call through:
-                    // the bypass is about this invocation, the lapse
-                    // is about the stored grant, and the grant is
-                    // gone either way.
+                    // operator approved this call: the approval is
+                    // about this invocation, the lapse is about the
+                    // stored grant, and the grant is gone either way.
                     if let Some(expired_at) = lapsed_at {
                         self.log_event(
                             TrustLevel::System,
@@ -5525,18 +5524,9 @@ impl Agent {
                             },
                         )?;
                     }
-                    // One-shot bypass: set by
-                    // `dispatch_tool_with_approval` immediately
-                    // before retrying after the gate returned
-                    // `Approved`. Consumed by this check and
-                    // cleared so the next call to the same tool
-                    // re-prompts. The action equality is exact
-                    // (matches `Action`'s own `PartialEq`), so a
-                    // bypass granted for `shell:ls /tmp` does not
-                    // approve `shell:rm /tmp`.
-                    if self.approval_bypass.as_ref() == Some(&action) {
-                        self.approval_bypass = None;
-                    } else {
+                    // The operator approved this call: this is the one
+                    // retry `handle_permission_denial` makes.
+                    if approved != Some(&action) {
                         return Err(AgentError::PermissionDeniedCtx(Box::new(
                             PermissionDenialContext {
                                 tool_name: name.to_string(),
@@ -6060,8 +6050,8 @@ impl Agent {
     /// - **Gate returns `Approved`**: emits
     ///   `PermissionApproved { approved_via: Some(gate.source()) }`
     ///   via `emit_operator_approval` (audit row, no store write —
-    ///   per-invocation grant, not session-scoped), sets the
-    ///   one-shot bypass, retries `execute_tool` exactly once. The
+    ///   per-invocation grant, not session-scoped), then retries the
+    ///   same call exactly once, passing the approval with it. The
     ///   retry's outcome flows through to the caller.
     /// - **Gate returns `Denied { reason }`**: emits
     ///   `PermissionDenied { denied_via: Some(gate.source()), denial_reason: reason }`
@@ -6197,22 +6187,23 @@ impl Agent {
                     }
                 }
                 tracing::info!(
-                    "Operator-approved: agent '{}' tool '{}' (one-shot bypass)",
+                    "Operator-approved: agent '{}' tool '{}' (this call only)",
                     ctx.agent_id,
                     ctx.tool_name,
                 );
-                self.approval_bypass = Some(ctx.action.clone());
                 // Retry once. If the retry hits another
                 // `PermissionDeniedCtx` (which would mean a race
                 // changed the store state between the gate consult
                 // and the retry), fall through to the no-gate-this-
                 // time branch by clearing the gate temporarily.
-                match self.execute_tool(&call.name, &call.arguments).await {
+                match self
+                    .execute_approved_tool(&call.name, &call.arguments, Some(&ctx.action))
+                    .await
+                {
                     Ok(result) => Ok(result),
                     Err(AgentError::PermissionDeniedCtx(ctx2)) => {
                         // Surface the second-denial through the
-                        // standard unmediated path; the bypass was
-                        // single-shot and is already consumed.
+                        // standard unmediated path.
                         self.emit_unmediated_denial(&ctx2)?;
                         let output = unmediated_deny_message(&ctx2);
                         denials.push(*ctx2);

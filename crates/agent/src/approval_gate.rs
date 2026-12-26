@@ -3,8 +3,8 @@
 //! The runtime hits [`crate::error::PermissionDenialContext`] when a
 //! Tier-2 action wants approval. By default the call refuses
 //! terminally; when an [`ApprovalGate`] is attached, the runtime
-//! consults it once, and on `Approved` retries the call via the
-//! one-shot bypass field on `Agent`.
+//! consults it once, and on `Approved` retries that call once,
+//! passing the approval with it.
 //!
 //! `Option<Arc<dyn ApprovalGate>>` on the Agent is the right shape;
 //! a `NoopApprovalGate` would change current behavior (today's
