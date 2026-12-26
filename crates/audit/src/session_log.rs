@@ -5786,7 +5786,7 @@ impl SessionLog for SqliteSessionLog {
         &self,
         handle: &SessionHandle<OwnSession>,
     ) -> Result<SessionVerifyResult, AuditError> {
-        let conn = self.conn.lock().expect("session log mutex");
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT seq, payload, leaf_hash, prev_hash, hash
              FROM session_events

@@ -442,3 +442,40 @@ fn a_failed_read_of_the_provider_hosts_fails_the_wake() {
             .contains(&"models.example".to_string())
     );
 }
+
+/// A row altered in place still decodes, and here widens the ceiling.
+/// Only its hash says so.
+#[test]
+fn a_broken_chain_fails_the_wake() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("audit.db");
+    let log: Arc<dyn SessionLog> = Arc::new(SqliteSessionLog::open(&path).unwrap());
+    append(&*log, CHILD, bound("tier1", &["read_file"]));
+    let (factory, workspace) = factory(log.clone());
+    let side = rusqlite::Connection::open(&path).unwrap();
+    let alter = |from: &str, to: &str| {
+        let changed = side
+            .execute(
+                "UPDATE session_events SET payload = replace(payload, ?1, ?2)
+                 WHERE session_id = ?3 AND payload LIKE '%' || ?1 || '%'",
+                [from, to, CHILD],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+
+    alter("tier1", "tier3");
+    let said = refused(factory.wake("child", CHILD));
+    assert!(said.contains("hash chain is broken at row 0"), "{said}");
+    // `wirken sessions verify` still wakes it, to report the break.
+    AgentFactory::for_verify(configs(workspace.path()), log)
+        .wake("child", CHILD)
+        .unwrap();
+
+    alter("tier3", "tier1");
+    let agent = factory.wake("child", CHILD).unwrap();
+    assert_eq!(
+        limits(&agent),
+        (1, Some(PermissionTier::Tier1), vec!["read_file".into()])
+    );
+}

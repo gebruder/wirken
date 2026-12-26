@@ -3253,6 +3253,10 @@ mod chain_head_signing {
             log.last_index(&h),
             Err(crate::AuditError::LockPoisoned)
         ));
+        assert!(matches!(
+            log.verify(&h),
+            Err(crate::AuditError::LockPoisoned)
+        ));
         assert_eq!(count(&log), rows);
     }
 

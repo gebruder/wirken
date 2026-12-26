@@ -1143,6 +1143,24 @@ impl AgentFactory {
             .get(agent_id)
             .ok_or_else(|| AgentError::ToolNotFound(format!("unknown agent_id '{agent_id}'")))?;
 
+        // The limits below are read back from this lane's rows, and an
+        // altered row still decodes. An agent woken only to verify the
+        // lane reports the break itself.
+        if self.purpose == FactoryPurpose::Live {
+            let handle = self
+                .session_log
+                .handle_for(SessionId::new(session_id.to_string()));
+            let chain = self.session_log.verify(&handle).map_err(|e| {
+                AgentError::Wake(format!("the session's hash chain could not be read: {e}"))
+            })?;
+            if let wirken_audit::SessionVerifyResult::Broken { seq, .. } = chain {
+                return Err(AgentError::Wake(format!(
+                    "the session's hash chain is broken at row {seq}; \
+                     run `wirken sessions verify {session_id}`"
+                )));
+            }
+        }
+
         // Per-channel LLM override. Extract the channel segment
         // from the session id and pick the matching entry from
         // `channel_overrides` — an override carries both the
