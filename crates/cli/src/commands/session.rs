@@ -21,29 +21,25 @@ use super::config;
 ///   agent id resolved from `AgentConfigStore`, defaulting to
 ///   `"default"` if no agent owns the session's channel.
 ///
-/// Returns `None` when a hex id has no matching `SessionStore` row;
-/// the caller surfaces that as a "session not found" error.
+/// An error when a store it looks in cannot be read: the id would
+/// otherwise name another session, or none.
 fn resolve_to_composite_log_id(
     cfg: &wirken_gateway::config::GatewayConfig,
     raw_id: &str,
-) -> Option<String> {
+) -> Result<String> {
     if raw_id.contains('/') {
-        return Some(raw_id.to_string());
+        return Ok(raw_id.to_string());
     }
-    let store = SessionStore::open(&cfg.sessions_db_path(), cfg.session_expiry_secs).ok()?;
-    let sess = store.get(raw_id).ok()?;
+    let store = SessionStore::open(&cfg.sessions_db_path(), cfg.session_expiry_secs)?;
+    let sess = store.get(raw_id)?;
     let agent_id =
-        wirken_gateway::agent_config::AgentConfigStore::open(&cfg.agent_config_db_path())
-            .ok()
-            .and_then(|s| s.list().ok())
-            .and_then(|agents| {
-                agents
-                    .into_iter()
-                    .find(|a| a.channels.iter().any(|c| c == &sess.channel))
-                    .map(|a| a.id)
-            })
+        wirken_gateway::agent_config::AgentConfigStore::open(&cfg.agent_config_db_path())?
+            .list()?
+            .into_iter()
+            .find(|a| a.channels.iter().any(|c| c == &sess.channel))
+            .map(|a| a.id)
             .unwrap_or_else(|| "default".into());
-    Some(format!(
+    Ok(format!(
         "{}/{}/{}",
         agent_id, sess.channel, sess.conversation_id
     ))
@@ -219,24 +215,24 @@ pub async fn close(id: &str) -> Result<()> {
 
     // Tombstone any session-scoped approvals. The CLI may have
     // received a hex store id or a composite log id; the audit
-    // chain keys on the composite, so translate before emitting.
-    // Translation failure is non-fatal: a session that has no
-    // composite mapping (or no SessionStore row) cannot have had
-    // session-scoped grants emitted under it, so the tombstone
-    // would be a no-op anyway.
-    if let Some(composite) = resolve_to_composite_log_id(&cfg, id) {
-        let log = super::open_signed_session_log(&cfg)?;
-        let active = count_active_session_scoped_approvals(&*log, &composite)
-            .context("Failed to count active session-scoped approvals")?;
-        if active > 0 {
-            emit_session_scoped_approvals_cleared(
-                &*log,
-                &composite,
-                active,
-                SESSION_CLEAR_REASON_ENDED,
-            )
-            .context("Failed to emit SessionScopedApprovalsCleared")?;
-        }
+    // chain keys on the composite, so translate before emitting. An id
+    // that cannot be translated is an error: its grants are not known
+    // to be ended, and closing it again ends them.
+    let composite = resolve_to_composite_log_id(&cfg, id).context(format!(
+        "Session '{id}' is marked closed, but which agent it belongs to could not be read, so \
+         its session-scoped grants were not ended; close it again"
+    ))?;
+    let log = super::open_signed_session_log(&cfg)?;
+    let active = count_active_session_scoped_approvals(&*log, &composite)
+        .context("Failed to count active session-scoped approvals")?;
+    if active > 0 {
+        emit_session_scoped_approvals_cleared(
+            &*log,
+            &composite,
+            active,
+            SESSION_CLEAR_REASON_ENDED,
+        )
+        .context("Failed to emit SessionScopedApprovalsCleared")?;
     }
 
     println!("  Session '{id}' closed.");
