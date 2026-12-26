@@ -1247,19 +1247,10 @@ impl AgentFactory {
         // overlay across the wake. Runs AFTER `attach_skills` so the
         // base `PhasedEffective` is in place: `attach_skills` resets
         // the overlay slot, so the replay's `set_overlay` is the
-        // last write. Best-effort: a read failure logs and continues
-        // with no overlay, matching the deny-by-default posture of
-        // the session-scoped approval replay above.
-        if let Err(err) = replay_phase_overlay(&mut agent, &self.session_log, session_id) {
-            if matches!(err, wirken_audit::AuditError::LockPoisoned) {
-                return Err(AgentError::Wake(err.to_string()));
-            }
-            tracing::warn!(
-                session_id,
-                error = %err,
-                "factory: failed to replay phase overlay; agent starts with no active phase"
-            );
-        }
+        // last write. The overlay only denies, so a read failure
+        // fails the wake.
+        replay_phase_overlay(&mut agent, &self.session_log, session_id)
+            .map_err(|e| AgentError::Wake(format!("the active phase could not be read: {e}")))?;
         // A sub-agent session carries its own clamp. Replaying it
         // means a child woken from its session alone comes back
         // constrained, on crash recovery and on offline verify

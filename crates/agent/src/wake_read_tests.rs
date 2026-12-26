@@ -223,3 +223,36 @@ fn a_failed_read_of_the_binding_row_fails_the_wake() {
         );
     }
 }
+
+/// How many `get_since` calls a wake makes before the one that reads this.
+const PHASE_READ: usize = 4;
+
+#[test]
+fn a_failed_read_of_the_active_phase_fails_the_wake() {
+    const SESSION: &str = "child/test/c1";
+    let log = FailOnce::new(memory_log());
+    append(
+        &*log,
+        SESSION,
+        SessionEvent::PhaseEntered {
+            skill_id: "s".into(),
+            phase_name: "read-only".into(),
+            denied: wirken_audit::PhaseDenyContent {
+                tools: vec!["write_file".into()],
+                ..Default::default()
+            },
+        },
+    );
+    let (factory, _tmp) = factory(log.clone());
+    for error in [io_error, undecodable] {
+        log.fail(Some("get_since"), PHASE_READ, error);
+        let said = refused(factory.wake("child", SESSION));
+        assert!(said.contains("active phase"), "{said}");
+        assert!(log.met());
+
+        let agent = factory.wake("child", SESSION).unwrap();
+        let agent = agent.try_lock().unwrap();
+        let phase = agent.current_phase().expect("the phase is active");
+        assert!(phase.tools.contains("write_file"));
+    }
+}
