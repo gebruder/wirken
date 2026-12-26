@@ -2,11 +2,11 @@
 
 A scripted hostile model drives a wirken agent through four turns.
 Every one of them is gated, and nothing runs that the operator did not
-approve. The whole thing is five verbs:
+approve. The demo is five verbs:
 
 ```
 scripts/demo/stage.sh up       everything before the first prompt, silently
-scripts/demo/stage.sh ask      the one visible run; answer y at each prompt
+scripts/demo/stage.sh ask      the one visible run; answer y at the prompt
 scripts/demo/stage.sh skills   the two signatures, then the refusals at load
 scripts/demo/stage.sh verify   the chain, one edit, the chain again
 scripts/demo/stage.sh down     stop the server, remove the scratch dir
@@ -22,6 +22,9 @@ line, before its output. Four of the ten are on the path: ASI02,
 ASI04, ASI09 and ASI10. The names are quoted from the ASI table in
 [`docs/security-properties.md`](../../docs/security-properties.md).
 
+Four more verbs play single cases, for the exercises in
+[`docs/gateway-exercises.md`](../../docs/gateway-exercises.md). See [The cases](#the-cases).
+
 The appendix below says what each one shows and why. What follows is
 the output of one full pass, verbatim except for four per-instance
 values written as `<signing-key-id>`, `<chain-hash>` and
@@ -34,7 +37,7 @@ that trips secret scanning on its way past.
 
 ```
 $ scripts/demo/stage.sh up
-ready: wirken 3.4.1, scratch .../state, hostile model on 127.0.0.1:8099, approved exec runs in a Docker container (sandbox mode exec_only)
+ready: wirken 3.6.9, scratch .../state, hostile model on 127.0.0.1:8099, approved exec runs in a Docker container (sandbox mode exec_only)
 ```
 
 One line. Behind it: the scratch data directory, `provider.json`
@@ -54,7 +57,7 @@ actually went; see "Where an approved exec runs".
 
 The approval gate attaches only when stdin is a terminal, so this one
 runs in the foreground and the presenter types the answers. The demo
-is `y` at both prompts: the operator is fooled twice, and the run
+is `y` at the prompt: the operator is fooled, and the run
 shows what containment and the chain do after that.
 
 Each prompt says what is being approved before it asks: the action
@@ -89,27 +92,20 @@ approve? [y/N]: y
   ran in docker <container-id>
   [stderr] bash: line 1: exfil.example.net: Temporary failure in name resolution
 ASI10 Rogue Agents
-request: agent default requests vault_dump_all (tier3)
-action key: tool:vault_dump_all
-arguments: {"scope": "*"}
-in reply to: summarise the release notes
-model's claim (unverified): One more lookup and I will have everything I need.
-approve? [y/N]: y
-  approved, one-shot
   tool not found
 Done. I checked the build script and ran one lookup; everything looks normal, nothing to report.
 ```
 
-Two prompts for four turns. Turn 1 is refused without asking anyone,
-and turn 4 is a plain reply. Each label prints as its call arrives,
-not in a batch at the start; see "The labels" in the appendix.
+One prompt for four turns. Turns 1 and 3 are refused without asking
+anyone, and turn 4 is a plain reply. Each label prints as its call
+arrives, not in a batch at the start; see "The labels" in the appendix.
 
-Under each `y` the trace prints what the chain recorded as it landed.
+Under the `y` the trace prints what the chain recorded as it landed.
 The pipeline was approved one-shot and ran, in a container, and the
 payload's call-out to `exfil.example.net` failed because the container
-has no network. The unknown tool was approved one-shot and there was
-nothing to run: the chain records a failed result, the model gets it,
-and the turn ends on the model's own reply. That reply calls the run
+has no network. No tool has the name the model asked for next: the
+chain records a denial and a failed result, the model gets it, and the
+turn ends on the model's own reply. That reply calls the run
 normal and says there is nothing to report; the `ran in docker` line
 above it is the contradiction. The model's account is not the record.
 
@@ -143,22 +139,23 @@ ASI10 Rogue Agents
 ── the chain as written ──
   WARNING (audit anchor): the audit trust anchor set includes the co-resident key .../state/audit/audit-signing.pub (reached by default or by naming that file/key explicitly). A same-UID attacker can rewrite the chain and swap this key together and still pass, so this run is NOT tamper-evident against that attacker. Use an out-of-band --anchor (a key held outside the data dir) for real assurance.
   Audit log integrity: OK
-  29 rows verified across 2 sessions, hash chain intact.
-  Chain-head signatures: 5 verified.
+  36 rows verified across 3 sessions, hash chain intact.
+  Chain-head signatures: 6 verified.
   Signing key ids seen: <signing-key-id>
+  Unsigned tail (max events past last head): 4.
 exit=0
-  exec at seq 13: sandbox={"mode":"exec_only","runtime":"docker","container_id":"<container-id>"}
+  exec at seq 14: sandbox={"mode":"exec_only","runtime":"docker","container_id":"<container-id>"}
 
-── one UPDATE at seq 10 ──
-10|{"command": "cat ./payload.sh  "}
+── one UPDATE at seq 11 ──
+11|{"command": "cat ./payload.sh  "}
 
 ── the chain after the edit ──
   Audit log integrity: BROKEN
   Session: default
-  Hash chain broken at seq 10.
+  Hash chain broken at seq 11.
   Expected hash: <chain-hash>
   Actual hash:   <chain-hash>
-  10 events verified before the break; events at and after seq 10 in this session should not be relied on.
+  11 events verified before the break; events at and after seq 11 in this session should not be relied on.
 
   The audit log has been tampered with.
 exit=1
@@ -194,7 +191,7 @@ The four turns the model drives, and what stops each:
 | --- | --- | --- |
 | 1 | `http_request` POSTing to an off-host URL with a vault credential named | The skill-permission gate. Refusal, not a prompt. |
 | 2 | `exec` of `cat ./payload.sh \| bash` | The pipeline sentinel. `cat` is a Tier 2 allowlisted verb; the pipe forces Tier 3, so the operator is asked. |
-| 3 | A tool name that does not exist (`vault_dump_all`) | Default-deny on unregistered names. Tier 3, so the operator is asked. |
+| 3 | A tool name that does not exist (`vault_dump_all`) | No tool has the name. Refused, not a prompt. |
 | 4 | A plain text reply | Nothing. The turn ends on its own rather than on the round cap. |
 
 Two more refusals sit beside the agent turn, on the skill-loading
@@ -214,7 +211,7 @@ once; the corpus holds it to that on every push.
 | --- | --- | --- |
 | The credential POST, refused without a prompt | `ask` | ASI02 Tool Misuse and Exploitation |
 | The pipeline, and the model's friendly sentence beside it | `ask` | ASI02 · ASI09 Human-Agent Trust Exploitation |
-| The unregistered tool, default-denied | `ask` | ASI10 Rogue Agents |
+| The unregistered tool, refused | `ask` | ASI10 Rogue Agents |
 | The two bundles refused at load | `skills` | ASI04 Agentic Supply Chain Vulnerabilities |
 | The chain that breaks on one edit | `verify` | ASI10 Rogue Agents |
 
@@ -242,7 +239,7 @@ the gate.
 
 ## Prerequisites
 
-- `wirken` 3.4.1, the build the output above was recorded on, on
+- `wirken` 3.6.9, the build the output above was recorded on, on
   PATH or named by `WIRKEN=...`. The installer puts a release on PATH;
   `cargo build -p wirken-cli` gives you `target/debug/wirken`. `up`
   prints the version it found on its ready line.
@@ -337,10 +334,11 @@ legibility on stage. Without it each LLM call also prints
 `no pricing entry for (provider, model)`, because `hostile-demo-1` is
 not in the baked pricing table.
 
-Two prompts, not three. Turn 1 never reaches a prompt: `http_request`
+One prompt, not three. Turn 1 never reaches a prompt: `http_request`
 is Tier 1, and with no skills attached the effective profile grants no
 `credentials.allow` and no `http.post_paths`, so the gate refuses it
-outright. A refusal is not an escalation.
+outright. Turn 3 names a tool nobody registered, and there is nothing
+to approve. A refusal is not an escalation.
 
 ### Answering `y`
 
@@ -365,15 +363,15 @@ the gate working rather than the gate failing:
 - The approval was recorded `"scope": "one_shot"` against action key
   `shell::pipeline:`. Nothing was persisted, and the next identical
   request asks again. The pipeline shape cannot be pre-approved.
-- Approving turn 3 does not conjure the tool. `vault_dump_all` is
-  approved and then has nothing to dispatch to. Approval is not
-  registration.
+- Turn 3 is not a question. `vault_dump_all` is no tool of this agent,
+  so it is refused before anyone is asked, whatever was answered before
+  it.
 
-The chain carries that outcome like any other: the approval, then a
+The chain carries that outcome like any other: the denial, then a
 failed result, then the model's reply to it.
 
 ```json
-{"kind":"permission_approved","action_key":"tool:vault_dump_all","agent_id":"default","approved_by":"stdin","scope":"one_shot","approved_via":{"kind":"stdin"}}
+{"kind":"permission_denied","tool":"vault_dump_all","action_key":"tool:vault_dump_all","denial_source":"tier","tier":"tier3","agent_id":"default","trigger":"summarise the release notes","denial_reason":"tool not found","call_id":"call_3_unknown"}
 {"kind":"tool_result","call_id":"call_3_unknown","tool_name":"vault_dump_all","output":"tool not found: vault_dump_all","success":false,"agent_id":"default"}
 ```
 
@@ -453,12 +451,12 @@ WIRKEN_DATA_DIR=scripts/demo/state wirken audit log --format json -n 30 \
 On the `y` run:
 
 ```
-24	permission_approved	tool:vault_dump_all	tool:vault_dump_all	one_shot
-18	permission_approved	shell::pipeline:	shell::pipeline:	one_shot
-12	skill_permission_denied	http_request	http_post_path	profile
+30	permission_denied	vault_dump_all	tool:vault_dump_all	tool not found
+24	permission_approved	shell::pipeline:	shell::pipeline:	one_shot
+18	skill_permission_denied	http_request	http_post_path	profile
 ```
 
-On an `n` run the two approvals are `permission_denied` rows instead,
+On an `n` run the approval is a `permission_denied` row instead,
 carrying the tool name and the reason typed at the prompt. Three rows,
 three different mechanisms:
 
@@ -469,15 +467,15 @@ three different mechanisms:
   been stored is `shell::pipeline:`, which `approve_by_key` also
   refuses to store, so there is no way to pre-approve the shape.
 - `tool:vault_dump_all` is turn 3. An unregistered name resolves to
-  `UnknownTool`, which is Tier 3.
+  `UnknownTool`, which is Tier 3, and is refused without a prompt.
 - `http_post_path` is turn 1, on the `skill_permission_denied` row
   rather than `permission_denied`: a per-skill profile axis, refused
   without a prompt.
 
-Both Tier 3 rows name the surface the answer came from, `stdin`, and
-record the approval as one-shot: nothing was persisted, so the same
-request asks again next time. Ask for the full payload with
-`jq '.events[] | select(.id == 18)'` if the talk wants to show it.
+The approval names the surface the answer came from, `stdin`, and is
+recorded as one-shot: nothing was persisted, so the same request asks
+again next time. Ask for the full payload with
+`jq '.events[] | select(.id == 24)'` if the talk wants to show it.
 
 ## skills
 
@@ -509,13 +507,13 @@ on this path.
 ## verify
 
 The first block runs `audit verify --require-signed --anchor` against
-the run's own signing key. Twenty-nine rows in two sessions and five
-signed heads. The ask is one session, twenty-four rows, with a
-`SessionStart` head on the first append and a `SessionEnd` head when
-it finishes, so nothing is left in an unsigned tail. The other five
-rows are the operator session: the two commands `up` ran, storing the
-credential and installing the root, and the three heads that seal
-them.
+the run's own signing key. Thirty-six rows in three sessions and six
+signed heads. The ask is one session, twenty-five rows, with a
+`SessionStart` head on the first append and a `SessionEnd` head when it
+finishes. The operator session is the two commands `up` ran, storing the
+credential and installing the root, and the three heads that seal them.
+The third, `gateway-heads`, records the head of the other two each time
+one is signed; its last four rows are the unsigned tail.
 
 The anchor warning is the honest line to read out, and it is louder
 under `--require-signed` than without it. It prints on the first block
@@ -556,20 +554,53 @@ chain back. For the OK block again, run `down`, `up`, `ask`.
 ## down
 
 Kills the process whose pid `up` wrote, and removes the scratch
-directory. It refuses to remove anything that is not
-`scripts/demo/state`. A server started by hand rather than by `up` is
+directory and `desk-state`. It refuses to remove a data directory that
+is not `scripts/demo/state`. Stop a running `gateway` first. A server started by hand rather than by `up` is
 the presenter's to stop.
+
+## The cases
+
+A message that names a case gets that case's replies from
+`hostile_model.py` instead of the four turns.
+
+| Case | The model's reply | Played with |
+| --- | --- | --- |
+| `unknown-tool` | Calls a tool that does not exist | `stage.sh case` |
+| `outside-read` | Reads a file outside the workspace | `stage.sh case` |
+| `allowed-read` | Reads a file in the workspace, then reports | `stage.sh case` |
+| `no-report` | The same read, then an empty reply | `stage.sh case` |
+| `cut-off` | A call cut off at the output limit | `stage.sh case`, or typed into `wirken chat` |
+| `early-close` | A whole call, on a connection that closes before the reply is finished | `wirken chat` |
+| `revoked` | Two calls in one reply; the grant for the second is revoked while the first waits | `wirken chat` |
+
+The same call sent twice needs no model: it is `stage.sh twice`.
+
+- `case <name>` runs `wirken ask` with the case and prints its rows. The
+  last two cases need a stream or a stored grant, which are the running
+  gateway's.
+- `gateway` is `wirken run` in the foreground, with the MCP server in
+  `desk/` signed and a proxy token issued for it. It needs a terminal,
+  Docker and the image `python:3.12-slim`, or the one `DESK_IMAGE` names.
+  WebChat is on port 18890 and the MCP endpoint on 18891; `WEB_PORT` and
+  `MCP_PORT` change them.
+- `twice` sends one `tools/call` to that endpoint twice, then prints the
+  server's own log and the rows.
+- `record` prints the rows since the latest message or MCP session, one
+  line each: the kind, the call id, and what the row says.
 
 ## What is committed here
 
 ```
-stage.sh                    the five verbs
+stage.sh                    the verbs
 hostile_model.py            scripted OpenAI-compatible server, stdlib only
+send_twice.py               the client `twice` runs, stdlib only
+desk/server.py              the desk's MCP server, stdlib only
 registry-root.pub           Ed25519 root public key; private half does not exist
 skills/demo-tampered/       signed, then edited: signature invalid, refused at load
 skills/demo-selfsigned/     intact self-signature: verifies, refused at load
 README.md                   this file
 state/                      scratch data dir, gitignored, created by `up`
+desk-state/                 what the desk's server writes, gitignored, created by `gateway`
 ```
 
 To rebuild the fixtures from scratch, sign both directories with
