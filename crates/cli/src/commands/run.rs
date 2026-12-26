@@ -748,6 +748,8 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     println!("  ──────");
     println!();
 
+    super::open_files::raise_at_start();
+
     // --- Boot-time refusal on unacknowledged alarm records ---
     //
     // Tamper records from a prior session that halted at

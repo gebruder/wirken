@@ -54,6 +54,7 @@ pub mod mcp_proxy;
 pub(crate) mod model_tls_test_server;
 pub mod oauth_scope;
 pub mod one_line_logs;
+pub mod open_files;
 pub mod permission;
 pub mod persona;
 pub mod plan_sign_in;
