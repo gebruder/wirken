@@ -107,6 +107,7 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
         &["permissions", "pending", "deny", "req-1"],
     ),
     ("sessions", "search", &["sessions", "search", "password"]),
+    ("sessions", "calls", &["sessions", "calls", "default"]),
     (
         "ask",
         "--allow",

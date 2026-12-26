@@ -17,8 +17,8 @@ every `credentials` subcommand but `list` and `show`; `vault reset` and
 `unbind` and `auth-set`; `proxy token issue` and `revoke`, `proxy archive
 redact`, and `proxy identity grant-set set` and `remove`, `map` and `unmap`;
 `setup`; `import`. Other reads run, and so does `sessions close`,
-which only takes authority away. `ask --allow` is refused too. `sessions search`,
-`sessions export` and `sessions verify` are reads and are refused all the same, as are `proxy
+which only takes authority away. `ask --allow` is refused too. `sessions
+calls`, `sessions search`, `sessions export` and `sessions verify` are reads and are refused all the same, as are `proxy
 recording` and `sessions redact`: inside an `exec`
 they would read sessions, and an archive's bodies, to the agent that ran
 them.
@@ -610,6 +610,7 @@ wirken sessions close <SESSION-ID>
 wirken sessions redact <SESSION-ID> --reason <WHY>
 wirken sessions verify <SESSION-ID> [--strict] [--with-parent] [--with-children] [--skip-archive]
 wirken sessions export <SESSION-ID> --format atif [--output FILE] [--skip-archive]
+wirken sessions calls <ID>... [--full]
 wirken sessions search <TEXT> [--agent A] [--token T] [--channel C] [--tool T] [--session ID]
                               [--since TS] [--until TS] [-n LIMIT] [--format text|json] [--skip-archive]
 ```
@@ -619,6 +620,11 @@ What `verify` replays and what a `tools_hash` attests:
 (`wirken proxy sessions` lists them) is verified against its chain and its archived bodies,
 and `export` writes a session as a trajectory file:
 [proxy-archive.md](proxy-archive.md#verifying-a-proxy-session).
+`calls` shows each message an agent got, the tool calls it proposed, whether
+each ran, failed or was refused, and what the agent said. Give it several ids
+to read their answers to the same message together; an agent's name stands for
+its `wirken ask` session. It refuses inside a Wirken `exec`, and exits 4 when a
+session has no rows. It reads the rows without checking them; `verify` does.
 `search` finds text in the rows of every session and in archived proxied
 bodies, cites each hit by session, row and chain hash, and refuses inside a
 Wirken `exec`: [audit-cli.md](audit-cli.md#wirken-sessions-search).

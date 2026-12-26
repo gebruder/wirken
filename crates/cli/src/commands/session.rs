@@ -282,7 +282,10 @@ fn subagent_agent_id(
 /// The session-log id for what an operator typed: the composite id
 /// itself, or the one the hex store id from `wirken sessions list`
 /// stands for.
-fn composite_session_id(cfg: &wirken_gateway::config::GatewayConfig, session_id: &str) -> String {
+pub(super) fn composite_session_id(
+    cfg: &wirken_gateway::config::GatewayConfig,
+    session_id: &str,
+) -> String {
     use wirken_gateway::agent_config::AgentConfigStore;
     if session_id.contains('/') {
         session_id.to_string()

@@ -12,6 +12,9 @@ tagged.
 
 ### Added
 
+- `wirken sessions calls <ID>...` shows what an agent was told, each call it
+  proposed, whether it ran or was refused, and what it said. Several sessions
+  are shown together, message by message.
 - `wirken ask --allow <KEY>` lets one ask use a shell inspection verb without a
   prompt, for a run with nobody at the terminal.
 

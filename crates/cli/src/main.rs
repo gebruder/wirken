@@ -581,6 +581,18 @@ enum SessionCommands {
         #[arg(long)]
         skip_archive: bool,
     },
+    /// Show what an agent said and did, message by message: each tool
+    /// call it proposed, and whether it ran, failed or was refused, and
+    /// why. With several sessions, the same message is shown once with
+    /// each session's answer under it. Refuses inside a Wirken `exec`.
+    Calls {
+        /// Session ids, or agent names for what `wirken ask` ran.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<String>,
+        /// Print what was said and the arguments whole.
+        #[arg(long)]
+        full: bool,
+    },
     /// Find text across sessions: in the rows of agent-run and proxied
     /// sessions, and in archived proxied bodies when an archive is
     /// configured. Matches whatever the case. Each hit names its
@@ -2138,6 +2150,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
         // `exec` these would read sessions, and an archive's bodies, to
         // the agent that ran them, across channels.
         Commands::Sessions(SessionCommands::Search { .. }) => ("sessions", "search"),
+        Commands::Sessions(SessionCommands::Calls { .. }) => ("sessions", "calls"),
         Commands::Sessions(SessionCommands::Export { .. }) => ("sessions", "export"),
         Commands::Sessions(SessionCommands::Verify { .. }) => ("sessions", "verify"),
         Commands::Sessions(SessionCommands::Redact { .. }) => ("sessions", "redact"),
@@ -2384,6 +2397,7 @@ async fn main() -> Result<()> {
             }
             SessionCommands::Close { id } => commands::session::close(&id).await,
             SessionCommands::Redact { id, reason } => commands::session::redact(&id, &reason),
+            SessionCommands::Calls { ids, full } => commands::session_calls::show(&ids, full),
             SessionCommands::Verify {
                 id,
                 strict,
