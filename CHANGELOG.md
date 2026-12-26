@@ -39,6 +39,8 @@ tagged.
   It uses its own ignore list, stated in [lyrik.md](docs/lyrik.md), which scans
   `vendor/` and leaves out `.lyrik/`. A `.semgrepignore` in the target is not
   read.
+- `lyrik.rust.format-sql-taint` matches untrusted input in a `format!` SQL
+  string, and input run as the query through `sqlx::query` or `execute`.
 
 ## [3.6.9] - 2026-12-25
 

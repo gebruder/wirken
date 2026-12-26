@@ -38,17 +38,24 @@ rules:
           - pattern-either:
               - pattern: std::env::args()
               - pattern: std::env::var($X)
-              - pattern-regex: '\.headers\(\)\.get\('
+              - pattern: $REQ.headers().get($H)
     pattern-sinks:
+      # A format! whose string opens with a SQL verb.
+      - patterns:
+          - pattern: format!($SQL, ..., $X, ...)
+          - metavariable-regex:
+              metavariable: $SQL
+              regex: '^[r#"\s]*(SELECT|UPDATE|DELETE|INSERT)\b'
+      # The input itself run as the query. Bound parameters are not a sink.
       - patterns:
           - pattern-either:
-              - pattern: format!("SELECT $...", $X)
-              - pattern: format!("UPDATE $...", $X)
-              - pattern: format!("DELETE $...", $X)
-              - pattern: format!("INSERT $...", $X)
+              - pattern: sqlx::query($X)
+              - pattern: $CONN.execute($X, $PARAMS)
+          - focus-metavariable: $X
     languages: [rust]
     message: |
-      Untrusted input flows into a SQL string built via format!. The
+      Untrusted input flows into a SQL string built via format!, or is
+      run as the query. The
       injection framing's classical parameter-binding defence does not
       apply across the source/sink path.
     severity: WARNING

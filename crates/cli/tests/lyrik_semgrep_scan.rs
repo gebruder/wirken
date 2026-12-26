@@ -1,5 +1,6 @@
 //! The Semgrep prescreen as a run drives it: the same tree gives the
-//! same seeds wherever wirken is started, vendored code included.
+//! same seeds wherever wirken is started, vendored code included, and
+//! the Rust taint rules raise the lines they are for.
 //!
 //! Driven through the binary with a scripted model and the pinned
 //! `semgrep` on PATH. Without it the tests say so and pass, unless
@@ -14,6 +15,8 @@ use std::process::Command;
 use common::{ScriptedModel, wirken};
 
 const PINNED: &str = "1.95.0";
+const RUN: &str = "scan";
+const SQL: &str = "lyrik.rust.format-sql-taint";
 const COMMAND: &str = "lyrik.rust.command-injection-taint";
 
 type Seeds = BTreeSet<(String, u64, String)>;
@@ -169,4 +172,46 @@ fn the_same_tree_gives_the_same_seeds_from_inside_and_outside() {
     for (run, cwd, given) in starts {
         assert_eq!(seeds(&tmp, cwd, &given, run), want, "started {run}");
     }
+}
+
+/// One function a line. Every line of the first list is raised by the
+/// SQL rule, and no line of the second.
+const SQL_RAISED: &[&str] = &[
+    r#"fn a1() { let n = std::env::var("N").unwrap(); let q = format!("SELECT * FROM t WHERE a = {}", n); }"#,
+    r#"fn a2() { let n = std::env::var("N").unwrap(); let q = format!("SELECT {}", n); }"#,
+    r#"async fn a3(pool: P) { let n = std::env::var("N").unwrap(); sqlx::query(&format!("SELECT * FROM t WHERE a = {}", n)).execute(&pool).await; }"#,
+    r#"fn a4(conn: C) { let n = std::env::args().nth(1).unwrap(); let q = format!("SELECT * FROM t WHERE a = {}", n); conn.execute(&q, []); }"#,
+    r#"fn a5(conn: C) { let n = std::env::var("N").unwrap(); conn.execute(&n, []); }"#,
+    r#"fn a6() { let n = std::env::var("N").unwrap(); sqlx::query(&n); }"#,
+    r#"fn a7() { let n = std::env::args().nth(1).unwrap(); let q = format!("DELETE FROM t WHERE a = {}", n); }"#,
+    r#"fn a8() { let n = std::env::var("N").unwrap(); let q = format!("UPDATE t SET a = {}", n); }"#,
+    r#"fn a9() { let n = std::env::var("N").unwrap(); let q = format!("INSERT INTO t VALUES ({})", n); }"#,
+    r#"fn b1(req: R) { let n = req.headers().get("n").unwrap(); let q = format!("SELECT * FROM t WHERE a = {}", n); }"#,
+    r#"fn b2() { let n = std::env::var("N").unwrap(); let q = format!("SELECT {} FROM {}", "a", n); }"#,
+    r##"fn b3() { let n = std::env::var("N").unwrap(); let q = format!(r#"SELECT {}"#, n); }"##,
+];
+const SQL_CLEAN: &[&str] = &[
+    r#"fn c1() { let n = "x"; let q = format!("SELECT {}", n); }"#,
+    r#"fn c2() { let n = std::env::var("N").unwrap(); let q = format!("hello {}", n); }"#,
+    r#"fn c3() { let n = std::env::var("N").unwrap(); let q = format!("SELECTED {}", n); }"#,
+    r#"fn c4(conn: C) { let n = std::env::var("N").unwrap(); conn.execute("DELETE FROM t WHERE a = ?", [n]); }"#,
+    r#"fn c5() { let n = std::env::var("N").unwrap(); let q = format!("SELECT * FROM {}", "t"); }"#,
+];
+
+#[test]
+fn the_sql_rule_raises_each_injection_and_no_clean_line() {
+    if !pinned_semgrep() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    let body = [SQL_RAISED, SQL_CLEAN].concat().join("\n") + "\n";
+    write_tree(&target, &[("src/a.rs", &body)]);
+    let got: BTreeSet<u64> = seeds(tmp.path(), tmp.path(), &target, RUN)
+        .into_iter()
+        .filter(|(_, _, rule)| rule == SQL)
+        .map(|(_, line, _)| line)
+        .collect();
+    let want: BTreeSet<u64> = (1..=SQL_RAISED.len() as u64).collect();
+    assert_eq!(got, want);
 }
