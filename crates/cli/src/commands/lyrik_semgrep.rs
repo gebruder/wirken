@@ -42,6 +42,13 @@ pub const PQC_RULESET_URL: &str = "https://github.com/gebruder/wirken/blob/main/
 /// ruleset alone.
 pub const PQC_RULESET_BYTES: &[u8] = include_bytes!("lyrik_semgrep_pqc_rules.yml");
 
+/// The ignore list the scan runs with, in place of Semgrep's default
+/// and of any `.semgrepignore` in the target.
+pub const IGNORE_BYTES: &[u8] = include_bytes!("lyrik_semgrepignore");
+
+/// The variable that names the ignore file to the pinned Semgrep.
+const IGNORE_FILE_ENV: &str = "SEMGREP_R2C_INTERNAL_EXPLICIT_SEMGREPIGNORE";
+
 /// Parsed `scanner:` block from `.lyrik/config.json`. Absent or
 /// `semgrep.enabled = false` skips dispatch entirely (default).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +152,10 @@ fn semgrep_env(cmd: &mut Command) -> &mut Command {
 /// Run Semgrep against `target` with the bundled ruleset. Writes
 /// nothing; the caller materialises seeds and emits audit rows.
 ///
+/// The scan runs in `target` with `ignore` as its ignore list. Semgrep
+/// matches folder patterns against paths below its working directory,
+/// so the files it reads do not depend on where wirken was started.
+///
 /// Behaviour:
 ///
 /// - `semgrep` not on PATH or fails to invoke → `Unavailable
@@ -161,7 +172,15 @@ fn semgrep_env(cmd: &mut Command) -> &mut Command {
 /// - stdout is not the Semgrep JSON shape → `Unavailable
 ///   { reason: "parse_failed" }`.
 /// - Otherwise → `Dispatched` with the parsed seeds.
-pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome {
+pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf], ignore: &Path) -> DispatchOutcome {
+    // The scan's working directory is the target, so every path it is
+    // given is absolute.
+    let absolute = |p: &Path| {
+        p.canonicalize().map_err(|e| DispatchOutcome::Unavailable {
+            reason: "invocation_failed".to_string(),
+            detail: serde_json::json!({ "error": e.to_string() }),
+        })
+    };
     let version_out = match semgrep().arg("--version").output() {
         Ok(o) => o,
         Err(e) => {
@@ -194,15 +213,23 @@ pub fn dispatch_semgrep(target: &Path, rulesets: &[PathBuf]) -> DispatchOutcome 
         };
     }
 
+    let (scan_target, ignore) = match (absolute(target), absolute(ignore)) {
+        (Ok(t), Ok(i)) => (t, i),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
     let mut cmd = semgrep();
+    cmd.current_dir(&scan_target).env(IGNORE_FILE_ENV, ignore);
     for ruleset in rulesets {
-        cmd.arg("--config").arg(ruleset);
+        match absolute(ruleset) {
+            Ok(r) => cmd.arg("--config").arg(r),
+            Err(e) => return e,
+        };
     }
     let scan = match cmd
         .arg("--json")
         .arg("--quiet")
         .arg("--metrics=off")
-        .arg(target)
+        .arg(&scan_target)
         .output()
     {
         Ok(o) => o,
@@ -341,6 +368,14 @@ pub fn write_pqc_ruleset(run_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(run_dir).with_context(|| format!("create {}", run_dir.display()))?;
     std::fs::write(&path, PQC_RULESET_BYTES)
         .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// Materialise the ignore list beside the rulesets.
+pub fn write_ignore_file(run_dir: &Path) -> Result<PathBuf> {
+    let path = run_dir.join("semgrep-ignore");
+    std::fs::create_dir_all(run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+    std::fs::write(&path, IGNORE_BYTES).with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }
 
@@ -673,7 +708,8 @@ mod tests {
         // cleanly without panicking when the binary is missing.
         let tmp = tempdir().unwrap();
         let rs = write_bundled_ruleset(tmp.path()).unwrap();
-        let outcome = dispatch_semgrep(tmp.path(), &[rs]);
+        let ignore = write_ignore_file(tmp.path()).unwrap();
+        let outcome = dispatch_semgrep(tmp.path(), &[rs], &ignore);
         match outcome {
             DispatchOutcome::Unavailable { .. } | DispatchOutcome::Dispatched { .. } => {}
         }

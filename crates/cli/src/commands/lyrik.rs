@@ -2274,7 +2274,9 @@ async fn dispatch_via_agent_runtime(
                     .context("materialise bundled pqc semgrep ruleset")?,
             );
         }
-        match lyrik_semgrep::dispatch_semgrep(target, &rulesets) {
+        let ignore = lyrik_semgrep::write_ignore_file(&run_dir)
+            .context("materialise semgrep ignore list")?;
+        match lyrik_semgrep::dispatch_semgrep(target, &rulesets, &ignore) {
             DispatchOutcome::Dispatched {
                 version,
                 ruleset_sha,

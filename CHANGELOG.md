@@ -35,6 +35,10 @@ tagged.
   `allowed_by`, and approval, denial, skill-refusal and hook rows carry the
   call's id ([audit-cli.md](docs/audit-cli.md#what-let-a-call-run)). The fields
   are optional; existing chains verify unchanged.
+- Lyrik's Semgrep prescreen reads the same files wherever `wirken` is started.
+  It uses its own ignore list, stated in [lyrik.md](docs/lyrik.md), which scans
+  `vendor/` and leaves out `.lyrik/`. A `.semgrepignore` in the target is not
+  read.
 
 ## [3.6.9] - 2026-12-25
 

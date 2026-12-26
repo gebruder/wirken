@@ -1,0 +1,18 @@
+# The paths Lyrik's Semgrep prescreen leaves out, relative to the target.
+# Semgrep's own default list without vendor/, and Lyrik's run state.
+node_modules/
+build/
+dist/
+.env/
+.venv/
+.tox/
+*.min.js
+.npm/
+.yarn/
+test/
+tests/
+testsuite/
+*_test.go
+.semgrep
+.semgrep_logs/
+.lyrik/

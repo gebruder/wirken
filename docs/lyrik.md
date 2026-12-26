@@ -117,7 +117,14 @@ scorers into a consensus, and does not send findings to any delivery channel.
   `scanner_unavailable` in `findings.json` with `tool`, `reason`
   (`binary_not_found`, `version_mismatch`, `invocation_failed` or
   `parse_failed`) and `why`, which carries the failure's last line with any
-  path replaced by `<path>`.
+  path replaced by `<path>`. The scan runs in the target with Lyrik's own
+  ignore list (`crates/cli/src/commands/lyrik_semgrepignore`), so where
+  `wirken` is started does not change what it reads. `vendor/` is scanned.
+  The list, at any depth below the target: `node_modules/`, `build/`,
+  `dist/`, `.env/`, `.venv/`, `.tox/`, `*.min.js`, `.npm/`, `.yarn/`,
+  `test/`, `tests/`, `testsuite/`, `*_test.go`, `.semgrep`,
+  `.semgrep_logs/` and `.lyrik/`. A `.semgrepignore` in the target is not
+  read. In a git repository, files git ignores are not scanned.
 - **Tool-call preflight.** Before any target-touching work the runner probes
   the configured model through the same dispatch path, with one tool defined
   and a prompt asking the model to call it. Pass emits
