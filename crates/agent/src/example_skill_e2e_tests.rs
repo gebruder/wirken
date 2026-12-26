@@ -198,7 +198,7 @@ impl CredentialResolver for BearerResolver {
 }
 
 fn egress(hosts: &[&str]) -> EgressClient {
-    let c = EgressClient::new();
+    let c = EgressClient::new().unwrap();
     c.set_enforcement(EgressEnforcement::Allowlist(
         hosts.iter().map(|h| h.to_string()).collect(),
     ));

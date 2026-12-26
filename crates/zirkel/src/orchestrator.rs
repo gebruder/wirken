@@ -252,6 +252,8 @@ pub enum OrchestratorError {
     Store(#[from] SkillStoreError),
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    HttpClient(String),
 }
 
 /// On-disk shape of `sources.toml`.
@@ -414,7 +416,8 @@ pub async fn run(config: OrchestratorConfig) -> Result<RunSummary, OrchestratorE
         };
         rate_limit.per_host_overrides.entry(host).or_insert(cap);
     }
-    let http = EgressClient::with_rate_limit(rate_limit);
+    let http = EgressClient::with_rate_limit(rate_limit)
+        .map_err(|e| OrchestratorError::HttpClient(e.to_string()))?;
     http.set_enforcement(EgressEnforcement::from_profile(
         &wirken_agent::skill_perms::EffectiveProfile::Resolved(profile.clone()),
     ));

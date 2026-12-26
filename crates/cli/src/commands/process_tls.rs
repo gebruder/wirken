@@ -244,7 +244,8 @@ mod tests {
             .expect("the source has an endpoint")
             .to_string();
 
-        let http = EgressClient::with_rate_limit(RateLimitConfig::unrestricted_for_tests());
+        let http =
+            EgressClient::with_rate_limit(RateLimitConfig::unrestricted_for_tests()).unwrap();
         let source = SourceConfig {
             name: "federal-register".into(),
             endpoint: endpoint.clone(),

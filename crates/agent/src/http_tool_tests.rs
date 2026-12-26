@@ -59,7 +59,7 @@ fn resolver() -> Arc<dyn CredentialResolver> {
 
 /// EgressClient allowlisting exactly the given hosts.
 fn egress(hosts: &[&str]) -> EgressClient {
-    let c = EgressClient::new();
+    let c = EgressClient::new().unwrap();
     let set: BTreeSet<String> = hosts.iter().map(|h| h.to_string()).collect();
     c.set_enforcement(EgressEnforcement::Allowlist(set));
     c

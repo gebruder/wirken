@@ -2662,6 +2662,64 @@ mod wake {
         )
     }
 
+    /// With no file descriptor left a wake returns an error, and the
+    /// process goes on serving: agents already awake are still found, and
+    /// a new wake succeeds once descriptors are free. Runs in a child
+    /// process, since the limit is the whole process's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wake_without_file_descriptors_is_an_error() {
+        const CHILD: &str = "WIRKEN_TEST_NO_DESCRIPTORS";
+        const NAME: &str = "tests::wake::a_wake_without_file_descriptors_is_an_error";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let (factory, _tmp) = make_factory("a", make_log());
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+        // SAFETY: both calls take a pointer to a local `rlimit`.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = open + 20;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let mut held = Vec::new();
+        let failed = loop {
+            assert!(held.len() < 100, "the limit was never reached");
+            match factory.wake("a", &format!("a/cli/{}", held.len())) {
+                Ok(agent) => held.push(agent),
+                Err(e) => break e,
+            }
+        };
+        assert!(!held.is_empty());
+        assert!(
+            matches!(failed, crate::AgentError::Http(_)),
+            "the client build is what fails first: {failed}"
+        );
+        assert!(
+            failed.to_string().contains("Too many open files"),
+            "{failed}"
+        );
+
+        let again = factory.wake("a", "a/cli/0").unwrap();
+        assert!(Arc::ptr_eq(&again, &held[0]));
+        drop((factory, held, again));
+        let (factory, _tmp) = make_factory("a", make_log());
+        assert!(factory.wake("a", "a/cli/later").is_ok());
+    }
+
     /// Every agent the factory wakes checks content against the leak
     /// matcher the process attached, set before its skills load.
     #[tokio::test]

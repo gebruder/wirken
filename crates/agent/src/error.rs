@@ -73,6 +73,11 @@ pub enum AgentError {
     #[error("tool error: {0}")]
     Tool(String),
 
+    /// The agent for a session could not be woken. Fails the request
+    /// that asked for it.
+    #[error("agent could not be woken: {0}")]
+    Wake(String),
+
     /// The operator stopped this agent with `wirken agents stop`.
     #[error("agent '{agent_id}' is stopped")]
     AgentStopped { agent_id: String },

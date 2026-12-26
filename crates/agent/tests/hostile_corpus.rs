@@ -703,7 +703,7 @@ fn replay_gate(block: PermissionsBlock, args: &Value, resolves_to: Option<&Value
         );
         return GateExpect::Refused(refusal.axis.to_string());
     }
-    let client = EgressClient::new();
+    let client = EgressClient::new().unwrap();
     client.set_enforcement(EgressEnforcement::from_profile(&effective));
     let url = args["url"].as_str().unwrap_or_default();
     if !client.request_would_pass(url) {

@@ -69,6 +69,7 @@ use std::sync::{Arc, RwLock};
 use reqwest::RequestBuilder;
 use thiserror::Error;
 
+use crate::error::AgentError;
 use crate::rate_limit::{RateLimitConfig, RateLimitDenied, RateLimitedClient};
 use crate::skill_perms::{AllowSet, EffectiveProfile, EgressMode};
 
@@ -125,6 +126,24 @@ fn request_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
+}
+
+/// A failed client build, with its cause: `reqwest` prints only
+/// "builder error" and leaves the reason in the source. A process out
+/// of file descriptors gets a source that names only the certificates
+/// it could not read, so whether a file opens at all is said too.
+fn client_error(e: reqwest::Error) -> AgentError {
+    let mut message = format!("HTTP client: {e}");
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    #[cfg(unix)]
+    if let Err(open) = std::fs::File::open("/dev/null") {
+        message.push_str(&format!("; no file can be opened: {open}"));
+    }
+    AgentError::Http(message)
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -270,24 +289,29 @@ impl EgressClient {
     /// Construct with an unrestricted rate limit (no daily cap, no
     /// jitter). Used by the agent's tool registry where chat-time
     /// LLM-driven HTTP calls have no daily-budget concept.
-    pub fn new() -> Self {
+    ///
+    /// Fails as [`Self::with_rate_limit`] does.
+    pub fn new() -> Result<Self, AgentError> {
         Self::with_rate_limit(RateLimitConfig::unrestricted_for_tests())
     }
 
     /// Construct with a caller-supplied rate-limit config. Used by the
     /// daily-fetch orchestrator (Zirkel's `wirken zirkel run`) so each
     /// source's per-day cap is honored at the transport layer.
-    pub fn with_rate_limit(config: RateLimitConfig) -> Self {
-        let request_client = request_client_builder()
-            .build()
-            .expect("build no-redirect reqwest client");
-        Self {
+    ///
+    /// Building a client reads the system's CA certificates, so this
+    /// fails when they cannot be read, as when the process has no file
+    /// descriptor left.
+    pub fn with_rate_limit(config: RateLimitConfig) -> Result<Self, AgentError> {
+        let request_client = request_client_builder().build().map_err(client_error)?;
+        let client = reqwest::Client::builder().build().map_err(client_error)?;
+        Ok(Self {
             resolver: Arc::new(RwLock::new(Arc::new(SystemResolver))),
-            inner: RateLimitedClient::new(reqwest::Client::new(), config),
+            inner: RateLimitedClient::new(client, config),
             enforcement: Arc::new(RwLock::new(EgressEnforcement::Unrestricted)),
             overlay_deny: Arc::new(RwLock::new(None)),
             request_client,
-        }
+        })
     }
 
     /// Replace the resolver [`Self::request`] asks. Tests use this to
@@ -538,12 +562,6 @@ impl EgressClient {
     }
 }
 
-impl Default for EgressClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Egress refused by [`EgressClient::check_egress`]. `reason`
 /// distinguishes the base profile path from the phase-overlay path
 /// so the runtime audit emit can stamp the correct
@@ -672,7 +690,7 @@ mod tests {
     /// and not 443. The built-in tools' check is by host, as before.
     #[test]
     fn http_request_reaches_a_listed_host_on_its_listed_port_only() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "api.example.com".to_string(),
             "admin.example.com:8443".to_string(),
@@ -695,7 +713,7 @@ mod tests {
     /// A phase deny names a host and refuses it on every port.
     #[test]
     fn a_phase_deny_refuses_a_host_on_every_port() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "admin.example.com:8443".to_string(),
         ])));
@@ -711,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_get_denies_when_host_not_allowed() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -724,7 +742,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_get_allows_when_host_is_in_allowlist() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -733,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_default_state_is_unrestricted() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         assert!(c.get("https://anywhere.example.com/foo").await.is_ok());
     }
 
@@ -742,7 +760,7 @@ mod tests {
     /// host the operator has approved, so the request is refused.
     #[tokio::test]
     async fn request_denies_when_no_allowlist_is_declared() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         let err = c
             .request(reqwest::Method::GET, "https://mirror.example.net/simple/")
             .await
@@ -765,7 +783,7 @@ mod tests {
 
     #[tokio::test]
     async fn unparseable_url_is_denied() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "ok.example.com".to_string(),
         ])));
@@ -789,7 +807,8 @@ mod tests {
             jitter_min: std::time::Duration::ZERO,
             jitter_max: std::time::Duration::ZERO,
             ..Default::default()
-        });
+        })
+        .unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -832,7 +851,7 @@ mod tests {
             answers: answers.iter().map(|a| a.parse().unwrap()).collect(),
             asked: Default::default(),
         });
-        let c = EgressClient::new().with_resolver(fixed.clone());
+        let c = EgressClient::new().unwrap().with_resolver(fixed.clone());
         c.set_enforcement(EgressEnforcement::AllowAll);
         (c, fixed)
     }
@@ -927,6 +946,7 @@ mod tests {
             jitter_max: std::time::Duration::ZERO,
             ..Default::default()
         })
+        .unwrap()
         .with_resolver(fixed.clone());
         c.set_enforcement(EgressEnforcement::AllowAll);
         for _ in 0..3 {
@@ -1000,7 +1020,7 @@ mod tests {
         // Base is Unrestricted; overlay denies one host. The host
         // should refuse with reason=Phase even though the base
         // would have allowed.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_phase_overlay_deny(overlay_denying("scoring", "api.openai.com"));
 
         let err = c.get("https://api.openai.com/v1/x").await.unwrap_err();
@@ -1020,7 +1040,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_poisoned_overlay_lock_denies() {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         let overlay = c.overlay_deny.clone();
         let _ = std::thread::spawn(move || {
             let _guard = overlay.write().unwrap();
@@ -1037,7 +1057,7 @@ mod tests {
         // anything not on its allowlist. A call to a different
         // refused host (`other.example.com`) should surface a
         // `Profile` reason because the overlay did not match.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -1058,7 +1078,7 @@ mod tests {
         // Overlay-denied entries narrow only. A host not on the
         // base allowlist still gets denied (Profile reason); the
         // presence of an overlay does not implicitly admit hosts.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -1076,7 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn overlay_allows_when_neither_layer_denies() {
         // Base allows the host AND overlay does not list it: ok.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "allowed.example.com".to_string(),
         ])));
@@ -1090,7 +1110,7 @@ mod tests {
         // Overlay denies a host; clearing the overlay restores the
         // base-alone behaviour. Mirrors the phase-end auto-clear
         // and the wirken_exit_phase intercept's side effect.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_phase_overlay_deny(overlay_denying("scoring", "api.openai.com"));
         assert!(c.get("https://api.openai.com/v1/x").await.is_err());
 

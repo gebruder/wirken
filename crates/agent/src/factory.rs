@@ -53,6 +53,11 @@ use crate::mcp::McpProxyClient;
 use crate::runtime::{Agent, SUBAGENT_SESSION_MARKER, ToolGate};
 use crate::skill::Skill;
 
+/// A lock a panic poisoned, found while waking an agent.
+fn poisoned<T>(_: std::sync::PoisonError<T>) -> AgentError {
+    AgentError::Wake("a lock was poisoned by an earlier panic; restart the gateway".into())
+}
+
 /// Default LRU capacity. 64 hot sessions per process — covers
 /// chatty Slack DM bots and most expected workloads. Override with
 /// `WIRKEN_AGENT_CACHE_SIZE`.
@@ -632,41 +637,51 @@ impl AgentFactory {
     fn approval_gate_for(
         &self,
         session_id: &str,
-    ) -> Option<Arc<dyn crate::approval_gate::ApprovalGate>> {
+    ) -> Result<Option<Arc<dyn crate::approval_gate::ApprovalGate>>, AgentError> {
         match channel_from_session_id(session_id) {
             Some("telegram") => {
-                if let Some(g) = self.telegram_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self
+                    .telegram_approval_gate
+                    .read()
+                    .map_err(poisoned)?
+                    .clone()
+                {
+                    return Ok(Some(g));
                 }
             }
             Some("signal") => {
-                if let Some(g) = self.signal_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self.signal_approval_gate.read().map_err(poisoned)?.clone() {
+                    return Ok(Some(g));
                 }
             }
             Some("discord") => {
-                if let Some(g) = self.discord_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self.discord_approval_gate.read().map_err(poisoned)?.clone() {
+                    return Ok(Some(g));
                 }
             }
             Some("slack") => {
-                if let Some(g) = self.slack_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self.slack_approval_gate.read().map_err(poisoned)?.clone() {
+                    return Ok(Some(g));
                 }
             }
             Some("webchat") => {
-                if let Some(g) = self.sse_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self.sse_approval_gate.read().map_err(poisoned)?.clone() {
+                    return Ok(Some(g));
                 }
             }
             Some("terminal") => {
-                if let Some(g) = self.terminal_approval_gate.read().unwrap().clone() {
-                    return Some(g);
+                if let Some(g) = self
+                    .terminal_approval_gate
+                    .read()
+                    .map_err(poisoned)?
+                    .clone()
+                {
+                    return Ok(Some(g));
                 }
             }
             _ => {}
         }
-        self.approval_gate.read().unwrap().clone()
+        Ok(self.approval_gate.read().map_err(poisoned)?.clone())
     }
 
     /// Install the veto-hook dispatcher. Called by the CLI after the
@@ -710,8 +725,10 @@ impl AgentFactory {
         *self.veto_dispatcher.write().unwrap() = dispatcher;
     }
 
-    fn current_veto_dispatcher(&self) -> Arc<dyn wirken_gateway::hook_dispatcher::VetoDispatcher> {
-        self.veto_dispatcher.read().unwrap().clone()
+    fn current_veto_dispatcher(
+        &self,
+    ) -> Result<Arc<dyn wirken_gateway::hook_dispatcher::VetoDispatcher>, AgentError> {
+        Ok(self.veto_dispatcher.read().map_err(poisoned)?.clone())
     }
 
     /// Install the post-execution egress-hook dispatcher. Same
@@ -725,8 +742,8 @@ impl AgentFactory {
 
     fn current_egress_dispatcher(
         &self,
-    ) -> Arc<dyn wirken_gateway::egress_dispatcher::EgressHookDispatcher> {
-        self.egress_dispatcher.read().unwrap().clone()
+    ) -> Result<Arc<dyn wirken_gateway::egress_dispatcher::EgressHookDispatcher>, AgentError> {
+        Ok(self.egress_dispatcher.read().map_err(poisoned)?.clone())
     }
 
     /// Install the host-side credential resolver used by `http_request`.
@@ -979,7 +996,12 @@ impl AgentFactory {
         self.refuse_if_stopped(agent_id)?;
         // Cache lookup (cached mode only).
         if self.cache_mode == CacheMode::Cached
-            && let Some(cached) = self.cache.lock().unwrap().get(session_id).cloned()
+            && let Some(cached) = self
+                .cache
+                .lock()
+                .map_err(poisoned)?
+                .get(session_id)
+                .cloned()
         {
             return Ok(cached);
         }
@@ -991,7 +1013,7 @@ impl AgentFactory {
         // another thread inserted between our lookup and now, return
         // theirs and discard ours.
         if self.cache_mode == CacheMode::Cached {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().map_err(poisoned)?;
             if let Some(existing) = cache.get(session_id).cloned() {
                 return Ok(existing);
             }
@@ -1026,7 +1048,11 @@ impl AgentFactory {
     ) -> Result<Arc<AsyncMutex<Agent>>, AgentError> {
         self.refuse_if_stopped(agent_id)?;
         if self.cache_mode == CacheMode::Cached
-            && self.cache.lock().unwrap().contains(child_session_id)
+            && self
+                .cache
+                .lock()
+                .map_err(poisoned)?
+                .contains(child_session_id)
         {
             return Err(already_woken(child_session_id));
         }
@@ -1058,7 +1084,7 @@ impl AgentFactory {
         // binding is not handed back. It is another agent on the same
         // lane, one this call did not bind, so the call refuses.
         if self.cache_mode == CacheMode::Cached {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().map_err(poisoned)?;
             if cache.contains(child_session_id) {
                 return Err(already_woken(child_session_id));
             }
@@ -1125,19 +1151,24 @@ impl AgentFactory {
         {
             agent.set_plan_token_source(source.clone());
         }
-        if let Some(limit) = self.max_spawns_per_round.read().unwrap().get(agent_id) {
+        if let Some(limit) = self
+            .max_spawns_per_round
+            .read()
+            .map_err(poisoned)?
+            .get(agent_id)
+        {
             agent.set_max_spawns_per_round(*limit);
         }
-        if let Some((per_minute, burst)) = self.http_rates.read().unwrap().get(agent_id) {
+        if let Some((per_minute, burst)) = self.http_rates.read().map_err(poisoned)?.get(agent_id) {
             agent.set_http_rate(*per_minute, *burst);
         }
-        if let Some(grants) = self.exec_grants.read().unwrap().get(agent_id) {
+        if let Some(grants) = self.exec_grants.read().map_err(poisoned)?.get(agent_id) {
             agent.set_exec_grants(grants.clone());
         }
         if self
             .exempt_exec_mcp_output
             .read()
-            .unwrap()
+            .map_err(poisoned)?
             .contains(agent_id)
         {
             agent.set_exempt_exec_mcp_output(true);
@@ -1148,13 +1179,13 @@ impl AgentFactory {
         if let Some(source) = self
             .provider_keys
             .read()
-            .unwrap()
+            .map_err(poisoned)?
             .get(&(agent_id.to_string(), key_channel))
         {
             agent.set_api_key_source(source.clone());
         }
         // Before the skills: a skill is checked against it as it loads.
-        agent.set_leak_matcher(self.leak_matcher.read().unwrap().clone());
+        agent.set_leak_matcher(self.leak_matcher.read().map_err(poisoned)?.clone());
         // Inject the per-agent shared resources.
         agent.attach_skills(cfg.skills.clone())?;
         if let ToolGate::Store(perms) = &self.permissions {
@@ -1169,6 +1200,9 @@ impl AgentFactory {
             // recovery posture).
             if let Err(err) = replay_session_scoped_approvals(perms, &self.session_log, session_id)
             {
+                if matches!(err, AgentError::Wake(_)) {
+                    return Err(err);
+                }
                 tracing::warn!(
                     session_id,
                     error = %err,
@@ -1212,15 +1246,15 @@ impl AgentFactory {
         if let Some(org) = &self.org_permissions {
             agent.set_org_permissions(org.clone());
         }
-        agent.set_veto_dispatcher(self.current_veto_dispatcher());
-        agent.set_egress_dispatcher(self.current_egress_dispatcher());
-        if let Some(resolver) = self.credential_resolver.read().unwrap().clone() {
+        agent.set_veto_dispatcher(self.current_veto_dispatcher()?);
+        agent.set_egress_dispatcher(self.current_egress_dispatcher()?);
+        if let Some(resolver) = self.credential_resolver.read().map_err(poisoned)?.clone() {
             agent.set_credential_resolver(resolver);
         }
-        if let Some(history) = self.workspace_history.read().unwrap().clone() {
+        if let Some(history) = self.workspace_history.read().map_err(poisoned)?.clone() {
             agent.set_workspace_history(history);
         }
-        if let Some(bw) = self.budget_wiring.read().unwrap().as_ref() {
+        if let Some(bw) = self.budget_wiring.read().map_err(poisoned)?.as_ref() {
             // Per-agent override (keyed by the base agent id) beats the
             // global default; an explicit per-agent off opts out.
             //
@@ -1239,7 +1273,7 @@ impl AgentFactory {
                 "the budget.json default budget".to_string()
             });
         }
-        if let Some(gate) = self.approval_gate_for(session_id) {
+        if let Some(gate) = self.approval_gate_for(session_id)? {
             agent.set_approval_gate(gate);
         }
         if let Some(mcp) = &cfg.mcp_client {
@@ -1304,12 +1338,12 @@ fn replay_session_scoped_approvals(
     perms: &Arc<StdMutex<PermissionStore>>,
     log: &Arc<dyn SessionLog>,
     session_id: &str,
-) -> Result<(), wirken_audit::AuditError> {
+) -> Result<(), AgentError> {
     let handle = log.handle_for(SessionId::new(session_id.to_string()));
-    let events = log.get_since(&handle, 0)?;
-    let store = perms
-        .lock()
-        .expect("factory: permission store poisoned during replay");
+    let events = log
+        .get_since(&handle, 0)
+        .map_err(|e| AgentError::SessionLog(e.to_string()))?;
+    let store = perms.lock().map_err(poisoned)?;
     for stored in events {
         match stored.event {
             SessionEvent::PermissionApproved {
@@ -1581,6 +1615,49 @@ mod replay_tests {
             root_session_id("default/terminal/c1#sub-0#sub-3"),
             "default/terminal/c1"
         );
+    }
+
+    /// A lock a panic poisoned fails the wake with an error.
+    #[test]
+    fn a_poisoned_lock_fails_the_wake_with_an_error() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let config = AgentStaticConfig {
+            agent_id: "a".into(),
+            workspace: workspace.path().to_path_buf(),
+            llm_config: LlmConfig::ollama("test"),
+            channel_overrides: HashMap::new(),
+            api_key: None,
+            api_key_credential: None,
+            skills: Vec::new(),
+            mcp_client: None,
+            identity: None,
+            allowed_subagents: Default::default(),
+            sandbox: Default::default(),
+            extra_interceptors: Vec::new(),
+            zirkel_db_path: None,
+            plan_token_source: None,
+            channel_egress: Default::default(),
+        };
+        let factory = AgentFactory::new(
+            HashMap::from([("a".to_string(), config)]),
+            make_log(),
+            make_store(),
+        );
+        assert!(factory.wake("a", "a/cli/before").is_ok());
+
+        let held = factory.clone();
+        std::thread::spawn(move || {
+            let _guard = held.http_rates.write().unwrap();
+            panic!("poison the lock");
+        })
+        .join()
+        .unwrap_err();
+
+        let failed = factory.wake("a", "a/cli/after").err().unwrap();
+        assert!(matches!(failed, AgentError::Wake(_)), "{failed}");
+        assert!(failed.to_string().contains("poisoned"), "{failed}");
+        // The agent already awake is still served.
+        assert!(factory.wake("a", "a/cli/before").is_ok());
     }
 
     fn make_log() -> Arc<dyn SessionLog> {

@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn allowlist_localhost() -> EgressClient {
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "127.0.0.1".to_string()
         ])));
@@ -249,7 +249,7 @@ mod tests {
     async fn egress_denial_for_non_allowlisted_host() {
         // Allowlist explicitly excludes 127.0.0.1 — the embed call
         // must fail at egress, not at the network.
-        let c = EgressClient::new();
+        let c = EgressClient::new().unwrap();
         c.set_enforcement(EgressEnforcement::Allowlist(BTreeSet::from([
             "other.example.com".to_string(),
         ])));

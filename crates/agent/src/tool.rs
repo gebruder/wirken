@@ -486,7 +486,7 @@ impl ToolRegistry {
             workspace,
             workspace_dir,
             tools,
-            http: crate::egress::EgressClient::new(),
+            http: crate::egress::EgressClient::new()?,
             config,
             sandbox: tokio::sync::OnceCell::new(),
             sandbox_config,
