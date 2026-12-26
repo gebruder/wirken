@@ -3256,6 +3256,25 @@ mod chain_head_signing {
         assert_eq!(count(&log), rows);
     }
 
+    /// A failed query for the last row is an error, not an empty session.
+    #[test]
+    fn a_failed_last_index_query_is_an_error() {
+        let log = SqliteSessionLog::open_in_memory().unwrap();
+        let h = log.handle_for(SessionId::new("s"));
+        log.append(&h, TrustLevel::User, user_msg("row")).unwrap();
+        let run = |sql: &str| {
+            let conn = log.raw_conn_for_test().lock().unwrap();
+            conn.execute_batch(sql).unwrap();
+        };
+        run("ALTER TABLE session_events RENAME TO gone");
+        assert!(matches!(
+            log.last_index(&h),
+            Err(crate::AuditError::Database(_))
+        ));
+        run("ALTER TABLE gone RENAME TO session_events");
+        assert_eq!(log.last_index(&h).unwrap(), Some(0));
+    }
+
     /// With the checkpoint state's lock poisoned an append is an error
     /// before its row is written, on a signed log.
     #[test]

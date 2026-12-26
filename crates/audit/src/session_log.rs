@@ -5652,14 +5652,11 @@ impl SessionLog for SqliteSessionLog {
 
     fn last_index(&self, handle: &SessionHandle<OwnSession>) -> Result<Option<u64>, AuditError> {
         let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
-        let result: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(seq) FROM session_events WHERE session_id = ?1",
-                params![handle.id.as_str()],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
+        let result: Option<i64> = conn.query_row(
+            "SELECT MAX(seq) FROM session_events WHERE session_id = ?1",
+            params![handle.id.as_str()],
+            |row| row.get(0),
+        )?;
         Ok(result.map(|n| n as u64))
     }
 

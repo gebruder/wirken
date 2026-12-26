@@ -307,3 +307,110 @@ fn a_failed_read_of_the_sessions_approvals_fails_the_wake() {
         assert!(matches!(check(), PermissionCheck::NeedsApproval { .. }));
     }
 }
+
+/// A log on disk whose table is gone while [`SessionLog::last_index`]
+/// reads it, as an I/O error on that one query would have it.
+struct LastIndexFails {
+    inner: SqliteSessionLog,
+    side: StdMutex<rusqlite::Connection>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl SessionLog for LastIndexFails {
+    fn handle_for(&self, id: SessionId) -> SessionHandle<OwnSession> {
+        self.inner.handle_for(id)
+    }
+    fn append(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+        trust: TrustLevel,
+        event: SessionEvent,
+    ) -> Result<u64, AuditError> {
+        self.inner.append(handle, trust, event)
+    }
+    fn get_range(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<StoredSessionEvent>, AuditError> {
+        self.inner.get_range(handle, range)
+    }
+    fn get_since(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+        start: u64,
+    ) -> Result<Vec<StoredSessionEvent>, AuditError> {
+        self.inner.get_since(handle, start)
+    }
+    fn last_index(&self, handle: &SessionHandle<OwnSession>) -> Result<Option<u64>, AuditError> {
+        if !self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.inner.last_index(handle);
+        }
+        let side = self.side.lock().unwrap();
+        side.execute_batch("ALTER TABLE session_events RENAME TO gone")
+            .unwrap();
+        let last = self.inner.last_index(handle);
+        side.execute_batch("ALTER TABLE gone RENAME TO session_events")
+            .unwrap();
+        last
+    }
+    fn rewind(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+        n_before: u64,
+        reason: &str,
+    ) -> Result<u64, AuditError> {
+        self.inner.rewind(handle, n_before, reason)
+    }
+    fn verify(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<SessionVerifyResult, AuditError> {
+        self.inner.verify(handle)
+    }
+}
+
+fn spawn_binding() -> SubagentBinding {
+    SubagentBinding {
+        depth: 1,
+        max_permission_tier: PermissionTier::Tier2,
+        tools_granted: ["list_files".to_string(), "read_file".to_string()].into(),
+        parent_session_id: PARENT.into(),
+    }
+}
+
+/// A lane that already carries a ceiling is not taken for an empty one,
+/// and bound over, because the query for its rows failed.
+#[tokio::test]
+async fn a_failed_check_for_an_empty_lane_fails_the_spawn() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("audit.db");
+    let log = Arc::new(LastIndexFails {
+        inner: SqliteSessionLog::open(&path).unwrap(),
+        side: StdMutex::new(rusqlite::Connection::open(&path).unwrap()),
+        fail: true.into(),
+    });
+    append(&*log, CHILD, bound("tier1", &["read_file"]));
+    let (factory, _tmp) = factory(log.clone());
+
+    let said = refused(factory.wake_subagent("child", CHILD, spawn_binding()).await);
+    assert!(said.contains("no such table"), "{said}");
+    let agent = factory.wake("child", CHILD).unwrap();
+    assert_eq!(
+        limits(&agent),
+        (1, Some(PermissionTier::Tier1), vec!["read_file".into()])
+    );
+
+    let fresh = format!("{PARENT}#sub-1");
+    refused(
+        factory
+            .wake_subagent("child", &fresh, spawn_binding())
+            .await,
+    );
+    log.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    let agent = factory
+        .wake_subagent("child", &fresh, spawn_binding())
+        .await
+        .unwrap();
+    assert_eq!(limits(&agent).1, Some(PermissionTier::Tier2));
+}
