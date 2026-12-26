@@ -4,11 +4,10 @@ Matt Suiche's [Model Internals](https://book.weightle.ss) ends two chapters with
 
 ## Set up
 
-Docker running, `python3` and a Rust toolchain installed. Nothing here touches your own `~/.wirken`.
+Wirken installed and brought up to the latest release with `wirken update`, Docker running, `python3` installed. Nothing here touches your own `~/.wirken`.
 
 ```
 git clone https://github.com/gebruder/wirken && cd wirken
-cargo build --release -p wirken-cli
 docker pull python:3.12-slim
 docker pull debian:bookworm-slim
 ```
@@ -16,7 +15,6 @@ docker pull debian:bookworm-slim
 Open three terminals in that directory. In each:
 
 ```
-export PATH="$PWD/target/release:$PATH"
 export WIRKEN_DATA_DIR="$PWD/scripts/demo/state" WIRKEN_VAULT_PASSPHRASE=demo-passphrase
 ```
 
