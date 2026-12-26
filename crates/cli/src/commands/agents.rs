@@ -567,9 +567,16 @@ pub async fn stop(id: &str, revoke_all: bool) -> Result<()> {
     let newly = store
         .stop_agent(id, &operator)
         .context(format!("Failed to stop agent '{id}'"))?;
+    // An earlier stop that failed part way can have left grants on the
+    // agent's sessions, which a wake after a resume would replay.
+    let mut session_grants_cleared = 0;
     if !newly && !revoke_all {
-        println!("  Agent '{id}' is already stopped.");
-        return Ok(());
+        session_grants_cleared =
+            clear_logged_session_grants(&*super::open_signed_session_log(&cfg)?, id)?;
+        if session_grants_cleared == 0 {
+            println!("  Agent '{id}' is already stopped.");
+            return Ok(());
+        }
     }
     let grants_revoked = if revoke_all {
         store
@@ -579,7 +586,7 @@ pub async fn stop(id: &str, revoke_all: bool) -> Result<()> {
         0
     };
     let log = super::open_signed_session_log(&cfg)?;
-    let session_grants_cleared = clear_logged_session_grants(&log, id)?;
+    session_grants_cleared += clear_logged_session_grants(&log, id)?;
     let handle = log.handle_for(wirken_audit::SessionId::new(
         wirken_audit::OPERATOR_COMMANDS_SESSION.to_string(),
     ));

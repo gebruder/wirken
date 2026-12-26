@@ -232,3 +232,58 @@ async fn a_stop_reaches_the_gateway_with_stdout_closed() {
     // The first line it prints finds stdout closed.
     assert_eq!(status.code(), Some(141), "{status:?}");
 }
+
+/// A stop that could not end the session-scoped grants says so and is
+/// not finished: the next one ends them, and a stop after that has
+/// nothing to do.
+#[test]
+fn a_stop_that_could_not_end_the_grants_is_not_already_done() {
+    use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
+    const LANE: &str = "default/telegram/c1";
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let log = SqliteSessionLog::open(&data.join("audit.db")).unwrap();
+    let store =
+        wirken_gateway::permissions::PermissionStore::open(&data.join("permissions.db")).unwrap();
+    wirken_gateway::permissions::approve_for_session_from_surface(
+        &store,
+        "shell:ls",
+        "default",
+        LANE,
+        "operator",
+        wirken_audit::ApprovalSource::Sse,
+        None,
+        &log,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(data.join("audit.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refused BEFORE INSERT ON session_events
+         WHEN json_extract(NEW.payload, '$.kind') = 'session_scoped_approvals_cleared'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    let ended = || {
+        log.get_since(&log.handle_for(SessionId::new(LANE)), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r.event, SessionEvent::SessionScopedApprovalsCleared { .. }))
+            .count()
+    };
+
+    for _ in 0..2 {
+        let (ok, out) = run(data, &["agents", "stop", "default"]);
+        assert!(!ok, "{out}");
+        assert!(out.contains("refused"), "{out}");
+        assert_eq!(stopped(data), ["default"]);
+    }
+    db.execute_batch("DROP TRIGGER refused").unwrap();
+    let (ok, out) = run(data, &["agents", "stop", "default"]);
+    assert!(ok, "{out}");
+    assert_eq!(ended(), 1, "{out}");
+    assert!(out.contains("Dropped 1 session-scoped grant"), "{out}");
+    let (ok, out) = run(data, &["agents", "stop", "default"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("already stopped"), "{out}");
+    assert_eq!(ended(), 1);
+}
