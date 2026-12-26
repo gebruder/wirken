@@ -4464,7 +4464,7 @@ impl SqliteSessionLog {
         // The rewrite, its head and the row recording that head are one
         // transaction, so no reader sees the rewritten rows under a
         // recorded head that no longer matches them.
-        let heads_fresh = self.heads_lane_fresh(&conn, handle);
+        let heads_fresh = self.heads_lane_fresh(&conn, handle)?;
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
 
@@ -4667,7 +4667,7 @@ impl SqliteSessionLog {
         superseded: Option<(HashHex, HexBytes)>,
         redaction: Option<RedactionRecord>,
     ) -> Result<u64, AuditError> {
-        let heads_fresh = self.heads_lane_fresh(conn, handle);
+        let heads_fresh = self.heads_lane_fresh(conn, handle)?;
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let seq = self.insert_chain_head(&tx, handle, reason, signer, superseded, redaction)?;
@@ -4678,10 +4678,14 @@ impl SqliteSessionLog {
 
     /// Whether the next head on `handle` opens [`GATEWAY_HEADS_SESSION`].
     /// Read before the transaction that writes its first row.
-    fn heads_lane_fresh(&self, conn: &Connection, handle: &SessionHandle<OwnSession>) -> bool {
-        handle.id.as_str() != GATEWAY_HEADS_SESSION
+    fn heads_lane_fresh(
+        &self,
+        conn: &Connection,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<bool, AuditError> {
+        Ok(handle.id.as_str() != GATEWAY_HEADS_SESSION
             && self.signer.is_some()
-            && self.is_session_start(conn, GATEWAY_HEADS_SESSION)
+            && self.is_session_start(conn, GATEWAY_HEADS_SESSION)?)
     }
 
     /// What follows a committed head: the checkpoint state of its lane,
@@ -4695,7 +4699,7 @@ impl SqliteSessionLog {
         head_seq: u64,
         heads_fresh: bool,
     ) -> Result<(), AuditError> {
-        self.update_checkpoint_state(handle.id.as_str(), head_seq, Timestamp::now());
+        self.update_checkpoint_state(handle.id.as_str(), head_seq, Timestamp::now())?;
         if handle.id.as_str() != GATEWAY_HEADS_SESSION {
             let heads = SessionHandle::new(SessionId::new(GATEWAY_HEADS_SESSION.to_string()));
             self.cadence_after_append(conn, &heads, heads_fresh)?;
@@ -4731,7 +4735,7 @@ impl SqliteSessionLog {
             .flatten();
         let last_seq = last_seq.map(|n| n as u64);
 
-        let state = self.read_checkpoint_state(handle.id.as_str());
+        let state = self.read_checkpoint_state(handle.id.as_str())?;
         let range_start = match state.last_head_seq {
             SeqRangeStart::Pending => 0u64,
             SeqRangeStart::AtSeq(s) => s + 1,
@@ -4822,25 +4826,34 @@ impl SqliteSessionLog {
         Ok(head_seq)
     }
 
-    fn read_checkpoint_state(&self, session_id: &str) -> SessionCheckpointState {
+    fn read_checkpoint_state(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionCheckpointState, AuditError> {
         let map = self
             .checkpoint_state
             .lock()
-            .expect("checkpoint state mutex");
-        map.get(session_id)
+            .map_err(|_| AuditError::LockPoisoned)?;
+        Ok(map
+            .get(session_id)
             .copied()
             .unwrap_or(SessionCheckpointState {
                 last_head_ts: Timestamp::now(),
                 appends_since_head: 0,
                 last_head_seq: SeqRangeStart::Pending,
-            })
+            }))
     }
 
-    fn update_checkpoint_state(&self, session_id: &str, head_seq: u64, ts: Timestamp) {
+    fn update_checkpoint_state(
+        &self,
+        session_id: &str,
+        head_seq: u64,
+        ts: Timestamp,
+    ) -> Result<(), AuditError> {
         let mut map = self
             .checkpoint_state
             .lock()
-            .expect("checkpoint state mutex");
+            .map_err(|_| AuditError::LockPoisoned)?;
         map.insert(
             session_id.to_string(),
             SessionCheckpointState {
@@ -4849,13 +4862,14 @@ impl SqliteSessionLog {
                 last_head_seq: SeqRangeStart::AtSeq(head_seq),
             },
         );
+        Ok(())
     }
 
-    fn bump_appends_since_head(&self, session_id: &str) {
+    fn bump_appends_since_head(&self, session_id: &str) -> Result<(), AuditError> {
         let mut map = self
             .checkpoint_state
             .lock()
-            .expect("checkpoint state mutex");
+            .map_err(|_| AuditError::LockPoisoned)?;
         let entry = map
             .entry(session_id.to_string())
             .or_insert(SessionCheckpointState {
@@ -4864,18 +4878,23 @@ impl SqliteSessionLog {
                 last_head_seq: SeqRangeStart::Pending,
             });
         entry.appends_since_head = entry.appends_since_head.saturating_add(1);
+        Ok(())
     }
 
     /// Decide whether the post-append cadence has tripped and
     /// returns a reason if it has. Pure read of state plus a clock
     /// check; the caller mutates state via the emission path.
-    fn checkpoint_due(&self, session_id: &str, now: Timestamp) -> Option<ChainHeadReason> {
-        let state = self.read_checkpoint_state(session_id);
+    fn checkpoint_due(
+        &self,
+        session_id: &str,
+        now: Timestamp,
+    ) -> Result<Option<ChainHeadReason>, AuditError> {
+        let state = self.read_checkpoint_state(session_id)?;
         let elapsed = now.duration_since(state.last_head_ts).as_secs();
         if state.appends_since_head >= CHECKPOINT_APPENDS || elapsed >= CHECKPOINT_WALL_CLOCK_SECS {
-            return Some(ChainHeadReason::Checkpoint);
+            return Ok(Some(ChainHeadReason::Checkpoint));
         }
-        None
+        Ok(None)
     }
 
     /// Detect a fresh session at append time. A session is fresh when
@@ -4883,13 +4902,13 @@ impl SqliteSessionLog {
     /// underlying table has no rows. Both conditions are required:
     /// in-memory absence alone fires on every gateway restart, which
     /// would emit duplicate SessionStart heads.
-    fn is_session_start(&self, conn: &Connection, session_id: &str) -> bool {
+    fn is_session_start(&self, conn: &Connection, session_id: &str) -> Result<bool, AuditError> {
         let map = self
             .checkpoint_state
             .lock()
-            .expect("checkpoint state mutex");
+            .map_err(|_| AuditError::LockPoisoned)?;
         if map.contains_key(session_id) {
-            return false;
+            return Ok(false);
         }
         drop(map);
         let exists: Option<i64> = conn
@@ -4900,7 +4919,7 @@ impl SqliteSessionLog {
             )
             .ok()
             .flatten();
-        exists.is_none()
+        Ok(exists.is_none())
     }
 
     /// Test-only access to the inner connection. Used by tampering
@@ -4909,6 +4928,18 @@ impl SqliteSessionLog {
     #[cfg(test)]
     pub(crate) fn raw_conn_for_test(&self) -> &Mutex<Connection> {
         &self.conn
+    }
+
+    /// Test-only: poison the connection's lock, or the checkpoint
+    /// state's, as a panic while holding it does.
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&self, checkpoint_state: bool) {
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _conn = (!checkpoint_state).then(|| self.conn.lock());
+            let _state = checkpoint_state.then(|| self.checkpoint_state.lock());
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err());
     }
 
     /// Test-only: backdate a session's last_head_ts so the
@@ -5472,11 +5503,11 @@ impl SqliteSessionLog {
         // whichever comes first" cadence.
         let is_chain_head = matches!(event, SessionEvent::ChainHead { .. });
 
-        let conn = self.conn.lock().expect("session log mutex");
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
 
         let session_id = handle.id.as_str().to_string();
         let fresh =
-            !is_chain_head && self.signer.is_some() && self.is_session_start(&conn, &session_id);
+            !is_chain_head && self.signer.is_some() && self.is_session_start(&conn, &session_id)?;
 
         let next_seq = append_inner(&conn, handle, trust, event, ts_override)?;
         if !is_chain_head {
@@ -5496,7 +5527,7 @@ impl SqliteSessionLog {
         fresh: bool,
     ) -> Result<(), AuditError> {
         let session_id = handle.id.as_str();
-        self.bump_appends_since_head(session_id);
+        self.bump_appends_since_head(session_id)?;
 
         if let Some(signer) = self.signer.clone() {
             if fresh {
@@ -5506,7 +5537,7 @@ impl SqliteSessionLog {
                     ChainHeadReason::SessionStart,
                     &signer,
                 )?;
-            } else if let Some(reason) = self.checkpoint_due(session_id, Timestamp::now()) {
+            } else if let Some(reason) = self.checkpoint_due(session_id, Timestamp::now())? {
                 self.append_chain_head_locked(conn, handle, reason, &signer)?;
             }
         }
@@ -5593,7 +5624,7 @@ impl SessionLog for SqliteSessionLog {
         handle: &SessionHandle<OwnSession>,
         start: u64,
     ) -> Result<Vec<StoredSessionEvent>, AuditError> {
-        let conn = self.conn.lock().expect("session log mutex");
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
         let raw = collect_rows(
             &conn,
             "SELECT id, session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash
@@ -5606,7 +5637,7 @@ impl SessionLog for SqliteSessionLog {
     }
 
     fn last_index(&self, handle: &SessionHandle<OwnSession>) -> Result<Option<u64>, AuditError> {
-        let conn = self.conn.lock().expect("session log mutex");
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
         let result: Option<i64> = conn
             .query_row(
                 "SELECT MAX(seq) FROM session_events WHERE session_id = ?1",
@@ -5687,12 +5718,12 @@ impl SessionLog for SqliteSessionLog {
         if cutoff > old_last_seq {
             return Ok(0);
         }
-        let heads_fresh = self.heads_lane_fresh(&tx, handle);
+        let heads_fresh = self.heads_lane_fresh(&tx, handle)?;
         let deleted = tx.execute(
             "DELETE FROM session_events WHERE session_id = ?1 AND seq >= ?2",
             params![session_id, cutoff as i64],
         )? as u64;
-        let fresh = self.signer.is_some() && self.is_session_start(&tx, session_id);
+        let fresh = self.signer.is_some() && self.is_session_start(&tx, session_id)?;
 
         // The marker takes the number after the highest one issued, so
         // no number is handed out twice: a reader that keeps its place
@@ -5715,7 +5746,7 @@ impl SessionLog for SqliteSessionLog {
 
         // A head the DELETE removed cannot anchor the next head's
         // range; start that range after the last row that survived.
-        if let SeqRangeStart::AtSeq(head) = self.read_checkpoint_state(session_id).last_head_seq
+        if let SeqRangeStart::AtSeq(head) = self.read_checkpoint_state(session_id)?.last_head_seq
             && head >= cutoff
         {
             self.reset_checkpoint_before(session_id, cutoff);

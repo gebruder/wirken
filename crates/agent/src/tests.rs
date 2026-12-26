@@ -80,6 +80,80 @@ impl SessionLog for FailingAppendLog {
     }
 }
 
+/// A session log whose lock is poisoned after `left` more reads and
+/// appends: from then on each is refused, as [`SqliteSessionLog`] does.
+pub(crate) struct PoisonedAfter {
+    pub(crate) inner: Arc<dyn SessionLog>,
+    pub(crate) left: std::sync::Mutex<usize>,
+}
+
+impl PoisonedAfter {
+    fn take(&self) -> Result<(), wirken_audit::AuditError> {
+        let mut left = self.left.lock().unwrap();
+        *left = left
+            .checked_sub(1)
+            .ok_or(wirken_audit::AuditError::LockPoisoned)?;
+        Ok(())
+    }
+}
+
+impl SessionLog for PoisonedAfter {
+    fn handle_for(
+        &self,
+        id: wirken_audit::SessionId,
+    ) -> wirken_audit::SessionHandle<wirken_audit::OwnSession> {
+        self.inner.handle_for(id)
+    }
+    fn append(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        trust: wirken_audit::TrustLevel,
+        event: wirken_audit::SessionEvent,
+    ) -> Result<u64, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.append(handle, trust, event)
+    }
+    fn get_range(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<wirken_audit::StoredSessionEvent>, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.get_range(handle, range)
+    }
+    fn get_since(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        start: u64,
+    ) -> Result<Vec<wirken_audit::StoredSessionEvent>, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.get_since(handle, start)
+    }
+    fn last_index(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    ) -> Result<Option<u64>, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.last_index(handle)
+    }
+    fn rewind(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        n_before: u64,
+        reason: &str,
+    ) -> Result<u64, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.rewind(handle, n_before, reason)
+    }
+    fn verify(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.verify(handle)
+    }
+}
+
 /// Tool-path dual write (#227): the effect lands, then the row fails.
 mod tool_effect_unrecorded {
     use super::*;
@@ -2718,6 +2792,54 @@ mod wake {
         drop((factory, held, again));
         let (factory, _tmp) = make_factory("a", make_log());
         assert!(factory.wake("a", "a/cli/later").is_ok());
+    }
+
+    /// Whichever read or append of a wake finds the audit log's lock
+    /// poisoned, the wake is an error. None is logged and passed over: a
+    /// sub-agent whose binding was not read would run without its clamp.
+    #[tokio::test]
+    async fn a_poisoned_audit_lock_fails_the_wake_wherever_it_is_found() {
+        const SESSION: &str = "a/cli/c#sub-0";
+        // Wake a session with an unfinished call, on a log good for
+        // `left` operations. Returns how many were left over.
+        let wake = |left: usize| {
+            let inner = make_log();
+            inner
+                .append(
+                    &inner.handle_for(SessionId::new(SESSION)),
+                    TrustLevel::System,
+                    SessionEvent::AssistantToolCalls {
+                        calls: vec![ToolCallRecord {
+                            id: "c1".into(),
+                            name: "exec".into(),
+                            arguments: "{}".into(),
+                        }],
+                        text: None,
+                        reasoning: None,
+                        agent_id: "a".into(),
+                        adapter_id: None,
+                        sender_id: None,
+                        step: None,
+                    },
+                )
+                .unwrap();
+            let log = Arc::new(crate::tests::PoisonedAfter {
+                inner,
+                left: left.into(),
+            });
+            let (factory, _tmp) = make_factory("a", log.clone());
+            let woken = factory.wake("a", SESSION).map(|_| ());
+            let over = *log.left.lock().unwrap();
+            woken.map(|()| over)
+        };
+        let used = 100 - wake(100).unwrap();
+        assert!(used > 1);
+        for left in 0..used {
+            match wake(left) {
+                Err(e) => assert!(e.to_string().contains("poisoned"), "{left}: {e}"),
+                Ok(_) => panic!("a poisoned lock was passed over after {left} of {used}"),
+            }
+        }
     }
 
     /// Every agent the factory wakes checks content against the leak
@@ -22601,6 +22723,60 @@ mod stop_reasons_and_rounds {
             !output.contains("missing"),
             "not a missing-argument error: {output}"
         );
+    }
+
+    /// Whichever read or append of a turn finds the audit log's lock
+    /// poisoned, a call has run only if the row that names it was written
+    /// first.
+    #[tokio::test]
+    async fn no_call_runs_without_its_row_when_the_audit_lock_is_poisoned() {
+        const ID: &str = "poisoned-turn";
+        let mut refused_before_the_row = 0;
+        for left in 0.. {
+            assert!(left < 60, "the turn never succeeded");
+            let (base_url, server) = stub(vec![
+                (
+                    tool_call("c1", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+                    "tool_calls",
+                ),
+                (
+                    serde_json::json!({"role": "assistant", "content": "Done."}),
+                    "stop",
+                ),
+            ])
+            .await;
+            let tmp = TempDir::new().unwrap();
+            let inner = Arc::new(SqliteSessionLog::open_in_memory().unwrap());
+            let mut agent = crate::runtime::Agent::new(
+                ID.to_string(),
+                tmp.path().to_path_buf(),
+                LlmConfig::from_provider("custom", &base_url, "stub"),
+                Some("unused".into()),
+                None,
+                Arc::new(crate::tests::PoisonedAfter {
+                    inner: inner.clone(),
+                    left: left.into(),
+                }),
+                crate::tests::test_permissions(),
+            )
+            .unwrap();
+            agent.set_approval_gate(Arc::new(ScriptedGate::new(vec![
+                ApprovalOutcome::Approved { actor: None },
+            ])));
+            let turn = agent.process_message("write it", "m-1".into()).await;
+            server.abort();
+            let ran = tmp.path().join("a.txt").exists();
+            let named = events(&inner, ID)
+                .iter()
+                .any(|e| matches!(e, SessionEvent::AssistantToolCalls { .. }));
+            assert!(named || !ran, "{left}: the call ran without its row");
+            if turn.is_ok() {
+                assert!(ran && named);
+                break;
+            }
+            refused_before_the_row += usize::from(!named);
+        }
+        assert!(refused_before_the_row > 0);
     }
 
     #[tokio::test]

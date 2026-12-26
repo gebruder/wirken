@@ -3225,6 +3225,53 @@ mod chain_head_signing {
         assert!(has_checkpoint, "expected at least one Checkpoint head");
     }
 
+    /// With the connection's lock poisoned, what a wake reads and writes
+    /// is an error, and no row is written.
+    #[test]
+    fn a_poisoned_connection_lock_is_an_error_and_writes_no_row() {
+        let (log, h, _signer) = fresh_signed();
+        log.append(&h, TrustLevel::User, user_msg("before"))
+            .unwrap();
+        let count = |log: &SqliteSessionLog| -> i64 {
+            log.raw_conn_for_test()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .query_row("SELECT COUNT(*) FROM session_events", [], |r| r.get(0))
+                .unwrap()
+        };
+        let rows = count(&log);
+        log.poison_for_test(false);
+        assert!(matches!(
+            log.append(&h, TrustLevel::User, user_msg("after")),
+            Err(crate::AuditError::LockPoisoned)
+        ));
+        assert!(matches!(
+            log.get_since(&h, 0),
+            Err(crate::AuditError::LockPoisoned)
+        ));
+        assert!(matches!(
+            log.last_index(&h),
+            Err(crate::AuditError::LockPoisoned)
+        ));
+        assert_eq!(count(&log), rows);
+    }
+
+    /// With the checkpoint state's lock poisoned an append is an error
+    /// before its row is written, on a signed log.
+    #[test]
+    fn a_poisoned_checkpoint_lock_is_an_error_and_writes_no_row() {
+        let (log, h, _signer) = fresh_signed();
+        log.append(&h, TrustLevel::User, user_msg("before"))
+            .unwrap();
+        let rows = log.get_since(&h, 0).unwrap().len();
+        log.poison_for_test(true);
+        assert!(matches!(
+            log.append(&h, TrustLevel::User, user_msg("after")),
+            Err(crate::AuditError::LockPoisoned)
+        ));
+        assert_eq!(log.get_since(&h, 0).unwrap().len(), rows);
+    }
+
     /// Cadence path 2: wall-clock trigger fires before the append
     /// counter reaches 1000. Backdate the session's last_head_ts by
     /// 6 minutes (above the 5-minute threshold), then a single

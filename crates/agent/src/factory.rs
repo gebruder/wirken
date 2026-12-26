@@ -1219,6 +1219,9 @@ impl AgentFactory {
         // with no overlay, matching the deny-by-default posture of
         // the session-scoped approval replay above.
         if let Err(err) = replay_phase_overlay(&mut agent, &self.session_log, session_id) {
+            if matches!(err, wirken_audit::AuditError::LockPoisoned) {
+                return Err(AgentError::Wake(err.to_string()));
+            }
             tracing::warn!(
                 session_id,
                 error = %err,
@@ -1236,6 +1239,9 @@ impl AgentFactory {
             && let Err(err) =
                 replay_subagent_binding(&mut agent, &self.session_log, session_id, self.purpose)
         {
+            if matches!(err, wirken_audit::AuditError::LockPoisoned) {
+                return Err(AgentError::Wake(err.to_string()));
+            }
             tracing::error!(
                 session_id,
                 error = %err,
@@ -1340,9 +1346,10 @@ fn replay_session_scoped_approvals(
     session_id: &str,
 ) -> Result<(), AgentError> {
     let handle = log.handle_for(SessionId::new(session_id.to_string()));
-    let events = log
-        .get_since(&handle, 0)
-        .map_err(|e| AgentError::SessionLog(e.to_string()))?;
+    let events = log.get_since(&handle, 0).map_err(|e| match e {
+        wirken_audit::AuditError::LockPoisoned => AgentError::Wake(e.to_string()),
+        e => AgentError::SessionLog(e.to_string()),
+    })?;
     let store = perms.lock().map_err(poisoned)?;
     for stored in events {
         match stored.event {

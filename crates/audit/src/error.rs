@@ -15,6 +15,11 @@ pub enum AuditError {
     #[error("audit writer channel closed")]
     ChannelClosed,
 
+    /// A panic poisoned a lock of the session log. Nothing is read or
+    /// written through it until the process restarts.
+    #[error("a session log lock was poisoned by an earlier panic; restart the gateway")]
+    LockPoisoned,
+
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
