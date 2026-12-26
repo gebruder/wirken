@@ -448,12 +448,14 @@ impl AgentFactory {
         }
     }
 
-    fn all_provider_hosts(&self) -> Vec<String> {
+    fn all_provider_hosts(&self) -> Result<Vec<String>, AgentError> {
         let mut hosts: std::collections::BTreeSet<String> = self
             .provider_hosts
             .read()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_err(poisoned)?
+            .iter()
+            .cloned()
+            .collect();
         for cfg in self.static_configs.values() {
             if let Some(h) = wirken_gateway::config::host_from_url(&cfg.llm_config.base_url) {
                 hosts.insert(h);
@@ -464,7 +466,7 @@ impl AgentFactory {
                 }
             }
         }
-        hosts.into_iter().collect()
+        Ok(hosts.into_iter().collect())
     }
 
     /// Borrow the session log every waked agent appends to.
@@ -1299,7 +1301,7 @@ impl AgentFactory {
         agent.attach_factory(self.weak());
         agent.attach_subagent_ceilings(cfg.allowed_subagents.clone());
         agent.set_channel_egress(cfg.channel_egress.clone());
-        agent.set_provider_hosts(self.all_provider_hosts());
+        agent.set_provider_hosts(self.all_provider_hosts()?);
         if let Some(store) = self.imported_store.read().ok().and_then(|g| g.clone()) {
             agent.set_imported_store(store);
         }

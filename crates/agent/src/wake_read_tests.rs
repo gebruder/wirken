@@ -414,3 +414,31 @@ async fn a_failed_check_for_an_empty_lane_fails_the_spawn() {
         .unwrap();
     assert_eq!(limits(&agent).1, Some(PermissionTier::Tier2));
 }
+
+/// The hosts `exec` may not reach, whatever its allowlist says.
+#[cfg(unix)]
+#[test]
+fn a_failed_read_of_the_provider_hosts_fails_the_wake() {
+    const SESSION: &str = "child/test/c1";
+    let (factory, _tmp) = factory(memory_log());
+    factory.set_provider_hosts(vec!["models.example".into()]);
+    let held = factory.clone();
+    std::thread::spawn(move || {
+        let _guard = held.provider_hosts.write().unwrap();
+        panic!("poison the lock");
+    })
+    .join()
+    .unwrap_err();
+    let said = refused(factory.wake("child", SESSION));
+    assert!(said.contains("poisoned"), "{said}");
+
+    factory.provider_hosts.clear_poison();
+    let agent = factory.wake("child", SESSION).unwrap();
+    let egress = agent.try_lock().unwrap().sandbox_egress_for_test().unwrap();
+    assert!(
+        egress
+            .policy
+            .provider_hosts
+            .contains(&"models.example".to_string())
+    );
+}
