@@ -138,3 +138,26 @@ fn a_verify_that_cannot_read_the_binding_says_so() {
         "{said}"
     );
 }
+
+/// A chain that could not be read is not an empty one.
+#[test]
+fn a_verify_that_cannot_read_the_chain_does_not_call_it_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    provider(data);
+    append(
+        data,
+        "lyrik-unread",
+        SessionEvent::UserMessage {
+            content: "hello".into(),
+            inbound_id: None,
+            adapter_id: None,
+            sender_id: None,
+        },
+    );
+    make_unreadable(data, "lyrik-unread");
+    let (code, said) = run(data, &["sessions", "verify", "lyrik-unread"]);
+    assert_eq!(code, Some(6), "{said}");
+    assert!(!said.contains("EMPTY"), "{said}");
+    assert!(said.contains("NOT READ"), "{said}");
+}

@@ -482,9 +482,7 @@ pub async fn verify(
                 .context("session log query failed")?
                 .is_some();
             let unverifiable = |reason: &str| -> ! {
-                let chain_status = session_log
-                    .verify_to_recorded_head(&probe_handle)
-                    .unwrap_or(wirken_audit::SessionVerifyResult::Empty);
+                let chain_status = session_log.verify_to_recorded_head(&probe_handle);
                 println!();
                 println!("  wirken sessions verify {session_id}");
                 println!("  ──────────────────────");
@@ -492,18 +490,19 @@ pub async fn verify(
                 println!("  status:              unverifiable");
                 println!("  reason:              {reason}");
                 match &chain_status {
-                    wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
+                    Err(e) => println!("  chain:               NOT READ ({e})"),
+                    Ok(wirken_audit::SessionVerifyResult::Ok { rows_verified }) => {
                         println!("  chain:               OK ({rows_verified} rows)");
                     }
-                    wirken_audit::SessionVerifyResult::Empty => {
+                    Ok(wirken_audit::SessionVerifyResult::Empty) => {
                         println!("  chain:               EMPTY");
                     }
-                    wirken_audit::SessionVerifyResult::Broken {
+                    Ok(wirken_audit::SessionVerifyResult::Broken {
                         seq,
                         expected_hash,
                         actual_hash,
                         ..
-                    } => {
+                    }) => {
                         println!(
                             "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {}",
                             stored_hash(actual_hash)
