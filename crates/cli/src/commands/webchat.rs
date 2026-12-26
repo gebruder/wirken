@@ -1594,23 +1594,41 @@ function grantWords(key) {
 function chatGrants() {
   return recordSummary && Array.isArray(recordSummary.session_grants) ? recordSummary.session_grants : [];
 }
+// What went wrong with the last Turn off, and the chat it was in.
+let grantProblem = null;
+function chatGrantProblem() {
+  if (grantProblem && grantProblem.key === currentKey) return grantProblem.text;
+  return recordSummary && recordSummary.session_grants === null
+    ? 'The grants for this chat could not be read' : null;
+}
 async function turnOffGrant(actionKey, button) {
   if (button) button.disabled = true;
+  const key = currentKey;
+  grantProblem = null;
+  let why = null;
   try {
-    await fetch('/api/grants/revoke', {
+    const resp = await fetch('/api/grants/revoke', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation: currentKey, agent: currentAgent(), action_key: actionKey }),
+      body: JSON.stringify({ conversation: key, agent: currentAgent(), action_key: actionKey }),
     });
-  } catch (e) { /* the bar keeps the grant until the record says otherwise */ }
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      why = body.error || 'the gateway answered ' + resp.status;
+    }
+  } catch (e) { why = 'the gateway did not answer'; }
+  if (why) grantProblem = { key, text: 'Not turned off: ' + why };
   await pollEvents();
+  renderGrantsBar();
   if (button) button.disabled = false;
 }
 // Above the message box: each grant this chat holds, with Turn off.
 function renderGrantsBar() {
   clear(grantsBar);
   const grants = chatGrants();
-  grantsBar.hidden = grants.length === 0 || composer.hidden;
+  const problem = chatGrantProblem();
+  grantsBar.hidden = (grants.length === 0 && !problem) || composer.hidden;
+  if (problem) grantsBar.appendChild(el('div', 'grant-line', problem));
   const sandboxed = !!(status && status.sandbox && status.sandbox.mode && status.sandbox.mode !== 'off');
   for (const g of grants) {
     const line = el('div', 'grant-line');
@@ -5684,7 +5702,9 @@ fn route_stop(
 /// `POST /api/grants/revoke`: turn off one grant for one chat. The body
 /// names the conversation and the action key; the row is written on the
 /// chat's session, then the live store drops the key. A key the chat
-/// does not hold is `none`, with no row.
+/// does not hold is `none`, with no row. Where the chat's rows cannot be
+/// read, nothing is known of what it holds: the answer is an error and
+/// nothing changes.
 fn route_revoke_grant(
     req: &Request<'_>,
     shared: &Shared,
@@ -5707,12 +5727,18 @@ fn route_revoke_grant(
     };
     let session = webchat_session_id(&agent, &conversation);
     let log = shared.factory.session_log();
-    let held = wirken_gateway::permissions::list_active_session_scoped_grants_in_session(
+    let held = match wirken_gateway::permissions::list_active_session_scoped_grants_in_session(
         log.as_ref(),
         &session,
-    )
-    .map(|grants| grants.iter().any(|g| g.action_key == action_key))
-    .unwrap_or(false);
+    ) {
+        Ok(grants) => grants.iter().any(|g| g.action_key == action_key),
+        Err(e) => {
+            tracing::error!("webchat: the grants of {session} could not be read: {e}");
+            return Response::Complete(json_unavailable(
+                r#"{"error":"the grants of this chat could not be read, so nothing was turned off; try again"}"#,
+            ));
+        }
+    };
     let Some(store) = shared.factory.permission_store() else {
         return Response::Complete(json_unavailable(r#"{"error":"no permission store"}"#));
     };
@@ -14644,6 +14670,73 @@ mod tests {
         );
         let page = session_events(&routes.shared.cfg, &session, None);
         assert_eq!(page["session_grants"], serde_json::json!([]));
+    }
+
+    /// A grant the live store does not hold is known from the chat's rows
+    /// alone. Where they cannot be read the answer is that error, not
+    /// that there is nothing to turn off, and a wake that can read them
+    /// again still finds the grant to end.
+    #[tokio::test]
+    async fn a_revoke_that_cannot_read_the_chats_grants_says_so() {
+        let routes = Routes::open();
+        let conv = "c-0123456789ab";
+        let session = webchat_session_id("default", conv);
+        let elsewhere = wirken_gateway::permissions::PermissionStore::open(
+            &routes.dir.path().join("elsewhere.db"),
+        )
+        .unwrap();
+        wirken_gateway::permissions::approve_for_session_from_surface(
+            &elsewhere,
+            "shell:ls",
+            "default",
+            &session,
+            "operator",
+            wirken_audit::ApprovalSource::Sse,
+            None,
+            routes.shared.factory.session_log().as_ref(),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(routes.shared.cfg.audit_db_path()).unwrap();
+        let rename = |from: &str, to: &str| {
+            db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        let revoke = || async {
+            let resp = routes
+                .call(&request(
+                    "POST /api/grants/revoke",
+                    &format!(r#"{{"conversation":"{conv}","action_key":"shell:ls"}}"#),
+                ))
+                .await;
+            let (head, body) = answered(&resp);
+            (head.to_string(), body)
+        };
+
+        rename("session_events", "gone");
+        let (head, body) = revoke().await;
+        rename("gone", "session_events");
+        assert_eq!(body["result"], serde_json::Value::Null, "{body}");
+        assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+        let said = body["error"].as_str().unwrap();
+        assert!(said.contains("could not be read"), "{said}");
+
+        assert_eq!(revoke().await.1["result"], "revoked");
+        assert_eq!(revoke().await.1["result"], "none");
+    }
+
+    /// Turn off shows what the gateway answered when it did not turn the
+    /// grant off, and an unread list is not shown as an empty one.
+    #[test]
+    fn the_page_says_when_a_grant_was_not_turned_off() {
+        let script = page_script();
+        assert!(script.contains("if (!resp.ok) {"));
+        assert!(script.contains("grantProblem = { key, text: 'Not turned off: ' + why };"));
+        assert!(script.contains("'The grants for this chat could not be read'"));
+        assert!(
+            script.contains(
+                "grantsBar.hidden = (grants.length === 0 && !problem) || composer.hidden;"
+            )
+        );
     }
 
     /// The card offers the chat grant where it says read-only, sends the
