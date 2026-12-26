@@ -439,6 +439,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "calls into C (SQLite); miri cannot")]
     #[test]
     fn hostile_corpus_mcp_egress_lines_match() {
         const CORPUS: &str = include_str!("../../../tests/hostile/corpus.jsonl");
