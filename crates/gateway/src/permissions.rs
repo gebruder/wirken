@@ -2280,6 +2280,46 @@ mod tier_tests {
         assert!(!is_chat_grantable_key("cross-conversation"));
     }
 
+    /// A revoke that is not on the chain is not reported as made: the
+    /// caller gets the error, and no replay finds the grant ended.
+    #[test]
+    fn a_revoke_that_cannot_be_recorded_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PermissionStore::open(&tmp.path().join("permissions.db")).unwrap();
+        let path = tmp.path().join("audit.db");
+        let log = wirken_audit::SqliteSessionLog::open(&path).unwrap();
+        let session = "default/webchat/c-0123456789ab";
+        approve_for_session_from_surface(
+            &store,
+            "shell:ls",
+            "default",
+            session,
+            "webchat:abcd1234",
+            wirken_audit::ApprovalSource::Sse,
+            None,
+            &log,
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refused BEFORE INSERT ON session_events
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        let revoke = || revoke_session_grant(&store, session, "shell:ls", "webchat:abcd1234", &log);
+        let said = revoke().unwrap_err().to_string();
+        assert!(said.contains("refused"), "{said}");
+        let held = || {
+            list_active_session_scoped_grants_in_session(&log, session)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(held(), 1);
+        db.execute_batch("DROP TRIGGER refused").unwrap();
+        revoke().unwrap();
+        assert_eq!(held(), 0);
+    }
+
     /// A grant from a surface lands in the live store and as a session
     /// row naming the surface; turning one key off drops that key, keeps
     /// the session's others, and writes a row naming the key.
