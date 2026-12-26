@@ -25587,6 +25587,9 @@ mod restricting_row_unwritten {
     use super::approved_unknown_tool::stub;
     use crate::llm::LlmConfig;
 
+    /// Whether the label row is refused still.
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
     fn agent(
         base_url: String,
         refused: fn(&SessionEvent) -> bool,
@@ -25670,5 +25673,31 @@ mod restricting_row_unwritten {
                 .iter()
                 .any(|e| matches!(e, SessionEvent::PhaseEntered { .. }))
         );
+    }
+
+    /// The label is not taken as recorded because one attempt to record
+    /// it was made: each read is refused until the row lands.
+    #[tokio::test]
+    async fn a_read_whose_label_is_not_recorded_does_not_run() {
+        let (mut agent, log, tmp) = agent("http://127.0.0.1:9/v1".into(), |e| {
+            ON.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(e, SessionEvent::ReadSensitivityObserved { .. })
+        });
+        std::fs::write(tmp.path().join("notes.txt"), "private").unwrap();
+        let args = r#"{"path":"notes.txt"}"#;
+        for attempt in 1..=2 {
+            let read = agent.execute_tool("read_file", args).await;
+            assert!(read.is_err(), "attempt {attempt} read the file: {read:?}");
+        }
+        ON.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            let read = agent.execute_tool("read_file", args).await.unwrap();
+            assert!(read.output.contains("private"), "{}", read.output);
+        }
+        let labels = rows(&*log)
+            .into_iter()
+            .filter(|e| matches!(e, SessionEvent::ReadSensitivityObserved { .. }))
+            .count();
+        assert_eq!(labels, 1);
     }
 }

@@ -2147,18 +2147,20 @@ impl Agent {
     /// the agent's workspace so the comparison against the (already
     /// workspace-expanded) allow-set is apples to apples.
     /// Add `sensitivity` to what this session has read, and record it
-    /// the first time, so a woken session takes it back.
+    /// the first time, so a woken session takes it back. It is added
+    /// once its row is written: until then each read tries again, and
+    /// fails with the write.
     fn observe_read(
         &self,
         sensitivity: crate::tool::ReadSensitivity,
         tool: &str,
     ) -> Result<(), AgentError> {
         // A poisoned lock already reads as the most restricting label.
-        let added = match self.observed_sensitivity.write() {
-            Ok(mut set) => set.insert(sensitivity),
+        let new = match self.observed_sensitivity.read() {
+            Ok(set) => !set.contains(&sensitivity),
             Err(_) => false,
         };
-        if added {
+        if new {
             self.log_event(
                 TrustLevel::System,
                 SessionEvent::ReadSensitivityObserved {
@@ -2166,6 +2168,9 @@ impl Agent {
                     tool: tool.to_string(),
                 },
             )?;
+            if let Ok(mut set) = self.observed_sensitivity.write() {
+                set.insert(sensitivity);
+            }
         }
         Ok(())
     }
