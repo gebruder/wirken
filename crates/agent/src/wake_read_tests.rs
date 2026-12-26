@@ -256,3 +256,54 @@ fn a_failed_read_of_the_active_phase_fails_the_wake() {
         assert!(phase.tools.contains("write_file"));
     }
 }
+
+/// How many `get_since` calls a wake makes before the one that reads this.
+const APPROVALS_READ: usize = 3;
+
+/// A grant this process holds and another process ended, as
+/// `wirken sessions close` does, is dropped by the replay.
+#[test]
+fn a_failed_read_of_the_sessions_approvals_fails_the_wake() {
+    use wirken_gateway::permissions::{Action, ApprovalScope, PermissionCheck};
+    const SESSION: &str = "child/test/c1";
+    let ls = Action::ShellExec {
+        pattern: "ls".into(),
+    };
+    for error in [io_error, undecodable] {
+        let log = FailOnce::new(memory_log());
+        let (factory, _tmp) = factory(log.clone());
+        let store = factory.permission_store().unwrap();
+        let check = || {
+            let store = store.lock().unwrap();
+            store.check(&ls, SESSION, Some("child")).unwrap()
+        };
+        let scope = ApprovalScope::Session {
+            session_id: SESSION.into(),
+        };
+        store
+            .lock()
+            .unwrap()
+            .approve_with_scope(&ls, "child", "test", "operator", scope)
+            .unwrap();
+        append(
+            &*log,
+            SESSION,
+            SessionEvent::SessionScopedApprovalsCleared {
+                session_id: SESSION.into(),
+                count: 1,
+                reason: "session_ended".into(),
+            },
+        );
+        assert_eq!(check(), PermissionCheck::Allowed);
+
+        log.fail(Some("get_since"), APPROVALS_READ, error);
+        let woken = factory.wake("child", SESSION);
+        assert!(log.met());
+        assert!(woken.is_err(), "woken with the grant {:?}", check());
+        let said = refused(woken);
+        assert!(said.contains("session's approvals"), "{said}");
+
+        factory.wake("child", SESSION).unwrap();
+        assert!(matches!(check(), PermissionCheck::NeedsApproval { .. }));
+    }
+}

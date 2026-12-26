@@ -1226,21 +1226,10 @@ impl AgentFactory {
             // grants the operator made before the crash. Persisted
             // approvals are not touched: SQLite is their source of
             // truth and PermissionStore::open already loads them.
-            // Best-effort: a read failure logs and continues with an
-            // empty cache (deny-by-default is the conservative
-            // failure mode and matches `heal_partial_tool_rounds`'s
-            // recovery posture).
-            if let Err(err) = replay_session_scoped_approvals(perms, &self.session_log, session_id)
-            {
-                if matches!(err, AgentError::Wake(_)) {
-                    return Err(err);
-                }
-                tracing::warn!(
-                    session_id,
-                    error = %err,
-                    "factory: failed to replay session-scoped approvals; cache starts empty"
-                );
-            }
+            // The replay also drops grants another process ended,
+            // which this store may still hold, so a read failure
+            // fails the wake.
+            replay_session_scoped_approvals(perms, &self.session_log, session_id)?;
         }
         // Replay PhaseEntered / PhaseExited events to re-establish
         // any active phase
@@ -1361,10 +1350,9 @@ fn replay_session_scoped_approvals(
     session_id: &str,
 ) -> Result<(), AgentError> {
     let handle = log.handle_for(SessionId::new(session_id.to_string()));
-    let events = log.get_since(&handle, 0).map_err(|e| match e {
-        wirken_audit::AuditError::LockPoisoned => AgentError::Wake(e.to_string()),
-        e => AgentError::SessionLog(e.to_string()),
-    })?;
+    let events = log
+        .get_since(&handle, 0)
+        .map_err(|e| AgentError::Wake(format!("the session's approvals could not be read: {e}")))?;
     let store = perms.lock().map_err(poisoned)?;
     for stored in events {
         match stored.event {
