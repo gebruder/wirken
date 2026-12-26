@@ -5743,6 +5743,14 @@ impl SqliteSessionLog {
              CREATE INDEX IF NOT EXISTS idx_session_events_session_ts
                  ON session_events(session_id, ts);",
         )?;
+        // Finds the newest head recorded for a lane. Derived from the
+        // rows and in no hash. A log without it gets it on open.
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_session_events_recorded_lane
+                 ON session_events({key}, seq) WHERE {rows}",
+            key = crate::legacy_compat::RECORDED_LANE_KEY,
+            rows = crate::legacy_compat::RECORDED_LANE_ROWS,
+        ))?;
         Ok(())
     }
 }

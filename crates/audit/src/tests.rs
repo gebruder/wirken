@@ -3667,6 +3667,222 @@ mod chain_head_signing {
         );
     }
 
+    /// The lookup gives what a read of the whole heads lane from its end
+    /// gives, for names that need escaping and for rows no append wrote.
+    #[test]
+    fn the_newest_recorded_head_is_found_by_lane() {
+        use crate::legacy_compat::{lane_recorded_head_break, newest_recorded_head_sql};
+        assert_eq!(crate::session_log::GATEWAY_HEADS_SESSION, "gateway-heads");
+        let (log, _h, _signer) = fresh_signed();
+        let names = [
+            "a/t/1",
+            "a/t/12",
+            "",
+            "5",
+            "q\"uo\\te",
+            "tab\t\u{1}\u{7f}",
+            "\u{fc}\u{1f600}\u{2028}",
+            "x\",\"lane\":\"a/t/1",
+        ];
+        for name in names.iter().chain(names.iter().rev()) {
+            let h = log.handle_for(SessionId::new(name.to_string()));
+            log.append(&h, TrustLevel::User, user_msg("row")).unwrap();
+            log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
+                .unwrap();
+        }
+        let conn = log.raw_conn_for_test();
+        let conn = conn.lock().unwrap();
+        let field = |name: &str| format!("\"lane\":{}", serde_json::to_string(name).unwrap());
+        let agrees = |name: &str| {
+            let found = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Option<String> {
+                use rusqlite::OptionalExtension;
+                conn.query_row(sql, params, |r| r.get(0))
+                    .optional()
+                    .unwrap()
+            };
+            let scanned = found(
+                "SELECT payload FROM session_events
+                  WHERE session_id = 'gateway-heads' AND instr(payload, ?1) > 0
+                  ORDER BY seq DESC LIMIT 1",
+                &[&field(name)],
+            );
+            let looked_up = found(&newest_recorded_head_sql(), &[&name, &field(name)]);
+            assert_eq!(looked_up, scanned, "{name:?}");
+            looked_up
+        };
+        for name in names {
+            assert!(agrees(name).is_some(), "{name:?}");
+            assert!(lane_recorded_head_break(&conn, name).unwrap().is_none());
+        }
+        assert_eq!(agrees("a/t/none"), None);
+        // Each was written as the index reads it.
+        let other_forms: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM session_events WHERE {} AND {} = ''
+                       AND instr(payload, '\"lane\":\"\"') = 0",
+                    crate::legacy_compat::RECORDED_LANE_ROWS,
+                    crate::legacy_compat::RECORDED_LANE_KEY,
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_forms, 0);
+
+        let mut seq: i64 = conn
+            .query_row(
+                "SELECT max(seq) FROM session_events WHERE session_id = 'gateway-heads'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut put = |payload: &str| {
+            seq += 1;
+            conn.execute(
+                "INSERT INTO session_events
+                   (session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash)
+                 VALUES ('gateway-heads', ?1, '', 'system', ?2, '', '', '')",
+                params![seq, payload],
+            )
+            .unwrap();
+        };
+        let hash = "0".repeat(64);
+        // Spaced, with another field between, and out of order.
+        for (n, payload) in [
+            format!(r#"{{"kind":"lane_head_recorded","lane":"a/t/1", "head_seq":90,"head_hash":"{hash}"}}"#),
+            format!(r#"{{"kind":"lane_head_recorded","lane":"a/t/1","x":1,"head_seq":91,"head_hash":"{hash}"}}"#),
+            format!(r#"{{"lane":"a/t/1","kind":"lane_head_recorded","head_seq":92,"head_hash":"{hash}"}}"#),
+        ]
+        .iter()
+        .enumerate()
+        {
+            put(payload);
+            assert_eq!(agrees("a/t/1").as_deref(), Some(payload.as_str()));
+            let cut = lane_recorded_head_break(&conn, "a/t/1").unwrap().unwrap();
+            assert_eq!(cut.head_seq, 90 + n as u64);
+        }
+        // Cut short, and naming two lanes: neither is a head, and
+        // neither is passed over.
+        for payload in [
+            r#"{"kind":"lane_head_recorded","lane":"a/t/12","head_s"#.to_string(),
+            format!(
+                r#"{{"kind":"lane_head_recorded","lane":"5","lane":"a/t/12","head_seq":0,"head_hash":"{hash}"}}"#
+            ),
+        ] {
+            put(&payload);
+            assert_eq!(agrees("a/t/12").as_deref(), Some(payload.as_str()));
+            assert!(lane_recorded_head_break(&conn, "a/t/12").is_err());
+        }
+        assert!(lane_recorded_head_break(&conn, "").unwrap().is_none());
+    }
+
+    /// The lookup goes to the lane's entries by index, in both halves,
+    /// and sorts and scans no rows of the log.
+    #[test]
+    fn the_newest_recorded_head_is_read_by_index() {
+        let (log, _h, _signer) = fresh_signed();
+        let conn = log.raw_conn_for_test();
+        let conn = conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::legacy_compat::newest_recorded_head_sql()
+            ))
+            .unwrap()
+            .query_map(params!["a/t/1", "x"], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let reads: Vec<&String> = plan
+            .iter()
+            .filter(|step| step.contains("session_events"))
+            .collect();
+        assert_eq!(reads.len(), 2, "{plan:?}");
+        for step in reads {
+            assert!(
+                step.starts_with("SEARCH session_events")
+                    && step.contains("idx_session_events_recorded_lane (<expr>=?"),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// A log written before the index was: it opens, with rows of any
+    /// form on the heads lane, keeps every byte of its rows, and is
+    /// checked as it was.
+    #[test]
+    fn a_log_without_the_lane_index_opens_and_verifies() {
+        use crate::session_log::SessionVerifyResult;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        let signer = Arc::new(AuditSigningKey::generate());
+        let rows = || -> Vec<(String, i64, String, String)> {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .prepare("SELECT session_id, seq, payload, hash FROM session_events ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let change = |sql: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        let head = {
+            let log = SqliteSessionLog::open_with_signer(&path, signer.clone()).unwrap();
+            for lane in ["a/t/1", "a/t/2"] {
+                let h = log.handle_for(SessionId::new(lane));
+                for n in 0..3 {
+                    log.append(&h, TrustLevel::User, user_msg(&format!("row {n}")))
+                        .unwrap();
+                }
+                log.emit_chain_head(&h, ChainHeadReason::Checkpoint)
+                    .unwrap();
+            }
+            log.last_index(&log.handle_for(SessionId::new("a/t/1")))
+                .unwrap()
+                .unwrap()
+        };
+        change("DROP INDEX idx_session_events_recorded_lane");
+        let before = rows();
+
+        let log = SqliteSessionLog::open_with_signer(&path, signer.clone()).unwrap();
+        assert_eq!(rows(), before);
+        let lane = |log: &SqliteSessionLog, name: &str| {
+            log.verify_to_recorded_head(&log.handle_for(SessionId::new(name)))
+                .unwrap()
+        };
+        for name in ["a/t/1", "a/t/2", "gateway-heads"] {
+            assert!(
+                matches!(lane(&log, name), SessionVerifyResult::Ok { .. }),
+                "{name}"
+            );
+        }
+        drop(log);
+
+        change(&format!(
+            "DROP INDEX idx_session_events_recorded_lane;
+             DELETE FROM session_events WHERE session_id = 'a/t/1' AND seq = {head};
+             INSERT INTO session_events
+               (session_id, seq, ts, trust, payload, leaf_hash, prev_hash, hash)
+             VALUES ('gateway-heads', 900, '', 'system', '\"lane\":{{not json', '', '', '')"
+        ));
+        let log = SqliteSessionLog::open_with_signer(&path, signer).unwrap();
+        assert!(matches!(
+            lane(&log, "a/t/1"),
+            SessionVerifyResult::Broken { seq, .. } if seq == head
+        ));
+        assert!(matches!(
+            lane(&log, "a/t/2"),
+            SessionVerifyResult::Ok { .. }
+        ));
+    }
+
     /// Each restricting row is followed by one head over it, recorded
     /// on the heads lane, and no other row gets one of its own.
     #[test]

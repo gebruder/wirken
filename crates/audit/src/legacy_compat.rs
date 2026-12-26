@@ -635,8 +635,44 @@ pub(crate) fn recorded_head_break(
     })
 }
 
-/// [`recorded_head_break`] for one lane. Reads the heads lane from its
-/// end, so a lane with a recent head is answered from a few rows.
+/// The rows of the heads lane that name a lane. A query uses the index
+/// over them only where it repeats this text.
+pub(crate) const RECORDED_LANE_ROWS: &str =
+    r#"session_id = 'gateway-heads' AND instr(payload, '"lane":') > 0"#;
+
+/// The lane such a row names, where the payload is exactly what an
+/// append writes, and empty for any other payload. Never an error, so no
+/// stored row can keep the index from being built.
+pub(crate) const RECORDED_LANE_KEY: &str = "CASE WHEN json_valid(payload) THEN
+     CASE WHEN payload = json_object(
+         'kind', 'lane_head_recorded',
+         'lane', json_extract(payload, '$.lane'),
+         'head_seq', json_extract(payload, '$.head_seq'),
+         'head_hash', json_extract(payload, '$.head_hash'))
+     THEN json_extract(payload, '$.lane') ELSE '' END
+ ELSE '' END";
+
+/// The newest row of the heads lane that names a lane: `?1` its name,
+/// `?2` the field as an append stores it. The second half reads the rows
+/// that are not as an append writes them, so one of those that names the
+/// lane is still found.
+pub(crate) fn newest_recorded_head_sql() -> String {
+    let newest = |key: &str| {
+        format!(
+            "SELECT * FROM (SELECT seq, payload FROM session_events
+               WHERE {RECORDED_LANE_ROWS} AND {RECORDED_LANE_KEY} = {key}
+                 AND instr(payload, ?2) > 0
+               ORDER BY seq DESC LIMIT 1)"
+        )
+    };
+    format!(
+        "SELECT payload FROM ({} UNION ALL {}) ORDER BY seq DESC LIMIT 1",
+        newest("?1"),
+        newest("''"),
+    )
+}
+
+/// [`recorded_head_break`] for one lane, found by the lane's name.
 pub(crate) fn lane_recorded_head_break(
     conn: &rusqlite::Connection,
     lane: &str,
@@ -645,13 +681,9 @@ pub(crate) fn lane_recorded_head_break(
     // The field as an append stores it.
     let named = format!("\"lane\":{}", serde_json::to_string(lane)?);
     let newest: Option<String> = tx
-        .query_row(
-            "SELECT payload FROM session_events
-              WHERE session_id = ?1 AND instr(payload, ?2) > 0
-              ORDER BY seq DESC LIMIT 1",
-            params![GATEWAY_HEADS_SESSION, named],
-            |row| row.get(0),
-        )
+        .query_row(&newest_recorded_head_sql(), params![lane, named], |row| {
+            row.get(0)
+        })
         .optional()?;
     let Some(payload) = newest else {
         return Ok(None);
