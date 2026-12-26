@@ -42,6 +42,12 @@ tagged.
 - `lyrik.rust.format-sql-taint` matches untrusted input in a `format!` SQL
   string, and input run as the query through `sqlx::query` or `execute`.
 
+### Deferred
+
+- The Semgrep upgrade. Lyrik stays on 1.95.0 because 1.190.0 requires
+  `mcp==1.29.0`, which has open advisories including GHSA-qx49-fqc8-xw99. To
+  be revisited when Semgrep moves off that version.
+
 ## [3.6.9] - 2026-12-25
 
 ### Added
