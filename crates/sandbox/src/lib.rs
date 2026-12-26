@@ -29,6 +29,8 @@ pub mod egress;
 #[cfg(unix)]
 pub mod egress_net;
 #[cfg(unix)]
+pub mod open_files;
+#[cfg(unix)]
 pub mod relay;
 pub mod seccomp;
 

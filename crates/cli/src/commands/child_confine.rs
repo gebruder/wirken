@@ -313,6 +313,79 @@ mod tests {
             .collect()
     }
 
+    /// The limit on open files an adapter under its Landlock rules and
+    /// the MCP proxy start with: the one the gateway had before it raised
+    /// its own, which stays raised. Runs in a child process, since the
+    /// limit is the whole process's.
+    #[tokio::test]
+    async fn adapters_and_the_mcp_proxy_start_with_the_limit_before_the_raise() {
+        use crate::commands::adapter_handoff::{
+            configure_adapter_command, configure_mcp_proxy_command,
+        };
+        const CHILD: &str = "WIRKEN_TEST_CHILD_OPEN_FILES";
+        const NAME: &str = "commands::child_confine::tests::\
+                            adapters_and_the_mcp_proxy_start_with_the_limit_before_the_raise";
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI {
+            eprintln!("skipping: Landlock is not at the required ABI here");
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let limit = libc::rlimit {
+            rlim_cur: 256,
+            rlim_max: 512,
+        };
+        // SAFETY: setrlimit reads one rlimit through the pointer.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let raised = crate::commands::open_files::raise().unwrap();
+        assert_eq!((raised.old, raised.new), (256, 512));
+
+        let tmp = data_dir();
+        let d = tmp.path().canonicalize().unwrap();
+        let shell = || {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "ulimit -Sn; ulimit -Hn"])
+                .stdout(std::process::Stdio::piped());
+            cmd
+        };
+        let seen = |out: std::process::Output| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let mut cmd = shell();
+        configure_adapter_command(&mut cmd, "slack", &d, &d.join("gw.sock"));
+        let rules = adapter_rules("slack", &d, Path::new("/bin/sh"));
+        let supervision = confine(&mut cmd, &rules, Vec::new(), Arc::new(|_: &Path| {})).unwrap();
+        let child = cmd.spawn().unwrap();
+        supervision.start().unwrap();
+        let adapter = seen(child.wait_with_output().await.unwrap());
+
+        let mut cmd = shell();
+        configure_mcp_proxy_command(&mut cmd, &d, &d.join("m.sock"), &d.join("r.sock"));
+        let proxy = seen(cmd.output().await.unwrap());
+
+        println!("gateway soft 512 hard 512, was 256; adapter {adapter:?}, proxy {proxy:?}");
+        assert_eq!(adapter, ["256", "512"]);
+        assert_eq!(proxy, ["256", "512"]);
+        assert_eq!(crate::commands::open_files::raise().unwrap().old, 512);
+    }
+
     /// An adapter reads the system and nothing of the data directory: no
     /// vault, no key file, no audit log.
     #[tokio::test]

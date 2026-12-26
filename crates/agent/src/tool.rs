@@ -1218,6 +1218,9 @@ impl ToolRegistry {
         cmd.env(crate::sandbox::REACH_ENV, &reach);
         let assert_value = crate::sandbox::reach_value();
         cmd.env(crate::sandbox::ASSERT_ENV, &assert_value);
+        // The gateway's raised limit on open files is its own.
+        #[cfg(unix)]
+        wirken_sandbox::open_files::restore_in_child(&mut cmd);
         // Under `landlock`: a private temporary directory, the workspace
         // as home, and the confinement applied in the child before it
         // execs. Held until the command ends.

@@ -225,6 +225,8 @@ pub(crate) fn configure_adapter_command<'a>(
     socket: &Path,
 ) -> &'a mut Command {
     use wirken_agent::child_env;
+    #[cfg(unix)]
+    wirken_sandbox::open_files::restore_in_child(cmd);
     cmd.arg("adapter")
         .arg(adapter_id)
         .env_clear()
@@ -266,6 +268,8 @@ pub(crate) fn configure_mcp_proxy_command<'a>(
     refresh_socket: &Path,
 ) -> &'a mut Command {
     use wirken_agent::child_env;
+    #[cfg(unix)]
+    wirken_sandbox::open_files::restore_in_child(cmd);
     cmd.arg("mcp-proxy")
         .env_clear()
         .envs(child_env::minimal())

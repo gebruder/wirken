@@ -5,9 +5,9 @@
 /// The soft limit on open files before and after [`raise`].
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Raised {
-    old: u64,
-    new: u64,
+pub(crate) struct Raised {
+    pub(crate) old: u64,
+    pub(crate) new: u64,
 }
 
 /// Raise the soft limit to the hard limit, and read back what holds.
@@ -17,7 +17,7 @@ struct Raised {
     clippy::useless_conversion,
     reason = "rlim_t is not u64 on every unix"
 )]
-fn raise() -> std::io::Result<Raised> {
+pub(crate) fn raise() -> std::io::Result<Raised> {
     let read = || {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -42,6 +42,8 @@ fn raise() -> std::io::Result<Raised> {
             before.rlim_cur, before.rlim_max
         )));
     }
+    // What the gateway's children are given.
+    wirken_sandbox::open_files::raised_from(before.rlim_cur);
     Ok(Raised {
         old: before.rlim_cur as u64,
         new: read()?.rlim_cur as u64,

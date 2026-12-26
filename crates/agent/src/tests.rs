@@ -24667,3 +24667,103 @@ mod stop_before_next_model_call {
         assert_eq!(result.response, "completed after approval wait");
     }
 }
+
+/// The limit on open files an `exec` command starts with, in a process
+/// that raised its own soft limit.
+#[cfg(target_os = "linux")]
+mod exec_open_files {
+    use crate::sandbox::{SandboxConfig, SandboxMode};
+    use crate::tool::{ToolConfig, ToolRegistry};
+
+    fn own_limit() -> libc::rlimit {
+        // SAFETY: getrlimit writes one rlimit through the pointer.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit
+        }
+    }
+
+    /// Run this test again in a child process, where the limit can be
+    /// changed. True in the child.
+    fn in_a_child_process(name: &str) -> bool {
+        const CHILD: &str = "WIRKEN_TEST_EXEC_OPEN_FILES";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    /// Raise this process's soft limit to the hard limit from one below
+    /// it, run a command under `mode`, and check that it starts with the
+    /// earlier soft limit while this process keeps the raised one.
+    async fn a_command_starts_with_the_earlier_limit(mode: SandboxMode) {
+        let hard = own_limit().rlim_max;
+        let before = hard.min(1024) / 2;
+        let raised = libc::rlimit {
+            rlim_cur: hard,
+            rlim_max: hard,
+        };
+        // SAFETY: setrlimit reads one rlimit through the pointer.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) }, 0);
+        wirken_sandbox::open_files::raised_from(before);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tools = ToolRegistry::new(
+            tmp.path().to_path_buf(),
+            ToolConfig {
+                sandbox: SandboxConfig {
+                    mode,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = tools
+            .execute("exec", r#"{"command":"ulimit -Sn; ulimit -Hn"}"#)
+            .await
+            .unwrap();
+        println!(
+            "{mode:?}: gateway soft {hard} hard {hard}, was {before}; child {:?}",
+            result.output
+        );
+        assert!(result.success, "{}", result.output);
+        let seen: Vec<&str> = result.output.split_whitespace().collect();
+        assert_eq!(seen, [before.to_string(), hard.to_string()]);
+        assert_eq!(own_limit().rlim_cur, hard);
+    }
+
+    #[tokio::test]
+    async fn a_landlock_command_starts_with_the_limit_before_the_raise() {
+        if wirken_sandbox::confine::abi() < wirken_sandbox::confine::REQUIRED_ABI {
+            eprintln!("skipping: Landlock is not at the required ABI here");
+            return;
+        }
+        if in_a_child_process(
+            "tests::exec_open_files::a_landlock_command_starts_with_the_limit_before_the_raise",
+        ) {
+            a_command_starts_with_the_earlier_limit(SandboxMode::Landlock).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_command_starts_with_the_limit_before_the_raise() {
+        if in_a_child_process(
+            "tests::exec_open_files::a_host_command_starts_with_the_limit_before_the_raise",
+        ) {
+            a_command_starts_with_the_earlier_limit(SandboxMode::Off).await;
+        }
+    }
+}
