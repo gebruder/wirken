@@ -2867,6 +2867,25 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<ProxyIdentity>,
     },
+    /// A `tools/call` a client sent again in the same session at the
+    /// proxy's MCP endpoint. Nothing ran. `call_id` is the first call's,
+    /// the id on its rows; `answered` is whether the client was given
+    /// that call's result, and is false where the result was not known
+    /// or not held any more. The hash is of this request.
+    ProxyToolRepeated {
+        call_id: String,
+        token_id: String,
+        agent_id: String,
+        mcp_session: String,
+        tool: String,
+        answered: bool,
+        request_sha256: HashHex,
+        request_bytes: u64,
+        /// Who the call was made as, when the client presented a JWT
+        /// from the identity provider in place of a token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<ProxyIdentity>,
+    },
     /// A request at the proxy's MCP endpoint was refused before the
     /// permission gate, and no tool ran. A refusal by the gate is a
     /// `permission_denied` row.

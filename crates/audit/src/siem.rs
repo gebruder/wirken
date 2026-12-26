@@ -997,6 +997,9 @@ fn extract_identity_for_sentinel(
         }
         | SessionEvent::ProxyToolCall {
             token_id, agent_id, ..
+        }
+        | SessionEvent::ProxyToolRepeated {
+            token_id, agent_id, ..
         } => (
             None,
             Some(proxy_token_actor(token_id)),
@@ -1637,6 +1640,17 @@ fn typed_summary(event: &crate::session_log::SessionEvent) -> String {
         } => format!(
             "proxy_tool_call token={token_id} agent={agent_id} tool={tool} success={success} \
              latency_ms={latency_ms}"
+        ),
+        SessionEvent::ProxyToolRepeated {
+            token_id,
+            agent_id,
+            tool,
+            call_id,
+            answered,
+            ..
+        } => format!(
+            "proxy_tool_repeated token={token_id} agent={agent_id} tool={tool} \
+             first_call={call_id} answered={answered}"
         ),
         SessionEvent::ProxyToolRefused {
             token_id,
@@ -3147,6 +3161,22 @@ mod identity_tests {
                     response_sha256: crate::HashHex("00".repeat(32)),
                     response_bytes: 2,
                     archived: false,
+                    identity: None,
+                },
+                None,
+                Some("proxy-token:tok1"),
+                Some("default"),
+            ),
+            (
+                SessionEvent::ProxyToolRepeated {
+                    call_id: "c1".into(),
+                    token_id: "tok1".into(),
+                    agent_id: "default".into(),
+                    mcp_session: "m1".into(),
+                    tool: "mcp_files_read".into(),
+                    answered: true,
+                    request_sha256: crate::HashHex("00".repeat(32)),
+                    request_bytes: 2,
                     identity: None,
                 },
                 None,

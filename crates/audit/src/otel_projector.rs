@@ -642,6 +642,7 @@ impl OtelProjector {
             SessionEvent::ProxyRefused { .. } => Vec::new(),
             SessionEvent::ProxyToolsListed { .. } => Vec::new(),
             SessionEvent::ProxyToolCall { .. } => Vec::new(),
+            SessionEvent::ProxyToolRepeated { .. } => Vec::new(),
             SessionEvent::ProxyToolRefused { .. } => Vec::new(),
             SessionEvent::ProxyTokenExchanged { .. } => Vec::new(),
             SessionEvent::ProxyRunStarted { .. } => Vec::new(),

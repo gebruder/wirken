@@ -19,6 +19,10 @@ tagged.
   `finish_reason` or `[DONE]` on the OpenAI shape, `message_stop` on
   Anthropic's, `done: true` on Ollama's. A stream that closes without it is
   recorded with stop reason `incomplete`, and none of its tool calls run.
+- A `tools/call` sent again in the same session at the proxy's MCP endpoint is
+  answered with the first one's result and does not run again. The repeat is a
+  `proxy_tool_repeated` row
+  ([proxy-mcp.md](docs/proxy-mcp.md#what-is-recorded)).
 
 ## [3.6.9] - 2026-12-25
 

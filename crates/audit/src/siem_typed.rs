@@ -94,10 +94,10 @@ pub fn resolve_poll_interval(config: &SiemConfig) -> Duration {
 ///   `ProxyArchiveRedacted`: each call a client made through the proxy
 ///   listener, forwarded or refused, and an archived body made
 ///   unreadable. Hashes and counts, never a body.
-/// - `ProxyToolsListed`, `ProxyToolCall`, `ProxyToolRefused`: the tools
-///   a client was shown at the proxy's MCP endpoint, each call it made
-///   and each request refused before the gate. Names, hashes and
-///   counts.
+/// - `ProxyToolsListed`, `ProxyToolCall`, `ProxyToolRepeated`,
+///   `ProxyToolRefused`: the tools a client was shown at the proxy's MCP
+///   endpoint, each call it made, each it sent again, and each request
+///   refused before the gate. Names, hashes and counts.
 /// - `ProxyTokenExchanged`: a client's JWT exchanged for a token of a
 ///   downstream audience. The audience and the expiry, never a token.
 /// - `ProxyRunStarted`, `ProxyRunEnded`: a client `wirken proxy run`
@@ -207,6 +207,7 @@ pub fn should_forward(event: &SessionEvent, config: &SiemConfig) -> bool {
         // Tools a client outside Wirken reached through it.
         SessionEvent::ProxyToolsListed { .. } => true,
         SessionEvent::ProxyToolCall { .. } => true,
+        SessionEvent::ProxyToolRepeated { .. } => true,
         SessionEvent::ProxyToolRefused { .. } => true,
         SessionEvent::ProxyTokenExchanged { .. } => true,
         // A client Wirken started in a container, and how it ended.
@@ -460,6 +461,7 @@ pub(crate) fn variant_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRefused { .. } => "proxy_refused",
         SessionEvent::ProxyToolsListed { .. } => "proxy_tools_listed",
         SessionEvent::ProxyToolCall { .. } => "proxy_tool_call",
+        SessionEvent::ProxyToolRepeated { .. } => "proxy_tool_repeated",
         SessionEvent::ProxyToolRefused { .. } => "proxy_tool_refused",
         SessionEvent::ProxyTokenExchanged { .. } => "proxy_token_exchanged",
         SessionEvent::ProxyRunStarted { .. } => "proxy_run_started",

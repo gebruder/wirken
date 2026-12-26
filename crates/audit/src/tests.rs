@@ -4402,6 +4402,17 @@ fn every_session_event() -> Vec<SessionEvent> {
             archived: false,
             identity: None,
         },
+        SessionEvent::ProxyToolRepeated {
+            call_id: String::new(),
+            token_id: String::new(),
+            agent_id: String::new(),
+            mcp_session: String::new(),
+            tool: String::new(),
+            answered: false,
+            request_sha256: HashHex(String::new()),
+            request_bytes: 0,
+            identity: None,
+        },
         SessionEvent::ProxyToolRefused {
             token_id: String::new(),
             agent_id: None,
@@ -4816,6 +4827,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ProxyRefused { .. } => "ProxyRefused",
         SessionEvent::ProxyToolsListed { .. } => "ProxyToolsListed",
         SessionEvent::ProxyToolCall { .. } => "ProxyToolCall",
+        SessionEvent::ProxyToolRepeated { .. } => "ProxyToolRepeated",
         SessionEvent::ProxyToolRefused { .. } => "ProxyToolRefused",
         SessionEvent::ProxyTokenExchanged { .. } => "ProxyTokenExchanged",
         SessionEvent::ProxyRunStarted { .. } => "ProxyRunStarted",
@@ -4828,7 +4840,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
 }
 
 /// Raised in the same edit that adds a variant.
-const SESSION_EVENT_VARIANTS: usize = 117;
+const SESSION_EVENT_VARIANTS: usize = 118;
 
 /// The list covers the enum.
 #[test]

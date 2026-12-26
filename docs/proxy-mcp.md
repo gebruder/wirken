@@ -155,6 +155,16 @@ The call id is the id of the model's tool use when the client sends it in the
 call's `_meta` (a key ending in `toolUseId`), which ties the row to the
 model's answer on the same lane. Otherwise it is `mcp-` and a random value.
 
+A call a client sends again in the same session is not run again: it is
+answered with the first one's result, and `proxy_tool_repeated` records it with
+the first call's `call_id`. Two calls are the same when the tool, the arguments
+and the id match: the tool use's id where the client sends one, the JSON-RPC
+`id` otherwise. A repeat of a call still running waits for its result. When the
+first one's result is not known, because the client went away or the call failed
+on the way, or is no longer held (a session holds 8 MiB of results), the repeat
+is answered with an error and `answered` is false. A new session starts with no
+calls made.
+
 A request refused before the gate is a `proxy_tool_refused` row with a
 `reason`. A refusal of a `tools/call` is on the session's lane; one made
 before a session exists is on the token's lane, `proxy-<token id>`.
@@ -166,7 +176,7 @@ before a session exists is on the token's lane, `proxy-<token id>`.
 | `definition_changed` | The tool's definition is not the one shown. |
 | `malformed` | The body is not one JSON-RPC message, the call names no tool, its arguments are not an object, or the body is over `max_body_bytes`. |
 | `unavailable` | The agent's tools could not be reached, the tool is not served now, or the call could not be run. |
-| `record_failed` | The session's `proxy_tools_listed` row, or a call's `proxy_token_exchanged` row, could not be written. |
+| `record_failed` | The session's `proxy_tools_listed` row, or a call's `proxy_token_exchanged` or `proxy_tool_repeated` row, could not be written. |
 | `archive_failed` | The tool list, or a call's request, could not be written to the archive. |
 | `exchange_required` | The tool's server acts for the caller, and the token is one Wirken issued, which names no person ([proxy-identity.md](proxy-identity.md#token-exchange)). |
 | `exchange_failed` | The tool's server acts for the caller, and no token could be had for the caller's JWT at the issuer. |

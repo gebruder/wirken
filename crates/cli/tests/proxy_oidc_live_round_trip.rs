@@ -764,12 +764,15 @@ fn initialize(base: &str, token: &str) -> String {
 /// when the gate asks.
 fn call_approved(data: &Path, base: &str, token: &str, session: &str) -> serde_json::Value {
     let (base, token, session) = (base.to_string(), token.to_string(), session.to_string());
+    // Two calls of one session, not one sent twice.
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let call = std::thread::spawn(move || {
         mcp(
             &base,
             &token,
             Some(&session),
-            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": {"name": "crm_lookup", "arguments": {}}}),
         )
         .1

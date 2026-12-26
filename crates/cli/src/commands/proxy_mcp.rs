@@ -16,8 +16,11 @@
 //!
 //! A session's tools are the ones listed when it opened. A call to a
 //! tool whose definition is no longer the one shown is refused.
+//!
+//! A call a client sends again in its session is not run again. It is
+//! answered with the first one's result and recorded as a repeat.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +51,10 @@ const SESSION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The most sessions held at once. The oldest goes first.
 const MAX_SESSIONS: usize = 1024;
+
+/// The most bytes of results a session holds to answer repeats with.
+/// The oldest go first; that a call was made is never forgotten.
+const MAX_HELD_RESULTS: usize = 8 * 1024 * 1024;
 
 /// The agent side of the endpoint: where a token's tools come from and
 /// where its calls run.
@@ -100,6 +107,141 @@ struct McpSession {
     /// definition shown.
     shown: BTreeMap<String, String>,
     opened: Instant,
+    made: Arc<std::sync::Mutex<MadeCalls>>,
+}
+
+/// What became of a call the session made.
+#[derive(Clone)]
+enum Outcome {
+    /// Handed to the agent and not answered yet.
+    Running,
+    /// The `tools/call` result the client got.
+    Answered(Arc<serde_json::Value>),
+    /// It was answered, and its result is no longer held.
+    Released,
+    /// It was handed over and no result came back: the client went
+    /// away, or the call failed on the way. It may have had its effect.
+    Unknown,
+}
+
+struct MadeCall {
+    call_id: String,
+    outcome: tokio::sync::watch::Sender<Outcome>,
+}
+
+/// Every call a session handed to the agent, by [`call_key`].
+#[derive(Default)]
+struct MadeCalls {
+    calls: HashMap<String, Arc<MadeCall>>,
+    /// The results held, oldest first, with their sizes.
+    held: VecDeque<(Arc<MadeCall>, usize)>,
+    held_bytes: usize,
+}
+
+impl MadeCalls {
+    fn answered(&mut self, made: &Arc<MadeCall>, result: &serde_json::Value, size: usize) {
+        made.outcome
+            .send_replace(Outcome::Answered(Arc::new(result.clone())));
+        self.held.push_back((made.clone(), size));
+        self.held_bytes += size;
+        while self.held_bytes > MAX_HELD_RESULTS {
+            let Some((oldest, size)) = self.held.pop_front() else {
+                break;
+            };
+            oldest.outcome.send_replace(Outcome::Released);
+            self.held_bytes -= size;
+        }
+    }
+}
+
+/// The one run of a call. Dropped before an answer, it leaves the
+/// outcome unknown, and the call is still not run again.
+struct FirstRun {
+    calls: Arc<std::sync::Mutex<MadeCalls>>,
+    made: Arc<MadeCall>,
+}
+
+impl FirstRun {
+    fn answered(self, result: &serde_json::Value, size: usize) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .answered(&self.made, result, size);
+    }
+}
+
+impl Drop for FirstRun {
+    fn drop(&mut self) {
+        self.made.outcome.send_if_modified(|outcome| {
+            let running = matches!(outcome, Outcome::Running);
+            if running {
+                *outcome = Outcome::Unknown;
+            }
+            running
+        });
+    }
+}
+
+impl McpSession {
+    fn earlier(&self, key: &str) -> Option<Arc<MadeCall>> {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.calls.get(key).cloned()
+    }
+
+    /// Take the one run of the call `key` names, or the call that
+    /// already has it.
+    fn claim(&self, key: String, call_id: &str) -> Result<FirstRun, Arc<MadeCall>> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(earlier) = made.calls.get(&key) {
+            return Err(earlier.clone());
+        }
+        let call = Arc::new(MadeCall {
+            call_id: call_id.to_string(),
+            outcome: tokio::sync::watch::Sender::new(Outcome::Running),
+        });
+        made.calls.insert(key, call.clone());
+        Ok(FirstRun {
+            calls: self.made.clone(),
+            made: call,
+        })
+    }
+}
+
+/// `value` with every object's keys in order.
+fn canonical(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+            sorted
+                .into_iter()
+                .map(|(k, v)| (k.clone(), canonical(v)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }
+        serde_json::Value::Array(items) => items.iter().map(canonical).collect(),
+        other => other.clone(),
+    }
+}
+
+/// What makes two calls of one session the same call: the tool, the
+/// arguments, and the id of the tool use behind it, or the JSON-RPC
+/// id when the client sent none. An id alone does not: clients reuse
+/// them.
+fn call_key(
+    id: &serde_json::Value,
+    tool_use: Option<&str>,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> String {
+    let (kind, id) = match tool_use {
+        Some(tool_use) => ("tool_use", serde_json::json!(tool_use)),
+        None => ("json_rpc", id.clone()),
+    };
+    sha256_hex(
+        serde_json::json!([kind, id, tool, canonical(arguments)])
+            .to_string()
+            .as_bytes(),
+    )
 }
 
 /// The endpoint's state.
@@ -571,6 +713,7 @@ impl ProxyState {
                     .map(|def| (def.name.clone(), definition_hash(def)))
                     .collect(),
                 opened: Instant::now(),
+                made: Default::default(),
             },
         );
 
@@ -594,6 +737,75 @@ impl ProxyState {
             reply.headers_mut().insert(MCP_SESSION_HEADER, value);
         }
         reply
+    }
+
+    /// Answer a call the session already made with what became of it,
+    /// once that is known, and record the repeat. Nothing runs.
+    #[allow(clippy::too_many_arguments)]
+    async fn answer_repeat(
+        &self,
+        token: &ProxyToken,
+        session_id: &str,
+        session: &McpSession,
+        made: &MadeCall,
+        id: &serde_json::Value,
+        tool: &str,
+        body: &[u8],
+    ) -> Response<ReplyBody> {
+        let outcome = match made
+            .outcome
+            .subscribe()
+            .wait_for(|o| !matches!(o, Outcome::Running))
+            .await
+        {
+            Ok(outcome) => outcome.clone(),
+            Err(_) => Outcome::Unknown,
+        };
+        if let Err(e) = self.record(
+            &session.lane,
+            SessionEvent::ProxyToolRepeated {
+                call_id: made.call_id.clone(),
+                token_id: token.id.clone(),
+                agent_id: session.agent.clone(),
+                mcp_session: session_id.to_string(),
+                tool: tool.to_string(),
+                answered: matches!(outcome, Outcome::Answered(_)),
+                request_sha256: HashHex(sha256_hex(body)),
+                request_bytes: body.len() as u64,
+                identity: token.identity.clone(),
+            },
+        ) {
+            return self.refuse_tool(
+                &session.lane,
+                token,
+                Some(session_id),
+                Some(tool),
+                ProxyToolRefusal::RecordFailed,
+                StatusCode::OK,
+                id,
+                -32603,
+                &format!("the repeated call could not be recorded: {e}"),
+            );
+        }
+        let why = match outcome {
+            Outcome::Answered(result) => {
+                return json_reply(StatusCode::OK, &rpc_result(id, (*result).clone()));
+            }
+            Outcome::Released => "its result is no longer held here",
+            Outcome::Running | Outcome::Unknown => "whether it took effect is not known",
+        };
+        json_reply(
+            StatusCode::OK,
+            &rpc_error(
+                id,
+                -32603,
+                &format!(
+                    "this call was already made in this session and was not run again; {why}. \
+                     The session's rows for call {} say what is recorded of it",
+                    made.call_id
+                ),
+            ),
+        )
     }
 
     /// `tools/call`: check the call against what the session was shown,
@@ -663,6 +875,14 @@ impl ProxyState {
                 &format!("{shown_name} is not a tool this session was shown"),
             );
         };
+
+        let tool_use = tool_use_id(params);
+        let key = call_key(id, tool_use.as_deref(), &tool, &arguments);
+        if let Some(made) = session.earlier(&key) {
+            return self
+                .answer_repeat(token, session_id, session, &made, id, &tool, body)
+                .await;
+        }
 
         // The definition the call is made against is the one shown.
         let current = match endpoint.host.tools(&session.agent, &session.lane).await {
@@ -811,7 +1031,17 @@ impl ProxyState {
             }
         }
 
-        let call_id = tool_use_id(params).unwrap_or_else(|| format!("mcp-{}", random_hex(12)));
+        let call_id = tool_use.unwrap_or_else(|| format!("mcp-{}", random_hex(12)));
+        // Taken with nothing left to wait for before the call is handed
+        // over, so a call refused above can be sent again.
+        let run = match session.claim(key, &call_id) {
+            Ok(run) => run,
+            Err(made) => {
+                return self
+                    .answer_repeat(token, session_id, session, &made, id, &tool, body)
+                    .await;
+            }
+        };
         let allowed: BTreeSet<String> = session.shown.keys().cloned().collect();
         let sender = token.principal();
         let started = Instant::now();
@@ -844,13 +1074,12 @@ impl ProxyState {
             }
         };
 
-        let answer = rpc_result(
-            id,
-            serde_json::json!({
-                "content": [{ "type": "text", "text": result.output }],
-                "isError": !result.success,
-            }),
-        );
+        let answered = serde_json::json!({
+            "content": [{ "type": "text", "text": result.output }],
+            "isError": !result.success,
+        });
+        run.answered(&answered, result.output.len());
+        let answer = rpc_result(id, answered);
         let answer_bytes = answer.to_string().into_bytes();
         let response_sha256 = sha256_hex(&answer_bytes);
         if let Some(archive) = &self.archive
@@ -923,6 +1152,8 @@ mod tests {
         exchanges: Mutex<BTreeMap<String, String>>,
         /// The exchanged token each call was handed with.
         tokens: Mutex<Vec<Option<String>>>,
+        /// Set, a call is answered once this is notified.
+        hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     #[async_trait::async_trait]
@@ -956,6 +1187,10 @@ mod tests {
                 call.allowed.clone(),
                 call.sender.to_string(),
             ));
+            let hold = self.hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
             Ok(ToolResult {
                 output: format!("ran {} with {}", call.tool, call.arguments),
                 success: true,
@@ -1014,6 +1249,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             exchanges: Mutex::new(BTreeMap::new()),
             tokens: Mutex::new(Vec::new()),
+            hold: Mutex::new(None),
         });
         let sink = Arc::new(MemorySink::default());
         let state = Arc::new(ProxyState {
@@ -1119,13 +1355,15 @@ mod tests {
             answer.session.expect("a session id")
         }
 
+        /// A call of its own: each has a JSON-RPC id no other has.
         async fn call(&self, token: &str, session: &str, name: &str) -> Answer {
+            let id = random_hex(8);
             self.send(
                 token,
                 Some(session),
                 None,
                 &serde_json::json!({
-                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
                     "params": {"name": name, "arguments": {"path": "a.txt"}},
                 })
                 .to_string(),
@@ -1688,6 +1926,186 @@ mod tests {
         );
     }
 
+    fn call_body(id: serde_json::Value, path: &str, tool_use: Option<&str>) -> String {
+        let mut params = serde_json::json!({"name": "files_read", "arguments": {"path": path}});
+        if let Some(id) = tool_use {
+            params["_meta"] = serde_json::json!({"vendor/toolUseId": id});
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+            .to_string()
+    }
+
+    /// The same call sent twice in a session runs once, and the second
+    /// answer is the first one's result.
+    #[tokio::test]
+    async fn a_repeated_call_is_answered_with_the_first_result_and_does_not_run() {
+        let rig = rig().await;
+        let (_, value) = rig.token("laptop", &["files"]);
+        let session = rig.open(&value, Some("work")).await;
+        // With the tool use's id the JSON-RPC id is free to differ;
+        // without it the JSON-RPC id is the call's.
+        for (first, again) in [
+            (
+                call_body(7.into(), "a.txt", Some("toolu_01abc")),
+                call_body(8.into(), "a.txt", Some("toolu_01abc")),
+            ),
+            (
+                call_body(9.into(), "a.txt", None),
+                call_body(9.into(), "a.txt", None),
+            ),
+        ] {
+            let before = rig.host.calls.lock().unwrap().len();
+            let one = rig.send(&value, Some(&session), None, &first).await;
+            let two = rig.send(&value, Some(&session), None, &again).await;
+            assert_eq!(one.json["result"]["isError"], false);
+            assert_eq!(two.json["result"], one.json["result"]);
+            assert_eq!(rig.host.calls.lock().unwrap().len(), before + 1);
+        }
+        let lane = rig
+            .lanes()
+            .into_iter()
+            .find(|l| l.ends_with("-work"))
+            .unwrap();
+        let rows = rig.rows(&lane);
+        let ran: Vec<&String> = rows
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::ProxyToolCall { call_id, .. } => Some(call_id),
+                _ => None,
+            })
+            .collect();
+        let repeated: Vec<(&String, bool)> = rows
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::ProxyToolRepeated {
+                    call_id, answered, ..
+                } => Some((call_id, *answered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ran.len(), 2);
+        assert_eq!(repeated, vec![(ran[0], true), (ran[1], true)]);
+    }
+
+    /// An id used again for something else is another call, and so is
+    /// the same call in another session.
+    #[tokio::test]
+    async fn a_reused_id_with_other_arguments_or_another_session_is_a_call_of_its_own() {
+        let rig = rig().await;
+        let (_, value) = rig.token("laptop", &["files"]);
+        let one = rig.open(&value, None).await;
+        let two = rig.open(&value, None).await;
+        for (session, body) in [
+            (&one, call_body(1.into(), "a.txt", Some("toolu_1"))),
+            (&one, call_body(1.into(), "b.txt", Some("toolu_1"))),
+            (&one, call_body(1.into(), "a.txt", Some("toolu_2"))),
+            (&one, call_body(1.into(), "a.txt", None)),
+            (&one, call_body("1".into(), "a.txt", None)),
+            (&two, call_body(1.into(), "a.txt", Some("toolu_1"))),
+        ] {
+            rig.send(&value, Some(session), None, &body).await;
+        }
+        assert_eq!(rig.host.calls.lock().unwrap().len(), 6);
+    }
+
+    /// The order the client writes the arguments in does not make
+    /// another call.
+    #[test]
+    fn the_key_of_a_call_reads_its_arguments_in_one_order() {
+        let key = |arguments: &str| {
+            call_key(
+                &1.into(),
+                None,
+                "mcp_files_read",
+                &serde_json::from_str(arguments).unwrap(),
+            )
+        };
+        assert_eq!(
+            key(r#"{"a": {"x": 1, "y": [2]}, "b": 3}"#),
+            key(r#"{"b": 3, "a": {"y": [2], "x": 1}}"#)
+        );
+        assert_ne!(key(r#"{"a": [1, 2]}"#), key(r#"{"a": [2, 1]}"#));
+    }
+
+    /// Wait until the host has been handed `n` calls.
+    async fn handed(rig: &Rig, n: usize) {
+        for _ in 0..200 {
+            if rig.host.calls.lock().unwrap().len() == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the host was not handed {n} calls");
+    }
+
+    /// A repeat sent while the first is still running waits for it.
+    #[tokio::test]
+    async fn a_repeat_of_a_call_still_running_waits_for_its_result() {
+        let rig = rig().await;
+        let (_, value) = rig.token("laptop", &["files"]);
+        let session = rig.open(&value, None).await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *rig.host.hold.lock().unwrap() = Some(hold.clone());
+        let body = call_body(1.into(), "a.txt", Some("toolu_1"));
+        let (one, two, ()) = tokio::join!(
+            rig.send(&value, Some(&session), None, &body),
+            rig.send(&value, Some(&session), None, &body),
+            async {
+                handed(&rig, 1).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                hold.notify_one();
+            }
+        );
+        assert_eq!(one.json["result"]["isError"], false);
+        assert_eq!(one.json, two.json);
+        assert_eq!(rig.host.calls.lock().unwrap().len(), 1);
+    }
+
+    /// A client that goes away before the answer and sends the call
+    /// again is told it was made, and it is not made a second time.
+    #[tokio::test]
+    async fn a_call_whose_client_went_away_is_not_run_again() {
+        let rig = rig().await;
+        let (_, value) = rig.token("laptop", &["files"]);
+        let session = rig.open(&value, None).await;
+        *rig.host.hold.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let body = call_body(1.into(), "a.txt", Some("toolu_1"));
+        tokio::select! {
+            _ = rig.send(&value, Some(&session), None, &body) => panic!("answered"),
+            () = handed(&rig, 1) => {}
+        }
+        let again = tokio::time::timeout(
+            Duration::from_secs(10),
+            rig.send(&value, Some(&session), None, &body),
+        )
+        .await
+        .expect("the repeat is answered");
+        let said = again.json["error"]["message"].as_str().unwrap_or_default();
+        assert!(said.contains("was not run again"), "{}", again.body);
+        assert_eq!(rig.host.calls.lock().unwrap().len(), 1);
+    }
+
+    /// Past the bytes a session holds, the oldest result goes and the
+    /// call is still known to have been made.
+    #[test]
+    fn a_released_result_leaves_the_call_made() {
+        let mut calls = MadeCalls::default();
+        let made: Vec<Arc<MadeCall>> = (0..2)
+            .map(|n| {
+                Arc::new(MadeCall {
+                    call_id: n.to_string(),
+                    outcome: tokio::sync::watch::Sender::new(Outcome::Running),
+                })
+            })
+            .collect();
+        for call in &made {
+            calls.answered(call, &serde_json::json!({}), MAX_HELD_RESULTS / 2 + 1);
+        }
+        assert!(matches!(*made[0].outcome.borrow(), Outcome::Released));
+        assert!(matches!(*made[1].outcome.borrow(), Outcome::Answered(_)));
+        assert!(calls.held_bytes <= MAX_HELD_RESULTS);
+    }
+
     #[tokio::test]
     async fn a_call_runs_under_the_agent_and_is_recorded_with_both_bodies() {
         let rig = rig().await;
@@ -2059,6 +2477,7 @@ mod tests {
                     listing: held.listing.clone(),
                     shown: held.shown.clone(),
                     opened,
+                    made: held.made.clone(),
                 }),
             );
         }

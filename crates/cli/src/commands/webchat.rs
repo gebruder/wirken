@@ -7003,6 +7003,7 @@ pub fn session_events(
             SessionEvent::ProxyRefused { .. } => None,
             SessionEvent::ProxyToolsListed { .. } => None,
             SessionEvent::ProxyToolCall { .. } => None,
+            SessionEvent::ProxyToolRepeated { .. } => None,
             SessionEvent::ProxyToolRefused { .. } => None,
             SessionEvent::ProxyTokenExchanged { .. } => None,
             SessionEvent::ProxyRunStarted { .. } => None,
