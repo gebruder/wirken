@@ -1263,23 +1263,14 @@ impl AgentFactory {
         // A sub-agent session carries its own clamp. Replaying it
         // means a child woken from its session alone comes back
         // constrained, on crash recovery and on offline verify
-        // alike. A read failure leaves the agent unclamped, which is
-        // the wrong direction, so it is loud rather than silent. A
-        // spawn has no row to replay: it binds the agent once this
-        // returns.
-        if binding == BindingSource::Replay
-            && let Err(err) =
-                replay_subagent_binding(&mut agent, &self.session_log, session_id, self.purpose)
-        {
-            if matches!(err, wirken_audit::AuditError::LockPoisoned) {
-                return Err(AgentError::Wake(err.to_string()));
-            }
-            tracing::error!(
-                session_id,
-                error = %err,
-                "factory: failed to replay the sub-agent binding; this agent is NOT clamped \
-                 to its parent's ceiling"
-            );
+        // alike. A read failure would leave the agent unclamped, so
+        // it fails the wake. A spawn has no row to replay: it binds
+        // the agent once this returns.
+        if binding == BindingSource::Replay {
+            replay_subagent_binding(&mut agent, &self.session_log, session_id, self.purpose)
+                .map_err(|e| {
+                    AgentError::Wake(format!("the sub-agent's limits could not be read: {e}"))
+                })?;
         }
         if let Some(org) = &self.org_permissions {
             agent.set_org_permissions(org.clone());
@@ -1610,6 +1601,10 @@ fn replay_phase_overlay(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "wake_read_tests.rs"]
+mod wake_read_tests;
 
 #[cfg(test)]
 mod replay_tests {
