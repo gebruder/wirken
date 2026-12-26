@@ -131,6 +131,7 @@ impl SandboxChain {
                 adapter_id: None,
                 sender_id: None,
                 sandbox,
+                allowed_by: None,
             },
         );
         outcome
@@ -1547,6 +1548,8 @@ fn record_signoff(chain: &RunChain, summary: &str, answer: &Signoff) -> Result<u
             exec_location: None,
             approver_display: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         },
         Signoff::Declined(reason) => SessionEvent::PermissionDenied {
             tool: "lyrik".to_string(),
@@ -1562,6 +1565,7 @@ fn record_signoff(chain: &RunChain, summary: &str, answer: &Signoff) -> Result<u
             exec_location: None,
             denied_by: None,
             denier_display: None,
+            call_id: None,
         },
     };
     let handle = chain

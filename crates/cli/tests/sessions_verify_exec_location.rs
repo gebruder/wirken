@@ -45,6 +45,8 @@ fn write_session(data: &Path, ran: (SandboxModeLabel, SandboxRuntimeLabel)) {
             }),
             approver_display: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         },
     )
     .unwrap();
@@ -69,6 +71,7 @@ fn write_session(data: &Path, ran: (SandboxModeLabel, SandboxRuntimeLabel)) {
             agent_id: "narrow".into(),
             adapter_id: None,
             sender_id: None,
+            allowed_by: None,
         },
     )
     .unwrap();

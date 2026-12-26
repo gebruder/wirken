@@ -46,6 +46,8 @@ pub struct PermissionDenialContext {
     /// What an `exec` approved now would reach on the network, as the
     /// gateway decides it for this call. `None` for every other tool.
     pub exec_network: Option<String>,
+    /// The id of the call, for the rows a decision on it writes.
+    pub call_id: Option<String>,
 }
 
 impl std::fmt::Display for PermissionDenialContext {

@@ -485,6 +485,7 @@ impl SandboxEgressContext {
             assistant_text: None,
             exec_location: None,
             exec_network: None,
+            call_id: None,
         };
         let approved = matches!(
             gate.request_approval(&ctx).await,

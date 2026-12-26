@@ -578,8 +578,9 @@ pub struct Agent {
     /// way in [`Self::run_tool_for_client`], sent on that call's MCP
     /// request and on no other. `None` between such calls.
     client_exchanged: Option<wirken_mcp_proxy::wire::ExchangedToken>,
-    /// The id of the tool call being run, while it runs: an MCP call
-    /// hands it to the proxy with the session's id.
+    /// The id of the tool call being run, while it runs: the rows the
+    /// call writes carry it, and an MCP call hands it to the proxy with
+    /// the session's id.
     tool_call_in_flight: Option<String>,
     /// Effective per-skill permissions for this agent, computed at
     /// `attach_skills` time as the union of every loaded skill's
@@ -633,6 +634,8 @@ pub struct Agent {
     approval_gate: Option<Arc<dyn crate::approval_gate::ApprovalGate>>,
     /// The `denial_reason` a refusal with no gate attached records.
     unmediated_denial_reason: Option<String>,
+    /// What allowed the call named beside it, for its result's row.
+    current_allowed: Option<(String, wirken_audit::AllowedBy)>,
     /// Subscription to the active turn's stop and session-cancel
     /// watches, checked synchronously before every model call and
     /// before `LlmRequest` is written.
@@ -891,6 +894,7 @@ pub(crate) fn tool_result_row(
     result: &crate::tool::ToolResult,
     agent_id: String,
     inbound: &InboundContext,
+    allowed_by: Option<wirken_audit::AllowedBy>,
 ) -> SessionEvent {
     SessionEvent::ToolResult {
         call_id: call_id.to_string(),
@@ -901,6 +905,7 @@ pub(crate) fn tool_result_row(
         adapter_id: inbound.adapter_id.clone(),
         sender_id: inbound.sender_id.clone(),
         sandbox: result.sandbox.clone(),
+        allowed_by,
     }
 }
 
@@ -1043,6 +1048,7 @@ impl Agent {
             egress_dispatcher: Arc::new(wirken_gateway::egress_dispatcher::NoopEgressDispatcher),
             approval_gate: None,
             unmediated_denial_reason: None,
+            current_allowed: None,
             active_turn_stop: None,
             max_turn_runtime: None,
             active_turn_clock: None,
@@ -1173,6 +1179,7 @@ impl Agent {
             egress_dispatcher: Arc::new(wirken_gateway::egress_dispatcher::NoopEgressDispatcher),
             approval_gate: None,
             unmediated_denial_reason: None,
+            current_allowed: None,
             active_turn_stop: None,
             max_turn_runtime: None,
             active_turn_clock: None,
@@ -1242,6 +1249,7 @@ impl Agent {
                 adapter_id: None,
                 sender_id: None,
                 sandbox: None,
+                allowed_by: None,
             };
             log.append(handle, TrustLevel::Tool, event)
                 .map_err(|e| AgentError::SessionLog(e.to_string()))?;
@@ -1400,6 +1408,10 @@ impl Agent {
             result,
             self.audited_agent_id(),
             &self.current_inbound,
+            self.current_allowed
+                .as_ref()
+                .filter(|(call, _)| call == call_id)
+                .map(|(_, by)| by.clone()),
         )
     }
 
@@ -2398,6 +2410,7 @@ impl Agent {
                         },
                         method: None,
                         host: None,
+                        call_id: None,
                     },
                 )?;
                 Err(AgentError::PermissionDenied(format!(
@@ -2415,6 +2428,7 @@ impl Agent {
                         denied_reason: SkillDeniedReason::Profile,
                         method: None,
                         host: None,
+                        call_id: None,
                     },
                 )?;
                 Err(AgentError::PermissionDenied(format!(
@@ -4959,19 +4973,27 @@ impl Agent {
         name: &str,
         arguments: &str,
     ) -> Result<crate::tool::ToolResult, AgentError> {
-        self.execute_approved_tool(name, arguments, None).await
+        self.execute_approved_tool(name, arguments, None, None)
+            .await
     }
 
     /// [`Self::execute_tool`], with the action an operator approved for
     /// this call, if one did. The approval is an argument and is stored
     /// nowhere, so it ends with the call and covers the arguments the
-    /// operator was shown.
+    /// operator was shown. `grant` is the id its row gave it.
     async fn execute_approved_tool(
         &mut self,
         name: &str,
         arguments: &str,
         approved: Option<&wirken_gateway::permissions::Action>,
+        grant: Option<&str>,
     ) -> Result<crate::tool::ToolResult, AgentError> {
+        // What allows the call, once something does.
+        let mut allowed: Option<wirken_audit::AllowedBy> = None;
+        let one_shot = || wirken_audit::AllowedBy {
+            kind: wirken_audit::GrantKind::OneShot,
+            id: grant.map(str::to_string),
+        };
         // A session replay dispatches nothing, not even the in-process
         // intercepts below; it re-runs recorded reads itself.
         if matches!(self.permissions, ToolGate::ReplayOnly) {
@@ -5050,6 +5072,7 @@ impl Agent {
                         },
                         method: None,
                         host: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
@@ -5072,6 +5095,7 @@ impl Agent {
                         denied_reason: SkillDeniedReason::Profile,
                         method: None,
                         host: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
@@ -5103,6 +5127,7 @@ impl Agent {
                     denied_reason: SkillDeniedReason::Profile,
                     method: Some(refusal.method),
                     host: refusal.host,
+                    call_id: self.tool_call_in_flight.clone(),
                 },
             )?;
             return Ok(crate::tool::ToolResult {
@@ -5172,9 +5197,11 @@ impl Agent {
                             assistant_text: self.current_assistant_text.clone(),
                             exec_location: None,
                             exec_network: None,
+                            call_id: self.tool_call_in_flight.clone(),
                         },
                     )));
                 }
+                allowed = Some(one_shot());
             }
         }
 
@@ -5197,6 +5224,7 @@ impl Agent {
                         denied_reason: SkillDeniedReason::Profile,
                         method: None,
                         host: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
@@ -5235,6 +5263,7 @@ impl Agent {
                             },
                             method: None,
                             host: None,
+                            call_id: self.tool_call_in_flight.clone(),
                         },
                     )?;
                     return Ok(crate::tool::ToolResult {
@@ -5266,6 +5295,7 @@ impl Agent {
                             denied_reason: SkillDeniedReason::Profile,
                             method: None,
                             host: None,
+                            call_id: self.tool_call_in_flight.clone(),
                         },
                     )?;
                     return Ok(crate::tool::ToolResult {
@@ -5326,6 +5356,7 @@ impl Agent {
                         exec_location: None,
                         denied_by: None,
                         denier_display: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
@@ -5367,6 +5398,7 @@ impl Agent {
                     exec_location: None,
                     denied_by: None,
                     denier_display: None,
+                    call_id: self.tool_call_in_flight.clone(),
                 },
             )?;
             return Ok(crate::tool::ToolResult {
@@ -5440,6 +5472,7 @@ impl Agent {
                         exec_location: None,
                         denied_by: None,
                         denier_display: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 return Ok(crate::tool::ToolResult {
@@ -5474,6 +5507,7 @@ impl Agent {
                             exec_location: None,
                             denied_by: None,
                             denier_display: None,
+                            call_id: self.tool_call_in_flight.clone(),
                         },
                     )?;
                     return Ok(crate::tool::ToolResult {
@@ -5488,16 +5522,19 @@ impl Agent {
                         sandbox: None,
                     });
                 }
-                let check = {
+                let (check, by) = {
                     let store = perms.lock().map_err(|e| {
                         AgentError::PermissionDenied(format!("permission store lock: {e}"))
                     })?;
                     store
-                        .check(&action, &self.id, self.agent_id.as_deref())
+                        .check_naming_grant(&action, &self.id, self.agent_id.as_deref())
                         .map_err(|e| {
                             AgentError::PermissionDenied(format!("permission check failed: {e}"))
                         })?
                 };
+                if by.is_some() && allowed.is_none() {
+                    allowed = by;
+                }
                 if let PermissionCheck::NeedsApproval { tier, lapsed_at } = check {
                     // A grant was there and its window had closed.
                     // The store dropped the row and handed back the
@@ -5539,9 +5576,11 @@ impl Agent {
                                 assistant_text: self.current_assistant_text.clone(),
                                 exec_location: (name == "exec").then(|| self.tools.exec_location()),
                                 exec_network: (name == "exec").then(|| self.tools.exec_network()),
+                                call_id: self.tool_call_in_flight.clone(),
                             },
                         )));
                     }
+                    allowed = Some(one_shot());
                 }
             }
         }
@@ -5581,6 +5620,7 @@ impl Agent {
                         decision,
                         adapter_id: self.current_inbound.adapter_id.clone(),
                         sender_id: self.current_inbound.sender_id.clone(),
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
             }
@@ -5615,6 +5655,8 @@ impl Agent {
             );
         }
 
+        self.current_allowed = self.tool_call_in_flight.clone().zip(allowed);
+
         // MCP tool names are prefixed `mcp_{server}_{tool}` by the proxy.
         // Route them straight to the proxy client. Unlike the legacy
         // in-process registry, the proxy's "tool not found" is a typed
@@ -5640,6 +5682,7 @@ impl Agent {
                     cost_usd_micros = cost,
                     "budget ceiling reached; refusing the call"
                 );
+                self.current_allowed = None;
                 return Ok(crate::tool::ToolResult {
                     output: block_msg,
                     success: false,
@@ -5764,6 +5807,7 @@ impl Agent {
                         denied_reason,
                         host: method.is_some().then(|| denied.host.clone()),
                         method,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 Ok(crate::tool::ToolResult {
@@ -5810,6 +5854,7 @@ impl Agent {
             call.name,
             truncate(&call.arguments, 100)
         );
+        self.current_allowed = None;
         let result = match self.execute_tool(&call.name, &call.arguments).await {
             Ok(result) => result,
             Err(AgentError::PermissionDeniedCtx(ctx)) => {
@@ -5925,6 +5970,7 @@ impl Agent {
                         decision,
                         adapter_id: self.current_inbound.adapter_id.clone(),
                         sender_id: self.current_inbound.sender_id.clone(),
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
             }
@@ -6121,6 +6167,7 @@ impl Agent {
                     exec_location: ctx.exec_location.clone(),
                     denied_by: None,
                     denier_display: None,
+                    call_id: self.tool_call_in_flight.clone(),
                 },
             )?;
             let output = format!(
@@ -6162,13 +6209,14 @@ impl Agent {
 
         match outcome {
             Some(crate::approval_gate::ApprovalOutcome::Approved { actor }) => {
+                let mut grant = None;
                 if let Some(src) = source.clone() {
                     // Verified identity, else the surface label.
                     let approved_by = actor
                         .as_ref()
                         .map(|a| a.id.clone())
                         .unwrap_or_else(|| approved_by_label(&src));
-                    if let Err(e) = wirken_gateway::permissions::emit_operator_approval(
+                    match wirken_gateway::permissions::emit_operator_approval(
                         &ctx.action.approval_key(),
                         &ctx.agent_id,
                         &approved_by,
@@ -6179,11 +6227,13 @@ impl Agent {
                         self.current_inbound.adapter_id.as_deref(),
                         self.current_inbound.sender_id.as_deref(),
                         ctx.exec_location.as_ref(),
+                        Some(&call.id),
                     ) {
-                        tracing::warn!(
+                        Ok(id) => grant = Some(id),
+                        Err(e) => tracing::warn!(
                             error = %e,
                             "failed to emit operator-approval audit row; proceeding with retry",
-                        );
+                        ),
                     }
                 }
                 tracing::info!(
@@ -6197,7 +6247,12 @@ impl Agent {
                 // and the retry), fall through to the no-gate-this-
                 // time branch by clearing the gate temporarily.
                 match self
-                    .execute_approved_tool(&call.name, &call.arguments, Some(&ctx.action))
+                    .execute_approved_tool(
+                        &call.name,
+                        &call.arguments,
+                        Some(&ctx.action),
+                        grant.as_deref(),
+                    )
                     .await
                 {
                     Ok(result) => Ok(result),
@@ -6253,6 +6308,7 @@ impl Agent {
                         exec_location: ctx.exec_location.clone(),
                         denied_by,
                         denier_display,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 let output = match reason.as_deref() {
@@ -6294,6 +6350,7 @@ impl Agent {
                         exec_location: ctx.exec_location.clone(),
                         denied_by: None,
                         denier_display: None,
+                        call_id: self.tool_call_in_flight.clone(),
                     },
                 )?;
                 denials.push(ctx);
@@ -6342,6 +6399,7 @@ impl Agent {
                 exec_location: None,
                 denied_by: None,
                 denier_display: None,
+                call_id: self.tool_call_in_flight.clone(),
             },
         )?;
         Ok(())

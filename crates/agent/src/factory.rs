@@ -1382,6 +1382,7 @@ fn replay_session_scoped_approvals(
                 approved_by,
                 scope: ApprovalScopeKind::Session,
                 session_id: Some(sid),
+                grant_id,
                 ..
             } => {
                 store.restore_session_scoped_approval(
@@ -1390,6 +1391,7 @@ fn replay_session_scoped_approvals(
                     approved_by,
                     sid,
                     stored.ts,
+                    grant_id,
                 );
             }
             SessionEvent::SessionScopedApprovalsCleared {
@@ -1742,6 +1744,8 @@ mod replay_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -1911,6 +1915,8 @@ mod replay_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();

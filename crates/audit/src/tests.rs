@@ -697,6 +697,7 @@ mod session {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         }
     }
 
@@ -1191,6 +1192,7 @@ mod session {
                     exec_location: None,
                     denied_by: None,
                     denier_display: None,
+                    call_id: None,
                 },
             ),
             (
@@ -1274,6 +1276,7 @@ mod session {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         };
         log.append(&h, TrustLevel::Tool, event.clone()).unwrap();
         log.append(&h, TrustLevel::Tool, event).unwrap();
@@ -1450,6 +1453,7 @@ mod session {
                 exec_location: None,
                 denied_by: None,
                 denier_display: None,
+                call_id: None,
             },
         )
         .unwrap();
@@ -1510,6 +1514,8 @@ mod session {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -1875,6 +1881,7 @@ mod session {
                     decision,
                     adapter_id: None,
                     sender_id: None,
+                    call_id: None,
                 },
             )
             .unwrap();
@@ -1962,6 +1969,7 @@ mod session {
                 },
                 adapter_id: None,
                 sender_id: None,
+                call_id: None,
             },
         )
         .unwrap();
@@ -3796,6 +3804,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         },
         SessionEvent::HttpRequest {
             method: String::new(),
@@ -3867,6 +3876,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             exec_location: None,
             denied_by: None,
             denier_display: None,
+            call_id: None,
         },
         SessionEvent::PermissionApproved {
             action_key: String::new(),
@@ -3882,6 +3892,8 @@ fn every_session_event() -> Vec<SessionEvent> {
             exec_location: None,
             approver_display: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         },
         SessionEvent::PermissionRevoked {
             action_key: String::new(),
@@ -3944,6 +3956,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             adapter_id: None,
             sender_id: None,
             channel: None,
+            grant_id: None,
         },
         SessionEvent::PermissionGrantExpired {
             action_key: String::new(),
@@ -3993,6 +4006,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             denied_reason: SkillDeniedReason::Profile,
             method: None,
             host: None,
+            call_id: None,
         },
         SessionEvent::PerspectiveSkipped {
             run_id: String::new(),
@@ -4143,6 +4157,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             decision: HookDecision::Allow,
             adapter_id: None,
             sender_id: None,
+            call_id: None,
         },
         SessionEvent::EgressHookDispatched {
             hook_id: String::new(),
@@ -4151,6 +4166,7 @@ fn every_session_event() -> Vec<SessionEvent> {
             decision: EgressDecision::Allow,
             adapter_id: None,
             sender_id: None,
+            call_id: None,
         },
         SessionEvent::ToolOutputRedacted {
             call_id: String::new(),
@@ -4913,6 +4929,7 @@ fn find_permission_denials_matches_on_the_logical_agent_id() {
             exec_location: None,
             denied_by: None,
             denier_display: None,
+            call_id: None,
         },
     )
     .unwrap();
@@ -5190,6 +5207,8 @@ fn legacy_view_projects_native_session_payloads_into_detail() {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();

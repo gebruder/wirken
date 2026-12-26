@@ -133,6 +133,7 @@ impl ApprovalGate for SseApprovalGate {
             prompt_conversation: None,
             deadline,
             exec_network: ctx.exec_network.clone(),
+            call_id: ctx.call_id.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -234,6 +235,7 @@ mod tests {
             assistant_text: None,
             exec_location: None,
             exec_network: None,
+            call_id: None,
         }
     }
 

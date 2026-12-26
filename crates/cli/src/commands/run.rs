@@ -3917,6 +3917,7 @@ fn record_withdrawn_approvals(
             exec_location: None,
             denied_by: None,
             denier_display: None,
+            call_id: request.call_id.clone(),
         };
         match log.append(&handle, wirken_audit::TrustLevel::System, row) {
             Ok(_) => written += 1,
@@ -5368,6 +5369,7 @@ async fn ask_egress(
         exec_network: None,
         prompt_conversation: None,
         deadline,
+        call_id: None,
     });
     let decision = tokio::time::timeout_at(deadline.into(), rx).await;
     let (allowed, decided_by) = match decision {
@@ -7383,6 +7385,7 @@ mod agent_stop_tests {
             prompt_conversation: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
             exec_network: None,
+            call_id: None,
         }
     }
 
@@ -7452,6 +7455,7 @@ mod stop_record_tests {
             prompt_conversation: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
             exec_network: None,
+            call_id: None,
         });
         let withdrawn = queue.withdraw_all();
         assert_eq!(record_withdrawn_approvals(&log, &withdrawn), 1);
@@ -11068,6 +11072,7 @@ mod approver_removed_mid_run_tests {
             prompt_conversation: posted_in.map(str::to_string),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
             exec_network: None,
+            call_id: None,
         }
     }
 

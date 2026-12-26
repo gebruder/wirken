@@ -5371,6 +5371,7 @@ async fn route_decision(
                 &detail.session_id,
                 &actor,
                 wirken_audit::ApprovalSource::Sse,
+                detail.call_id.as_deref(),
                 shared.factory.session_log().as_ref(),
             )
             .map(|_| ())
@@ -9517,6 +9518,7 @@ mod tests {
                     adapter_id: None,
                     sender_id: None,
                     sandbox: None,
+                    allowed_by: None,
                 },
             ),
             (
@@ -9535,6 +9537,7 @@ mod tests {
                     exec_location: None,
                     denied_by: None,
                     denier_display: None,
+                    call_id: None,
                 },
             ),
             (
@@ -9616,6 +9619,8 @@ mod tests {
                     exec_location: None,
                     approver_display: None,
                     channel: None,
+                    call_id: None,
+                    grant_id: None,
                 },
             ),
             (
@@ -9630,6 +9635,7 @@ mod tests {
                     adapter_id: Some("webchat".into()),
                     sender_id: None,
                     channel: None,
+                    grant_id: None,
                 },
             ),
             (
@@ -10022,6 +10028,7 @@ mod tests {
             prompt_conversation: None,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
             exec_network: None,
+            call_id: None,
         }
     }
 
@@ -13320,6 +13327,7 @@ mod tests {
             adapter_id: None,
             sender_id: None,
             sandbox,
+            allowed_by: None,
         };
         for (call, sandbox) in [
             (

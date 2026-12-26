@@ -1534,6 +1534,7 @@ mod tests {
             exec_location: None,
             session_id: String::new(),
             exec_network: None,
+            call_id: None,
         }
     }
 

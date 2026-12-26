@@ -80,6 +80,7 @@ impl ApprovalGate for CliApprovalGate {
             prompt_conversation: None,
             deadline,
             exec_network: ctx.exec_network.clone(),
+            call_id: ctx.call_id.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
         tracing::info!(
@@ -143,6 +144,7 @@ mod tests {
             exec_location: None,
             session_id: String::new(),
             exec_network: None,
+            call_id: None,
         }
     }
 

@@ -119,6 +119,8 @@ pub struct PendingRequest {
     /// so a surface that counts down from it shows what the gate
     /// enforces.
     pub deadline: Instant,
+    /// The id of the call, for the rows a decision on it writes.
+    pub call_id: Option<String>,
 }
 
 /// Per-entry shape kept in the queue. The receiver half of the
@@ -191,6 +193,8 @@ pub struct PendingDetail {
     pub exec_location: Option<String>,
     pub exec_runtime: Option<String>,
     pub exec_network: Option<String>,
+    /// See [`PendingRequest::call_id`].
+    pub call_id: Option<String>,
     /// Where the prompt was posted; see [`PendingRequest::prompt_conversation`].
     pub prompt_conversation: Option<String>,
     pub requested_at: Timestamp,
@@ -361,6 +365,7 @@ impl PendingApprovalQueue {
             exec_location: e.request.exec_location.clone(),
             exec_runtime: e.request.exec_runtime.clone(),
             exec_network: e.request.exec_network.clone(),
+            call_id: e.request.call_id.clone(),
             prompt_conversation: e.request.prompt_conversation.clone(),
             requested_at: e.requested_at,
             age_seconds: now.saturating_duration_since(e.requested_instant).as_secs(),
@@ -414,6 +419,7 @@ mod tests {
             prompt_conversation: None,
             deadline: Instant::now() + Duration::from_secs(300),
             exec_network: None,
+            call_id: None,
         }
     }
 

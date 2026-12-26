@@ -60,6 +60,7 @@ fn pending(queue: &PendingApprovalQueue) -> String {
         prompt_conversation: None,
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
         exec_network: None,
+        call_id: None,
     });
     id
 }

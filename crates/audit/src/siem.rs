@@ -2327,6 +2327,7 @@ mod identity_tests {
             exec_location: None,
             denied_by: denied_by.map(str::to_string),
             denier_display: Some("davi".into()),
+            call_id: None,
         };
         let approved = SessionEvent::PermissionApproved {
             action_key: "shell:ls".into(),
@@ -2342,6 +2343,8 @@ mod identity_tests {
             expires_at: None,
             exec_location: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         };
         let refused = SessionEvent::PermissionApprovalRefused {
             request_id: "req-1".into(),
@@ -2440,6 +2443,8 @@ mod identity_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
             SessionEvent::PermissionRenewed {
                 action_key: "shell:ls".into(),
@@ -2451,6 +2456,7 @@ mod identity_tests {
                 adapter_id: Some("slack".into()),
                 sender_id: Some("U123".into()),
                 channel: None,
+                grant_id: None,
             },
             // `denied_via` and `trigger` on a denial, neither of them
             // an identity either.
@@ -2468,6 +2474,7 @@ mod identity_tests {
                 exec_location: None,
                 denied_by: None,
                 denier_display: None,
+                call_id: None,
             },
             // `actor_id` on a bridged legacy row.
             SessionEvent::AuditLegacy {
@@ -2574,6 +2581,7 @@ mod identity_tests {
                     adapter_id: adapter(),
                     sender_id: sender(),
                     sandbox: None,
+                    allowed_by: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -2670,6 +2678,7 @@ mod identity_tests {
                     exec_location: None,
                     denied_by: None,
                     denier_display: None,
+                    call_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -2690,6 +2699,8 @@ mod identity_tests {
                     exec_location: None,
                     approver_display: None,
                     channel: None,
+                    call_id: None,
+                    grant_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -2733,6 +2744,7 @@ mod identity_tests {
                     adapter_id: adapter(),
                     sender_id: sender(),
                     channel: None,
+                    grant_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -2787,6 +2799,7 @@ mod identity_tests {
                     denied_reason: SkillDeniedReason::Profile,
                     method: None,
                     host: None,
+                    call_id: None,
                 },
                 None,
                 None,
@@ -2872,6 +2885,7 @@ mod identity_tests {
                     decision: HookDecision::Allow,
                     adapter_id: adapter(),
                     sender_id: sender(),
+                    call_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -2885,6 +2899,7 @@ mod identity_tests {
                     decision: EgressDecision::Allow,
                     adapter_id: adapter(),
                     sender_id: sender(),
+                    call_id: None,
                 },
                 Some("slack"),
                 Some("U123"),
@@ -3314,6 +3329,7 @@ mod identity_tests {
             adapter_id: None,
             sender_id: None,
             sandbox,
+            allowed_by: None,
         };
 
         let docker = typed_summary(&row(Some(SandboxProvenance {
@@ -3416,6 +3432,7 @@ mod identity_tests {
                 asserted: false,
                 sanitizer_report: None,
             }),
+            allowed_by: None,
         };
         let wire = serde_json::to_string(&row).expect("serializes");
         assert!(wire.contains(r#""mode":"exec_only""#), "{wire}");
@@ -3444,6 +3461,7 @@ mod identity_tests {
                 asserted: false,
                 sanitizer_report: None,
             }),
+            allowed_by: None,
         };
         let wire = serde_json::to_string(&host).expect("serializes");
         assert!(!wire.contains("container_id"), "{wire}");

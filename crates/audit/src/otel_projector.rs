@@ -1656,6 +1656,7 @@ mod tests {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         }
     }
 

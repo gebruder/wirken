@@ -142,6 +142,7 @@ impl ApprovalGate for SlackApprovalGate {
             prompt_conversation: Some(conversation.clone()),
             deadline,
             exec_network: ctx.exec_network.clone(),
+            call_id: ctx.call_id.clone(),
         });
 
         let message = crate::approval_gate::channel_approval_request(
@@ -236,6 +237,7 @@ mod tests {
             assistant_text: Some("Checking.".into()),
             exec_location: None,
             exec_network: None,
+            call_id: None,
         }
     }
 

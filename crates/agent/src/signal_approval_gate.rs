@@ -143,6 +143,7 @@ impl ApprovalGate for SignalApprovalGate {
             prompt_conversation: Some(target_conversation.clone()),
             deadline,
             exec_network: ctx.exec_network.clone(),
+            call_id: ctx.call_id.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -222,6 +223,7 @@ mod tests {
             exec_location: None,
             session_id: String::new(),
             exec_network: None,
+            call_id: None,
         }
     }
 

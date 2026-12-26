@@ -41,17 +41,17 @@ the same detail, targeting the job id; the firing is not deferred.
 | `user_message` | `adapter_id`, `sender_id`, `inbound_id` | Inbound that triggered a turn. `None` for subagent recursion. |
 | `assistant_message` | `agent_id` | Final assistant text for a turn. |
 | `assistant_tool_calls` | `agent_id`, `adapter_id`, `sender_id` | Model requested one or more tool calls. `step` is the step of a run the calls were made for, as on the `llm_request` whose reply carried them, when the caller names one. Adapter and sender carry the originating channel so a SIEM need not join to the sibling `UserMessage`. `text` is what the model said in the same message as the calls; absent when it said nothing. `reasoning` is the reasoning the provider returned with that message; absent when it returned none. |
-| `tool_result` | `agent_id`, `adapter_id`, `sender_id` | Result of a tool call. `sandbox` says where an `exec` ran; absent for every tool that runs in the gateway's own process. |
+| `tool_result` | `agent_id`, `adapter_id`, `sender_id` | Result of a tool call. `sandbox` says where an `exec` ran; absent for every tool that runs in the gateway's own process. `allowed_by` says what let the call run: see [What let a call run](#what-let-a-call-run). |
 | `llm_request` | `agent_id`, `credential_id`, `sender_id` | Pre-call row carrying `messages_hash`, `tools_hash` and `tools_hash_version` for replay, and `request_bytes`, the size of the messages and tool definitions those hashes cover (`null` on Anthropic plan child turns, which record paired `llm_request` rows with no `credential_id` for each reported child call). `purpose` is absent for a turn of the conversation and names any other call: `compaction_summary` when trimmed messages are summarised, `tool_call_probe` for the Lyrik preflight; `sessions verify` replays turns only. `step` is the step of a run the call was made for, when the caller names one: a Lyrik run writes the walk's name on a walk's calls, `replay` on a replay's and `probe` on the preflight probe's. `credential_id` is the vault entry name, never the secret. `sender_id` is the platform-side human the call is on behalf of; `None` for CLI, cron and subagent sessions. |
 | `llm_response` | `agent_id`, `credential_id`, `sender_id` | Token usage, latency, and per-call cost. See [cost monitoring](cost-monitoring.md). `step` is the same value as on the `llm_request` it answers. |
 | `llm_request_failed` | `agent_id`, `credential_id`, `sender_id` | The model call an `llm_request` started failed: refused before it was sent, answered with an error status, or not sent or read. Written in place of the `llm_response`, with the same `request_id`, the error (cut to 1024 bytes; one carrying a stored secret is replaced by a notice naming the credential) and the latency. The turn ends with the error. Not forwarded by default; `warn` when an include list brings it. |
 | `budget_exceeded` | `agent_id`, `credential_id` | A budget ceiling reached. `action` is `alerted` or `blocked`. `model_time` is present when the ceiling is the model-time one, with `window_model_seconds` and `ceiling_model_seconds`; the USD fields then carry the window's USD spend and ceiling beside it, `0` where none is set. A USD row has no `model_time`. |
 | `http_fetch` | `agent_id`, `skill_name` | Egress through `EgressClient`. Host, URL, outcome, bytes, status. |
-| `permission_denied` | `agent_id` | Tier, org-policy or command-rule denial. Carries `tool`, `action_key`, `denial_source` (`tier`, `org_policy` or `command_rule`), and `tier` when the source is `Tier`. |
-| `permission_approved` / `permission_renewed` / `permission_grant_expired` / `permission_grant_pruned` | `agent_id` | Grant lifecycle. See [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
+| `permission_denied` | `agent_id` | Tier, org-policy or command-rule denial. Carries `tool`, `action_key`, `denial_source` (`tier`, `org_policy` or `command_rule`), and `tier` when the source is `Tier`, and the `call_id` of the call it refused. |
+| `permission_approved` / `permission_renewed` / `permission_grant_expired` / `permission_grant_pruned` | `agent_id` | Grant lifecycle. An approval of one call carries its `call_id`; an approval or renewal carries the `grant_id` it made. See [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
 | `permission_revoked` | `agent_id` | An operator removed a grant. Carries `revoked_by` and the `tier` and `expires_at` the row held. |
 | `permission_approval_refused` | `adapter_id`, `actor_id`, `channel` | A decision arrived from a caller the gate would not take it from. Written on the session that raised the request, or on the operator lane when the id matches no pending request. Carries `request_id`, `caller` and `reason`; see [permissions](permissions-and-identity.md#what-the-chain-records-about-a-grant). |
-| `skill_permission_denied` | `agent_id` | A per-skill profile denied an axis. For an `http_request`, carries `method` and `host` on every axis. See [egress](egress.md#the-http_request-gate). |
+| `skill_permission_denied` | `agent_id` | A per-skill profile denied an axis. For an `http_request`, carries `method` and `host` on every axis, and the `call_id` when a tool call was refused. See [egress](egress.md#the-http_request-gate). |
 | `sandbox_egress_verdict` / `sandbox_egress_unsupported` | `agent_id`, `channel`, `adapter_id`, `sender_id`, `mcp_server`, `call_id`, `session_id` | One row per sandbox egress request, allowed or not, from an `exec` or a contained MCP server. For a contained server's request, `call_id` and `session_id` name the tool call under way at the server and its lane, absent when none was. `method` is `CONNECT` for a tunnel or the verb of a plain HTTP request. See [egress](egress.md#audit). |
 | `exec_runtime_at_start` | none | One row per gateway start, on the `gateway-sandbox` session: the sandbox `mode`, the `runtime` an `exec` container is started with (`runsc`, or the daemon's default as it names it), whether it is `available`, the `reason` when it is not, and the `sidecar_runtime`. See [sandbox properties](sandbox-properties.md#no-silent-fallback). |
 | `exec_runtime_unavailable` | `agent_id`, `adapter_id`, `sender_id` | An `exec` refused because the runtime its mode names could not run a container. Carries `mode`, `runtime` and `reason`. The command ran nowhere. |
@@ -62,7 +62,7 @@ the same detail, targeting the job id; the firing is not deferred.
 | `read_sensitivity_exempted` | none | The agent's `exempt_exec_mcp_output` setting left `exempted` labels (`exec_output`, `mcp_output`) out of an `http_request` escalation decision, once per turn where it did. `still_escalated` is whether other labels sent the call to the operator anyway. See [egress](egress.md#the-http_request-gate). |
 | `read_sensitivity_observed` | none | The session read something of confidentiality label `sensitivity` for the first time, through `tool` (`spawn_subagent` for a child's labels). Every label but `aggregated_external` escalates the session's later `http_request` calls; a woken session takes its labels back from these rows. See [egress](egress.md#the-http_request-gate). |
 | `phase_entered` / `phase_exited` | `skill_id` | Skill-declared phase overlays. See [skills](skills.md#phase-boundaries). |
-| `hook_dispatched` / `egress_hook_dispatched` / `tool_output_redacted` | `hook_id`, `agent_id` | Operator hook outcomes. See [enforcement model](enforcement-model.md#veto-and-egress-hooks). |
+| `hook_dispatched` / `egress_hook_dispatched` / `tool_output_redacted` | `hook_id`, `agent_id` | Operator hook outcomes. A veto hook's row carries the `call_id` it judged. See [enforcement model](enforcement-model.md#veto-and-egress-hooks). |
 | `mcp_entry_verified` / `mcp_entry_refused` | `server_name`, `signer` | MCP entry signature check, and the stdio sandbox's refusals, on the `gateway-mcp` sentinel session. See [mcp](mcp.md#when-a-server-is-not-started). |
 | `mcp_server_sandboxed` / `mcp_server_unsandboxed` | `server_name`, `agent_id` | How a stdio MCP server started: in its container, with what it was given, or on the host, `mcp_server_unsandboxed` naming the confinement it runs under there in `floor`. See [mcp](mcp.md#sandbox-off). |
 | `mcp_server_exited` / `mcp_server_restart` / `mcp_server_restart_abandoned` | `server_name`, `agent_id` | A contained MCP server's container exiting, on its own or at shutdown, and being restarted. See [mcp](mcp.md#restarts). |
@@ -114,6 +114,32 @@ Windows. `$USER` is not read.
 Zirkel pipeline variants (`CandidateScored`, `CandidateLlmScored`,
 `CandidateKept`, `CandidateSkipped`, `ThemeNamed`, `InterestsEdited`,
 `PerspectiveSkipped`, `PerspectiveExpansion`) carry per-pipeline identity.
+
+### What let a call run
+
+Every row about one tool call carries its `call_id`: the
+`assistant_tool_calls` row that asked for it, a `permission_approved`,
+`permission_denied`, `skill_permission_denied` or `hook_dispatched` row
+written on the way, and its `tool_result`.
+
+`tool_result.allowed_by` names what the permission gate allowed the call on:
+
+| `kind` | Allowed by | `id` |
+|--------|------------|------|
+| `tier1` | The action needs no grant. | absent |
+| `stored` | A grant in the permission store. | the grant's |
+| `session` | A grant that lasts as long as its session. | the grant's |
+| `one_shot` | An operator's approval of this one call. | the approval's |
+
+`id` is the `grant_id` on the `permission_approved` or `permission_renewed`
+row that made the grant. A stored grant's row may be on another session,
+the operator's. A grant renewed or given again has a new id. The field is
+absent on a call the gate refused or withheld. A call the gate allowed and the
+tool then refused, such as a read outside the workspace, has the field and
+`success: false`.
+
+A row written before these fields has none of them, and its hash is
+unchanged.
 
 ### Fields added in 1.24.0
 

@@ -71,6 +71,7 @@ fn fixture_tool_result() -> SessionEvent {
         adapter_id: Some("slack".into()),
         sender_id: Some("U123".into()),
         sandbox: None,
+        allowed_by: None,
     }
 }
 
@@ -337,6 +338,7 @@ async fn a_dedup_receiver_keeps_the_rewound_rows_and_the_rows_after_the_rewind()
         adapter_id: None,
         sender_id: None,
         sandbox: None,
+        allowed_by: None,
     };
 
     let cfg = base_config(SiemTarget::Webhook);

@@ -130,6 +130,7 @@ impl ApprovalGate for TerminalApprovalGate {
             prompt_conversation: None,
             deadline,
             exec_network: ctx.exec_network.clone(),
+            call_id: ctx.call_id.clone(),
         };
         let (request_id, rx) = self.queue.register(request);
 
@@ -233,6 +234,7 @@ mod tests {
             exec_location: None,
             session_id: session_id.into(),
             exec_network: None,
+            call_id: None,
         }
     }
 

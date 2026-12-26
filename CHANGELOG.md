@@ -23,6 +23,10 @@ tagged.
   answered with the first one's result and does not run again. The repeat is a
   `proxy_tool_repeated` row
   ([proxy-mcp.md](docs/proxy-mcp.md#what-is-recorded)).
+- The result of an allowed call names the grant that allowed it, in
+  `allowed_by`, and approval, denial, skill-refusal and hook rows carry the
+  call's id ([audit-cli.md](docs/audit-cli.md#what-let-a-call-run)). The fields
+  are optional; existing chains verify unchanged.
 
 ## [3.6.9] - 2026-12-25
 

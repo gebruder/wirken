@@ -2530,6 +2530,7 @@ mod durability {
                     adapter_id: None,
                     sender_id: None,
                     sandbox: None,
+                    allowed_by: None,
                 },
             )
             .unwrap();
@@ -2985,6 +2986,7 @@ mod wake {
                 adapter_id: None,
                 sender_id: None,
                 sandbox: None,
+                allowed_by: None,
             },
         )
         .unwrap();
@@ -8185,6 +8187,7 @@ fn denial_context_display() {
         exec_location: None,
         session_id: String::new(),
         exec_network: None,
+        call_id: None,
     };
 
     let display = format!("{ctx}");
@@ -10657,6 +10660,7 @@ mod verify {
                 adapter_id: None,
                 sender_id: None,
                 sandbox: None,
+                allowed_by: None,
             },
         )
         .unwrap();
@@ -10974,6 +10978,7 @@ mod verify {
                     adapter_id: None,
                     sender_id: None,
                     sandbox: None,
+                    allowed_by: None,
                 },
             )
             .unwrap();
@@ -11027,6 +11032,7 @@ mod verify {
                     adapter_id: None,
                     sender_id: None,
                     sandbox: None,
+                    allowed_by: None,
                 },
             )
             .unwrap();
@@ -11077,6 +11083,7 @@ mod verify {
                     adapter_id: None,
                     sender_id: None,
                     sandbox: None,
+                    allowed_by: None,
                 },
             )
             .unwrap();
@@ -17563,6 +17570,7 @@ fn the_row_carries_what_the_dispatch_reported() {
             },
             "worker".into(),
             &inbound,
+            None,
         )
     };
     let provenance_of = |event| match event {
@@ -19718,6 +19726,8 @@ mod exec_location_disagreements {
             }),
             approver_display: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         }
     }
 
@@ -19740,6 +19750,7 @@ mod exec_location_disagreements {
             agent_id: "slackbot".into(),
             adapter_id: None,
             sender_id: None,
+            allowed_by: None,
         }
     }
 
@@ -25161,6 +25172,7 @@ mod an_approval_covers_one_call {
                 SESSION,
                 "webchat:bearer",
                 ApprovalSource::Sse,
+                None,
                 self.log.as_ref(),
             )
             .unwrap();
@@ -25260,5 +25272,286 @@ mod an_approval_covers_one_call {
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(asked[1].contains("ls -a"), "{asked:?}");
         assert!(!ran, "the call the operator declined did not run");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rows of one call share its id, and the result names what let the
+// call run. Read as JSON: the fields are what a reader of the chain gets.
+// ---------------------------------------------------------------------------
+mod a_calls_rows_name_the_call_and_its_grant {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::approval_gate::ApprovalOutcome;
+    use crate::approval_gate::test_support::ScriptedGate;
+    use serde_json::{Value, json};
+    use wirken_audit::{ApprovalSource, SessionEvent, SessionId};
+    use wirken_gateway::hook_dispatcher::{
+        DispatchedVeto, InternalDecision, VetoDispatcher, VetoOutcome,
+    };
+    use wirken_gateway::permissions::{ApprovalScope, PermissionStore};
+
+    const SESSION: &str = "default/terminal/one";
+
+    struct OneHook(InternalDecision);
+
+    #[async_trait::async_trait]
+    impl VetoDispatcher for OneHook {
+        async fn dispatch(&self, _: &str, _: &str, _: &str) -> VetoOutcome {
+            let denied = match &self.0 {
+                InternalDecision::Deny { reason } => Some(reason.clone()),
+                _ => None,
+            };
+            VetoOutcome {
+                per_hook: vec![DispatchedVeto {
+                    hook_id: "policy".into(),
+                    decision: self.0.clone(),
+                }],
+                all_allow: denied.is_none(),
+                first_deny_reason: denied,
+                any_timeout: false,
+                any_unavailable: false,
+            }
+        }
+    }
+
+    struct Rig {
+        agent: crate::runtime::Agent,
+        log: Arc<SqliteSessionLog>,
+        store: Arc<Mutex<PermissionStore>>,
+        _tmp: TempDir,
+    }
+
+    fn rig(outcomes: Vec<ApprovalOutcome>) -> Rig {
+        let tmp = TempDir::new().unwrap();
+        let log = Arc::new(SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap());
+        let store = crate::tests::test_permissions();
+        let mut agent = crate::runtime::Agent::new_with_sandbox(
+            SESSION.to_string(),
+            tmp.path().to_path_buf(),
+            LlmConfig {
+                provider: "custom".into(),
+                model: "unused".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                max_tokens: 256,
+                temperature: 0.0,
+                region: None,
+                tools_enabled: true,
+                context_window: 32_000,
+                auth: Default::default(),
+            },
+            Some("unused".into()),
+            None,
+            log.clone() as Arc<dyn SessionLog>,
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::Off,
+                ..Default::default()
+            },
+            store.clone(),
+        )
+        .unwrap();
+        agent.set_agent_id("default");
+        agent.set_approval_gate(Arc::new(ScriptedGate::new(outcomes)));
+        Rig {
+            agent,
+            log,
+            store,
+            _tmp: tmp,
+        }
+    }
+
+    impl Rig {
+        async fn call(&mut self, id: &str, tool: &str, arguments: Value) -> bool {
+            let allowed: BTreeSet<String> = [tool.to_string()].into();
+            self.agent
+                .run_tool_for_client(id, tool, &arguments, &allowed, "test", None)
+                .await
+                .expect("the call is answered")
+                .success
+        }
+
+        fn rows(&self) -> Vec<Value> {
+            self.log
+                .get_since(&self.log.handle_for(SessionId::new(SESSION)), 0)
+                .unwrap()
+                .into_iter()
+                .map(|r| serde_json::to_value::<SessionEvent>(r.event).unwrap())
+                .collect()
+        }
+
+        fn row(&self, kind: &str) -> Value {
+            let rows = self.rows();
+            rows.iter()
+                .rfind(|r| r["kind"] == kind)
+                .unwrap_or_else(|| panic!("no {kind} row: {rows:?}"))
+                .clone()
+        }
+    }
+
+    /// Grants `shell:ls` in `scope`, and returns the row's `grant_id`.
+    fn grant(rig: &Rig, scope: ApprovalScope) -> Value {
+        wirken_gateway::permissions::approve_and_log_by_key_with_expiry(
+            &rig.store.lock().unwrap(),
+            "shell:ls",
+            "default",
+            "terminal",
+            "operator",
+            scope,
+            rig.log.as_ref(),
+            &rig.log.handle_for(SessionId::new(SESSION)),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        rig.row("permission_approved")["grant_id"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_stored_grant_is_named_on_the_result_it_allowed() {
+        let mut rig = rig(vec![]);
+        let id = grant(&rig, ApprovalScope::Persisted);
+        assert!(id.is_string(), "the grant's row has its id");
+        assert!(rig.call("call-1", "exec", json!({"command": "ls"})).await);
+        assert_eq!(
+            rig.row("tool_result")["allowed_by"],
+            json!({"kind": "stored", "id": id})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_grant_is_named_on_the_result_it_allowed() {
+        let mut rig = rig(vec![]);
+        let scope = ApprovalScope::Session {
+            session_id: SESSION.into(),
+        };
+        let id = grant(&rig, scope);
+        assert!(id.is_string(), "the grant's row has its id");
+        assert!(rig.call("call-1", "exec", json!({"command": "ls"})).await);
+        assert_eq!(
+            rig.row("tool_result")["allowed_by"],
+            json!({"kind": "session", "id": id})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operators_approval_is_named_on_the_call_it_allowed() {
+        let mut rig = rig(vec![ApprovalOutcome::Approved { actor: None }]);
+        assert!(rig.call("call-1", "exec", json!({"command": "ls"})).await);
+        let approved = rig.row("permission_approved");
+        assert_eq!(approved["call_id"], "call-1");
+        assert!(approved["grant_id"].is_string(), "{approved}");
+        assert_eq!(
+            rig.row("tool_result")["allowed_by"],
+            json!({"kind": "one_shot", "id": approved["grant_id"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_needs_no_grant_says_so() {
+        let mut rig = rig(vec![]);
+        assert!(rig.call("call-1", "list_files", json!({"path": "."})).await);
+        assert_eq!(
+            rig.row("tool_result")["allowed_by"],
+            json!({"kind": "tier1"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_calls_rows_carry_its_id_and_name_no_grant() {
+        let mut rig = rig(vec![ApprovalOutcome::Denied {
+            reason: None,
+            actor: None,
+        }]);
+        assert!(!rig.call("call-1", "exec", json!({"command": "ls"})).await);
+        assert_eq!(rig.row("permission_denied")["call_id"], "call-1");
+        assert!(rig.row("tool_result").get("allowed_by").is_none());
+
+        // An unknown name, refused before any grant is read.
+        assert!(!rig.call("call-2", "no_such_tool", json!({})).await);
+        assert_eq!(rig.row("permission_denied")["call_id"], "call-2");
+        assert!(rig.row("tool_result").get("allowed_by").is_none());
+
+        rig.agent
+            .enter_phase(crate::skill_perms::PhaseDenyOverlay {
+                skill_id: "test-skill".into(),
+                phase_name: "scoring".into(),
+                entered_at: wirken_time::Timestamp::now(),
+                tools: ["read_file".to_string()].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!rig.call("call-3", "read_file", json!({"path": "a"})).await);
+        assert_eq!(rig.row("skill_permission_denied")["call_id"], "call-3");
+    }
+
+    #[tokio::test]
+    async fn a_hooks_row_carries_the_id_of_the_call_it_judged() {
+        let mut rig = rig(vec![]);
+        rig.agent
+            .set_veto_dispatcher(Arc::new(OneHook(InternalDecision::Allow)));
+        assert!(rig.call("call-1", "list_files", json!({"path": "."})).await);
+        assert_eq!(rig.row("hook_dispatched")["call_id"], "call-1");
+
+        rig.agent
+            .set_veto_dispatcher(Arc::new(OneHook(InternalDecision::Deny {
+                reason: "not today".into(),
+            })));
+        assert!(!rig.call("call-2", "list_files", json!({"path": "."})).await);
+        assert_eq!(rig.row("hook_dispatched")["call_id"], "call-2");
+        assert!(rig.row("tool_result").get("allowed_by").is_none());
+    }
+
+    /// The id a chat grant was given is the one it keeps when the
+    /// session is woken again from its rows.
+    #[test]
+    fn a_replayed_session_grant_keeps_its_id() {
+        let tmp = TempDir::new().unwrap();
+        let store = PermissionStore::open(&tmp.path().join("p.db")).unwrap();
+        let log = SqliteSessionLog::open(&tmp.path().join("audit.db")).unwrap();
+        let approval = wirken_gateway::permissions::approve_for_session_from_surface(
+            &store,
+            "shell:ls",
+            "default",
+            SESSION,
+            "webchat:bearer",
+            ApprovalSource::Sse,
+            None,
+            &log,
+        )
+        .unwrap();
+        let row = log
+            .get_since(&log.handle_for(SessionId::new(SESSION)), 0)
+            .unwrap()
+            .remove(0);
+        let row = serde_json::to_value(row.event).unwrap();
+        assert_eq!(
+            row["grant_id"],
+            serde_json::to_value(&approval).unwrap()["id"]
+        );
+        assert!(row["grant_id"].is_string(), "{row}");
+
+        // What a wake does with the row, in a store that never held it.
+        let woken = PermissionStore::open(&tmp.path().join("woken.db")).unwrap();
+        woken.restore_session_scoped_approval(
+            "shell:ls".into(),
+            "default".into(),
+            "webchat:bearer".into(),
+            SESSION.into(),
+            wirken_time::Timestamp::now(),
+            row["grant_id"].as_str().map(str::to_string),
+        );
+        let (_, by) = woken
+            .check_naming_grant(
+                &wirken_gateway::permissions::Action::ShellExec {
+                    pattern: "ls".into(),
+                },
+                SESSION,
+                Some("default"),
+            )
+            .unwrap();
+        assert_eq!(by.unwrap().id.as_deref(), row["grant_id"].as_str());
     }
 }

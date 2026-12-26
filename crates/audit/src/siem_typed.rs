@@ -955,6 +955,7 @@ mod tests {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         };
         assert!(should_forward(&tr, &cfg));
         let http = SessionEvent::HttpFetch {
@@ -1036,6 +1037,8 @@ mod tests {
             exec_location: Some(told),
             approver_display: None,
             channel: None,
+            call_id: None,
+            grant_id: None,
         };
         assert!(!should_forward(&approval, &cfg));
     }
@@ -1141,6 +1144,7 @@ mod tests {
             adapter_id: Some("slack".into()),
             sender_id: Some("U123".into()),
             sandbox: None,
+            allowed_by: None,
         };
         assert_eq!(
             serde_json::from_str::<SessionEvent>(&serde_json::to_string(&tr).unwrap()).unwrap(),
@@ -1248,6 +1252,7 @@ mod tests {
             adapter_id: None,
             sender_id: None,
             sandbox: None,
+            allowed_by: None,
         };
         assert!(!should_forward(&tr, &cfg));
         // Variants not on the exclude list still pass.

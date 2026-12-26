@@ -204,6 +204,7 @@ fn a1_tool_result_emitted_with_webchat_identity() {
         adapter_id: Some("webchat".into()),
         sender_id: Some("webchat-user".into()),
         sandbox: None,
+        allowed_by: None,
     };
     let v = serde_json::to_value(&ev).unwrap();
     assert_eq!(
@@ -293,6 +294,7 @@ fn snapshot_skill_permission_denied_carries_method_and_host_for_http_request() {
         denied_reason: wirken_audit::SkillDeniedReason::Profile,
         method: Some("PUT".into()),
         host: Some("pypi.org".into()),
+        call_id: None,
     };
     let v: Value = serde_json::to_value(&http).unwrap();
     assert_eq!(v["method"], "PUT");
@@ -306,6 +308,7 @@ fn snapshot_skill_permission_denied_carries_method_and_host_for_http_request() {
         denied_reason: wirken_audit::SkillDeniedReason::Profile,
         method: None,
         host: None,
+        call_id: None,
     };
     let v: Value = serde_json::to_value(&tools).unwrap();
     assert!(v.get("method").is_none() && v.get("host").is_none(), "{v}");
@@ -823,6 +826,7 @@ fn snapshot_permission_denied_carries_denial_source_with_optional_tier() {
         exec_location: None,
         denied_by: None,
         denier_display: None,
+        call_id: None,
     };
     let v = to_value(&ev);
     assert_keys_present(&v, &["denial_source"]);
@@ -1118,5 +1122,21 @@ fn assistant_tool_calls_reasoning_is_additive() {
             assert_eq!(reasoning.as_deref(), Some("No tool calls are needed."));
         }
         other => panic!("expected AssistantToolCalls, got {other:?}"),
+    }
+}
+
+/// Rows written before a call's id and its grant were on them read
+/// back, and write out again byte for byte, so their hashes hold.
+#[test]
+fn rows_without_a_call_id_or_a_grant_are_unchanged_by_the_fields() {
+    for legacy in [
+        r#"{"kind":"permission_denied","tool":"exec","action_key":"shell:ls","denial_source":"tier","tier":"tier2","agent_id":"default","trigger":null}"#,
+        r#"{"kind":"permission_approved","action_key":"shell:ls","agent_id":"default","approved_by":"stdin","scope":"one_shot"}"#,
+        r#"{"kind":"skill_permission_denied","axis":"tools","requested":"exec","agent_id":"default","trigger":null,"denied_reason":{"kind":"profile"}}"#,
+        r#"{"kind":"hook_dispatched","hook_id":"h","tool_name":"exec","agent_id":"default","decision":{"kind":"allow"}}"#,
+        r#"{"kind":"tool_result","call_id":"c","tool_name":"exec","output":"","success":true,"agent_id":"default"}"#,
+    ] {
+        let event: SessionEvent = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&event).unwrap(), legacy);
     }
 }

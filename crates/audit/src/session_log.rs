@@ -874,6 +874,30 @@ pub struct RedactionRecord {
     pub reason: String,
 }
 
+/// What let a tool call run: the kind of grant, and its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedBy {
+    pub kind: GrantKind,
+    /// The `grant_id` of the row that made the grant. Absent for
+    /// [`GrantKind::Tier1`], which no row makes, and for a grant whose
+    /// row could not be written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantKind {
+    /// The action needs no grant.
+    Tier1,
+    /// A grant in the permission store.
+    Stored,
+    /// A grant that lasts as long as its session.
+    Session,
+    /// An operator's approval of this one call.
+    OneShot,
+}
+
 /// One event in a session transcript.
 ///
 /// New variants may be added without breaking older readers when the
@@ -1010,6 +1034,12 @@ pub enum SessionEvent {
         /// See [`Self::AssistantToolCalls::sender_id`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_id: Option<String>,
+        /// What the permission gate allowed the call on. Absent on a
+        /// call the gate refused or withheld, on one no permission
+        /// applies to, such as a phase signal, and on rows written
+        /// before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_by: Option<AllowedBy>,
     },
     /// A completed `http_request` built-in tool call. Records the
     /// request line and the credential SLOT NAME only, never the secret
@@ -1369,6 +1399,11 @@ pub enum SessionEvent {
         /// Unverified display name of who declined.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         denier_display: Option<String>,
+        /// The id of the tool call this row is about, the one on its
+        /// `AssistantToolCalls` and `ToolResult` rows. Absent on a row
+        /// about no call, and on rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
     },
     /// Operator approved a Tier 2 action. `scope` distinguishes
     /// SQLite-persisted approvals (the default) from session-scoped
@@ -1444,6 +1479,16 @@ pub enum SessionEvent {
         /// reports a disagreement. `None` for other tools.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exec_location: Option<ExecLocation>,
+        /// The id of the tool call this row is about, the one on its
+        /// `AssistantToolCalls` and `ToolResult` rows. Absent on a row
+        /// about no call, and on rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// The id of the grant this row made, which `allowed_by` on a
+        /// [`Self::ToolResult`] names. Absent on rows written before the
+        /// field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
     },
     /// An approval attempt was refused because the caller had no
     /// authority to make it.
@@ -1632,6 +1677,11 @@ pub enum SessionEvent {
         adapter_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_id: Option<String>,
+        /// The id of the grant this row made, which `allowed_by` on a
+        /// [`Self::ToolResult`] names. Absent on rows written before the
+        /// field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<String>,
     },
     /// A stored grant was consulted, found lapsed, and dropped. The
     /// tool call that triggered the lookup falls back to prompting.
@@ -1820,6 +1870,11 @@ pub enum SessionEvent {
         /// the `egress` ones. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The id of the tool call this row is about, the one on its
+        /// `AssistantToolCalls` and `ToolResult` rows. Absent on a row
+        /// about no call, and on rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
     },
     /// Zirkel: the librarian ran a perspective-expansion turn for
     /// `topic`. `perspectives` carries the ephemeral noun-phrase
@@ -2588,6 +2643,11 @@ pub enum SessionEvent {
         /// Platform sender that drove the tool call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_id: Option<String>,
+        /// The id of the tool call this row is about, the one on its
+        /// `AssistantToolCalls` and `ToolResult` rows. Absent on a row
+        /// about no call, and on rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
     },
     /// A hook's connection dropped or its veto invocation hit the
     /// timeout / failed cleanly. `error` is a short snake_case label
@@ -3173,6 +3233,11 @@ pub enum SessionEvent {
         adapter_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_id: Option<String>,
+        /// The id of the tool call this row is about, the one on its
+        /// `AssistantToolCalls` and `ToolResult` rows. Absent on a row
+        /// about no call, and on rows written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
     },
     /// A tool's output was redacted before it entered the LLM
     /// conversation. Emitted by the runtime after an egress hook

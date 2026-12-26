@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use wirken_audit::{AllowedBy, GrantKind};
 use wirken_time::{Timestamp, TimestampExt};
 
 use crate::error::GatewayError;
@@ -415,6 +416,10 @@ pub fn is_storable_approval_key(action_key: &str) -> bool {
 /// A stored permission approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Approval {
+    /// The grant's id, on the row that made it and on the result of
+    /// every call it allows. See [`grant_id`].
+    #[serde(default)]
+    pub id: String,
     pub action_key: String,
     pub agent_id: String,
     /// Channel the grant applies on.
@@ -430,6 +435,23 @@ pub struct Approval {
     /// which is the only form the pre-slice-1 emit path produced.
     #[serde(default)]
     pub scope: ApprovalScope,
+}
+
+/// The id of a grant: a hash of what it was given for and when, so a
+/// stored grant has one without a column of its own, and a grant
+/// renewed or given again has a new one. `scope` is the channel of a
+/// stored grant and the session of any other.
+fn grant_id(action_key: &str, agent_id: &str, scope: &str, approved_at: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in ["wirken-grant-v1", action_key, agent_id, scope, approved_at] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// What a grant write did, as opposed to what it wrote.
@@ -839,7 +861,28 @@ impl PermissionStore {
         session_id: &str,
         agent_id: Option<&str>,
     ) -> Result<PermissionCheck, GatewayError> {
+        self.check_naming_grant(action, session_id, agent_id)
+            .map(|(check, _)| check)
+    }
+
+    /// [`Self::check`], and what allowed the action when it is allowed.
+    pub fn check_naming_grant(
+        &self,
+        action: &Action,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<(PermissionCheck, Option<AllowedBy>), GatewayError> {
         let tier = action.tier();
+        let tier1 = || {
+            (
+                PermissionCheck::Allowed,
+                Some(AllowedBy {
+                    kind: GrantKind::Tier1,
+                    id: None,
+                }),
+            )
+        };
+        let needs = |tier, lapsed_at| (PermissionCheck::NeedsApproval { tier, lapsed_at }, None);
 
         // Session-cache short-circuit, Tier 2 only. The write side
         // already refuses to session-scope anything else, and this is
@@ -857,48 +900,44 @@ impl PermissionStore {
                 let cache = self.session_cache.borrow();
                 cache
                     .get(session_id)
-                    .and_then(|per_session| {
-                        per_session
-                            .contains_key(&action.approval_key())
-                            .then_some(())
-                    })
-                    .is_some()
+                    .and_then(|per_session| per_session.get(&action.approval_key()))
+                    .map(|approval| approval.id.clone())
             };
-            if session_hit {
+            if let Some(id) = session_hit {
                 // A hit is not yet an answer: the grant lives only as
                 // long as its session. A dead session's entry is
                 // dropped here rather than left to rot, so the next
                 // call costs no liveness query and the cache cannot
                 // report a grant the operator ended.
                 if self.session_is_live(session_id) {
-                    return Ok(PermissionCheck::Allowed);
+                    return Ok((
+                        PermissionCheck::Allowed,
+                        Some(AllowedBy {
+                            kind: GrantKind::Session,
+                            id: Some(id),
+                        }),
+                    ));
                 }
                 self.session_cache.borrow_mut().remove(session_id);
             }
         }
         let Some(agent_id) = agent_id else {
             return Ok(match tier {
-                PermissionTier::Tier1 => PermissionCheck::Allowed,
-                tier => PermissionCheck::NeedsApproval {
-                    tier,
-                    lapsed_at: None,
-                },
+                PermissionTier::Tier1 => tier1(),
+                tier => needs(tier, None),
             });
         };
 
         // Persisted grants are keyed on the session's channel.
         let Some(channel) = channel_of_session(session_id) else {
             return Ok(match tier {
-                PermissionTier::Tier1 => PermissionCheck::Allowed,
-                tier => PermissionCheck::NeedsApproval {
-                    tier,
-                    lapsed_at: None,
-                },
+                PermissionTier::Tier1 => tier1(),
+                tier => needs(tier, None),
             });
         };
 
         match tier {
-            PermissionTier::Tier1 => Ok(PermissionCheck::Allowed),
+            PermissionTier::Tier1 => Ok(tier1()),
             PermissionTier::Tier2 => {
                 let key = action.approval_key();
                 match self.get_approval(&key, agent_id, channel)? {
@@ -912,26 +951,23 @@ impl PermissionStore {
                             // caller has the session handle and emits
                             // `PermissionGrantExpired`.
                             self.revoke(&key, agent_id, channel)?;
-                            Ok(PermissionCheck::NeedsApproval {
-                                tier: PermissionTier::Tier2,
-                                lapsed_at: Some(approval.expires_at),
-                            })
+                            Ok(needs(PermissionTier::Tier2, Some(approval.expires_at)))
                         } else {
-                            Ok(PermissionCheck::Allowed)
+                            Ok((
+                                PermissionCheck::Allowed,
+                                Some(AllowedBy {
+                                    kind: GrantKind::Stored,
+                                    id: Some(approval.id),
+                                }),
+                            ))
                         }
                     }
-                    None => Ok(PermissionCheck::NeedsApproval {
-                        tier: PermissionTier::Tier2,
-                        lapsed_at: None,
-                    }),
+                    None => Ok(needs(PermissionTier::Tier2, None)),
                 }
             }
             // Tier 3 never consults storage, so it can never have
             // found a grant to lapse.
-            PermissionTier::Tier3 => Ok(PermissionCheck::NeedsApproval {
-                tier: PermissionTier::Tier3,
-                lapsed_at: None,
-            }),
+            PermissionTier::Tier3 => Ok(needs(PermissionTier::Tier3, None)),
         }
     }
 
@@ -1094,6 +1130,7 @@ impl PermissionStore {
         }
         let now = Timestamp::now();
         let approval = Approval {
+            id: grant_id(action_key, agent_id, &session_id, &now.to_rfc3339()),
             action_key: action_key.to_string(),
             agent_id: agent_id.to_string(),
             channel: channel_of_session(&session_id)
@@ -1148,7 +1185,8 @@ impl PermissionStore {
     /// cache. Does NOT emit any audit event; the replayed event is
     /// already in the log. `approved_at` is the original event
     /// timestamp so the restored `Approval` carries the same wall-clock
-    /// the operator saw at grant time.
+    /// the operator saw at grant time, and `grant_id` is the row's;
+    /// a row from before the field gets one derived from its own time.
     ///
     /// This bypasses `approve_with_scope`'s `Action` parameter because
     /// `action_key` is the only thing the audit event records and
@@ -1163,8 +1201,17 @@ impl PermissionStore {
         approved_by: String,
         session_id: String,
         approved_at: Timestamp,
+        grant_id: Option<String>,
     ) {
         let approval = Approval {
+            id: grant_id.unwrap_or_else(|| {
+                self::grant_id(
+                    &action_key,
+                    &agent_id,
+                    &session_id,
+                    &approved_at.to_rfc3339(),
+                )
+            }),
             action_key: action_key.clone(),
             agent_id,
             channel: channel_of_session(&session_id)
@@ -1285,6 +1332,7 @@ impl PermissionStore {
 
         Ok(GrantOutcome {
             approval: Approval {
+                id: grant_id(action_key, agent_id, channel, &now.to_rfc3339()),
                 action_key: action_key.to_string(),
                 agent_id: agent_id.to_string(),
                 channel: channel.to_string(),
@@ -1433,17 +1481,7 @@ impl PermissionStore {
              FROM approvals WHERE agent_id = ?1 ORDER BY approved_at DESC",
         )?;
 
-        let rows = stmt.query_map(params![agent_id], |row| {
-            Ok(Approval {
-                action_key: row.get(0)?,
-                agent_id: row.get(1)?,
-                channel: row.get(2)?,
-                approved_at: parse_dt(&row.get::<_, String>(3)?),
-                approved_by: row.get(4)?,
-                expires_at: parse_dt(&row.get::<_, String>(5)?),
-                scope: ApprovalScope::Persisted,
-            })
-        })?;
+        let rows = stmt.query_map(params![agent_id], approval_in)?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -1462,17 +1500,7 @@ impl PermissionStore {
             "SELECT action_key, agent_id, channel, approved_at, approved_by, expires_at
              FROM approvals WHERE action_key = ?1 AND agent_id = ?2 AND channel = ?3",
             params![action_key, agent_id, channel],
-            |row| {
-                Ok(Approval {
-                    action_key: row.get(0)?,
-                    agent_id: row.get(1)?,
-                    channel: row.get(2)?,
-                    approved_at: parse_dt(&row.get::<_, String>(3)?),
-                    approved_by: row.get(4)?,
-                    expires_at: parse_dt(&row.get::<_, String>(5)?),
-                    scope: ApprovalScope::Persisted,
-                })
-            },
+            approval_in,
         );
 
         match result {
@@ -1481,6 +1509,27 @@ impl PermissionStore {
             Err(e) => Err(GatewayError::Database(e)),
         }
     }
+}
+
+/// The stored grant a row of `approvals` holds, its columns in the
+/// order the table has them.
+fn approval_in(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
+    let (action_key, agent_id, channel, approved_at) = (
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, String>(3)?,
+    );
+    Ok(Approval {
+        id: grant_id(&action_key, &agent_id, &channel, &approved_at),
+        action_key,
+        agent_id,
+        channel,
+        approved_at: parse_dt(&approved_at),
+        approved_by: row.get(4)?,
+        expires_at: parse_dt(&row.get::<_, String>(5)?),
+        scope: ApprovalScope::Persisted,
+    })
 }
 
 /// Result of a permission check.
@@ -1564,6 +1613,7 @@ pub fn is_chat_grantable_key(action_key: &str) -> bool {
 /// surface: written to the live store and as a `PermissionApproved`
 /// row on that session's lane naming the surface, so the session's
 /// next call with this key passes and a rebuild replays it.
+#[allow(clippy::too_many_arguments)]
 pub fn approve_for_session_from_surface(
     store: &PermissionStore,
     action_key: &str,
@@ -1571,6 +1621,7 @@ pub fn approve_for_session_from_surface(
     session_id: &str,
     approved_by: &str,
     approved_via: wirken_audit::ApprovalSource,
+    call_id: Option<&str>,
     log: &dyn wirken_audit::SessionLog,
 ) -> Result<Approval, GatewayError> {
     let approval = store.approve_session_scoped_by_key(
@@ -1597,6 +1648,8 @@ pub fn approve_for_session_from_surface(
             expires_at: None,
             exec_location: None,
             approver_display: None,
+            call_id: call_id.map(str::to_string),
+            grant_id: Some(approval.id.clone()),
         },
     )?;
     Ok(approval)
@@ -1892,6 +1945,7 @@ pub fn approve_and_log_by_key_with_expiry(
             approved_via: None,
             adapter_id: adapter_id.map(str::to_string),
             sender_id: sender_id.map(str::to_string),
+            grant_id: Some(approval.id.clone()),
         },
         None => wirken_audit::SessionEvent::PermissionApproved {
             action_key: approval.action_key.clone(),
@@ -1920,6 +1974,8 @@ pub fn approve_and_log_by_key_with_expiry(
             },
             exec_location: None,
             approver_display: None,
+            call_id: None,
+            grant_id: Some(approval.id.clone()),
         },
     };
     log.append(handle, wirken_audit::TrustLevel::System, event)?;
@@ -1941,7 +1997,7 @@ pub fn approve_and_log_by_key_with_expiry(
 /// `scope` is `OneShot`. The retry carries the approval, and nothing
 /// reaches the permission store, so the next call of the same action
 /// prompts again. The audit chain is this approval's only durable
-/// record.
+/// record. Returns the id the row gives the approval.
 ///
 /// Naming: sits alongside `approve_and_log` (Persisted) and a
 /// future `approve_and_log_with_scope(Session)` so the family is
@@ -1960,7 +2016,14 @@ pub fn emit_operator_approval(
     adapter_id: Option<&str>,
     sender_id: Option<&str>,
     exec_location: Option<&wirken_audit::ExecLocation>,
-) -> Result<(), GatewayError> {
+    call_id: Option<&str>,
+) -> Result<String, GatewayError> {
+    let id = grant_id(
+        action_key,
+        agent_id,
+        &format!("{} {}", handle.id().as_str(), call_id.unwrap_or_default()),
+        &Timestamp::now().to_rfc3339(),
+    );
     log.append(
         handle,
         wirken_audit::TrustLevel::System,
@@ -1980,9 +2043,11 @@ pub fn emit_operator_approval(
             exec_location: exec_location.cloned(),
             approver_display: approver_display.map(str::to_string),
             channel: None,
+            call_id: call_id.map(str::to_string),
+            grant_id: Some(id.clone()),
         },
     )?;
-    Ok(())
+    Ok(id)
 }
 
 /// Where a refused approval attempt arrived from.
@@ -2233,6 +2298,7 @@ mod tier_tests {
                 session,
                 "webchat:abcd1234",
                 wirken_audit::ApprovalSource::Sse,
+                None,
                 &log,
             )
             .unwrap();
@@ -2777,6 +2843,7 @@ mod tier_tests {
             .insert(
                 shell("curl").approval_key(),
                 Approval {
+                    id: "0".into(),
                     action_key: shell("curl").approval_key(),
                     agent_id: "default".into(),
                     channel: "webchat".into(),
@@ -3226,6 +3293,7 @@ mod tier_tests {
             None,
             None,
             Some(&told),
+            None,
         )
         .unwrap();
         let events = log.get_since(&handle, 0).unwrap();
@@ -3258,6 +3326,7 @@ mod tier_tests {
             &handle,
             Some("slack"),
             Some("U07P53Y41FF"),
+            None,
             None,
         )
         .unwrap();
@@ -3470,6 +3539,8 @@ mod tier_tests {
                     exec_location: None,
                     approver_display: None,
                     channel: None,
+                    call_id: None,
+                    grant_id: None,
                 },
             )
             .unwrap();
@@ -3512,6 +3583,8 @@ mod tier_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -3550,6 +3623,8 @@ mod tier_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -3570,6 +3645,8 @@ mod tier_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -3593,6 +3670,8 @@ mod tier_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
@@ -3634,6 +3713,8 @@ mod tier_tests {
                 exec_location: None,
                 approver_display: None,
                 channel: None,
+                call_id: None,
+                grant_id: None,
             },
         )
         .unwrap();
