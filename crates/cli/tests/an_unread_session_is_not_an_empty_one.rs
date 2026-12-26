@@ -8,7 +8,7 @@ mod common;
 use std::path::Path;
 
 use common::wirken;
-use wirken_audit::SqliteSessionLog;
+use wirken_audit::{SessionEvent, SessionId, SessionLog, SqliteSessionLog};
 
 fn run(data: &Path, args: &[&str]) -> (Option<i32>, String) {
     let out = wirken(data)
@@ -24,6 +24,36 @@ fn run(data: &Path, args: &[&str]) -> (Option<i32>, String) {
             String::from_utf8_lossy(&out.stderr)
         ),
     )
+}
+
+fn provider(data: &Path) {
+    std::fs::write(
+        data.join("provider.json"),
+        r#"{"provider":"ollama","model":"test"}"#,
+    )
+    .unwrap();
+}
+
+/// Give the first row of `lane` a hash no reader takes.
+fn make_unreadable(data: &Path, lane: &str) {
+    let changed = rusqlite::Connection::open(data.join("audit.db"))
+        .unwrap()
+        .execute(
+            "UPDATE session_events SET leaf_hash = x'00' WHERE session_id = ?1 AND seq = 0",
+            [lane],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn append(data: &Path, lane: &str, event: SessionEvent) {
+    let log = SqliteSessionLog::open(&data.join("audit.db")).unwrap();
+    log.append(
+        &log.handle_for(SessionId::new(lane)),
+        wirken_audit::TrustLevel::System,
+        event,
+    )
+    .unwrap();
 }
 
 /// The agent whose session it is cannot be looked up, so its grants
@@ -74,4 +104,37 @@ fn a_close_that_cannot_find_the_sessions_grants_fails() {
     let (code, said) = run(data, &["sessions", "close", &id]);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(held(), 0);
+}
+
+/// A sub-agent's binding row names the agent it ran as. Unread, it is
+/// not taken for a session that has none, which is verified as its
+/// parent's agent.
+#[test]
+fn a_verify_that_cannot_read_the_binding_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    provider(data);
+    let lane = "default/test/c1#sub-0";
+    append(
+        data,
+        lane,
+        SessionEvent::SubagentSessionBound {
+            agent_id: "default".into(),
+            parent_session_id: "default/test/c1".into(),
+            depth: 1,
+            max_permission_tier: "tier1".into(),
+            tools_granted: vec!["read_file".into()],
+            offered_tools: vec!["read_file".into()],
+        },
+    );
+    let (code, said) = run(data, &["sessions", "verify", lane]);
+    assert_eq!(code, Some(0), "{said}");
+
+    make_unreadable(data, lane);
+    let (code, said) = run(data, &["sessions", "verify", lane]);
+    assert_ne!(code, Some(0), "{said}");
+    assert!(
+        said.contains("the sub-agent's binding could not be read"),
+        "{said}"
+    );
 }

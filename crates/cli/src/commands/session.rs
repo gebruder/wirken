@@ -273,18 +273,10 @@ fn stored_hash(actual_hash: &str) -> &str {
 fn subagent_agent_id(
     cfg: &wirken_gateway::config::GatewayConfig,
     session_id: &str,
-) -> Option<String> {
-    use wirken_audit::SessionLog;
-    let log = wirken_audit::SqliteSessionLog::open(&cfg.audit_db_path()).ok()?;
-    let handle = log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
-    let events = log.get_since(&handle, 0).ok()?;
-    events
-        .into_iter()
-        .rev()
-        .find_map(|stored| match stored.event {
-            wirken_audit::SessionEvent::SubagentSessionBound { agent_id, .. } => Some(agent_id),
-            _ => None,
-        })
+) -> Result<Option<String>> {
+    let log = wirken_audit::SqliteSessionLog::open(&cfg.audit_db_path())
+        .context("Failed to open session log")?;
+    Ok(super::audit::bound_agent(&log, session_id)?)
 }
 
 /// The session-log id for what an operator typed: the composite id
@@ -441,7 +433,7 @@ pub async fn verify(
     // resolves to the wrong agent for one. The child records the agent
     // it was woken as on its own chain at spawn; read it from there.
     // The parent's session is never opened.
-    let agent_id = match subagent_agent_id(&cfg, session_id) {
+    let agent_id = match subagent_agent_id(&cfg, session_id)? {
         Some(child_agent) => {
             println!();
             println!("  Sub-agent session: resolved agent '{child_agent}' from its own chain.");

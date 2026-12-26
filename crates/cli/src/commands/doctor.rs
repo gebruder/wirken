@@ -277,18 +277,11 @@ pub async fn run(sandbox: bool) -> Result<()> {
                     // The verifying keys come from each agent's
                     // configured identity on disk, never from the
                     // attestation row.
-                    let data_dir = cfg.data_dir.clone();
-                    let resolve_log = session_log.clone();
-                    let resolve = move |sid: &str| {
-                        let agent = super::audit::agent_for_session(resolve_log.as_ref(), sid);
-                        wirken_agent::identity::load_attestation_keys(&data_dir, &agent)
-                            .ok()
-                            .flatten()
-                    };
-                    match wirken_agent::attestation::verify_recent_attestations(
+                    match super::audit::verify_recent_attestations_on_disk(
                         session_log.as_ref(),
                         &ids,
-                        &resolve,
+                        &cfg.data_dir,
+                        None,
                     ) {
                         Ok(wirken_agent::attestation::RecentAttestationResult::Ok {
                             sessions_checked,

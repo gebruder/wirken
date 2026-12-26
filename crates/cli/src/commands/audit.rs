@@ -111,25 +111,78 @@ pub async fn log(
     }
 }
 
+/// The agent a sub-agent session was woken as, from the last
+/// `SubagentSessionBound` row on its own chain. `None` for a session
+/// with no such row. An error where a sub-agent session cannot be read:
+/// that is not one with no binding.
+pub(crate) fn bound_agent(
+    log: &dyn wirken_audit::SessionLog,
+    session_id: &str,
+) -> std::result::Result<Option<String>, wirken_agent::AgentError> {
+    let handle = log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
+    let rows = match log.get_since(&handle, 0) {
+        Ok(rows) => rows,
+        Err(e) if session_id.contains("#sub-") => {
+            return Err(wirken_agent::AgentError::SessionLog(format!(
+                "the sub-agent's binding could not be read from {session_id}: {e}"
+            )));
+        }
+        // Only a sub-agent session carries the row.
+        Err(_) => return Ok(None),
+    };
+    Ok(rows.into_iter().rev().find_map(|r| match r.event {
+        wirken_audit::SessionEvent::SubagentSessionBound { agent_id, .. } => Some(agent_id),
+        _ => None,
+    }))
+}
+
 /// Resolve the agent a session belongs to.
 ///
 /// A sub-agent session's id names its parent, so the prefix is wrong
 /// for one; its own `SubagentSessionBound` row names the agent it was
 /// woken as. Everything else takes the prefix before the first `/`.
-pub(crate) fn agent_for_session(log: &dyn wirken_audit::SessionLog, session_id: &str) -> String {
-    let handle = log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
-    if let Ok(rows) = log.get_since(&handle, 0)
-        && let Some(agent) = rows.into_iter().rev().find_map(|r| match r.event {
-            wirken_audit::SessionEvent::SubagentSessionBound { agent_id, .. } => Some(agent_id),
-            _ => None,
-        })
-    {
-        return agent;
+pub(crate) fn agent_for_session(
+    log: &dyn wirken_audit::SessionLog,
+    session_id: &str,
+) -> std::result::Result<String, wirken_agent::AgentError> {
+    if let Some(agent) = bound_agent(log, session_id)? {
+        return Ok(agent);
     }
-    session_id
+    Ok(session_id
         .split_once('/')
         .map(|(a, _)| a.to_string())
-        .unwrap_or_else(|| session_id.to_string())
+        .unwrap_or_else(|| session_id.to_string()))
+}
+
+/// [`wirken_agent::attestation::verify_recent_attestations`] with each
+/// session's keys taken from its agent's identity on disk, or from
+/// `pin_agent`'s. A session whose agent could not be read fails the
+/// check rather than being counted as unpinned.
+pub(crate) fn verify_recent_attestations_on_disk(
+    log: &dyn wirken_audit::SessionLog,
+    session_ids: &[String],
+    data_dir: &Path,
+    pin_agent: Option<&str>,
+) -> std::result::Result<wirken_agent::attestation::RecentAttestationResult, wirken_agent::AgentError>
+{
+    let unread = std::cell::RefCell::new(None);
+    let resolve = |sid: &str| {
+        let agent = match pin_agent.map_or_else(|| agent_for_session(log, sid), |a| Ok(a.into())) {
+            Ok(agent) => agent,
+            Err(e) => {
+                unread.borrow_mut().get_or_insert(e);
+                return None;
+            }
+        };
+        wirken_agent::identity::load_attestation_keys(data_dir, &agent)
+            .ok()
+            .flatten()
+    };
+    let result = wirken_agent::attestation::verify_recent_attestations(log, session_ids, &resolve)?;
+    match unread.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(result),
+    }
 }
 
 pub async fn verify_attestations(pin_agent: Option<String>, require_pq: bool) -> Result<()> {
@@ -143,22 +196,11 @@ pub async fn verify_attestations(pin_agent: Option<String>, require_pq: bool) ->
     // signer and checked against that same key establishes only that
     // the row is self-consistent, which is true of any row an
     // attacker writes.
-    let data_dir = cfg.data_dir.clone();
-    let log_for_resolve = session_log.clone();
-    let resolve = move |sid: &str| -> Option<wirken_agent::identity::AttestationKeys> {
-        let agent = match &pin_agent {
-            Some(a) => a.clone(),
-            None => agent_for_session(log_for_resolve.as_ref(), sid),
-        };
-        wirken_agent::identity::load_attestation_keys(&data_dir, &agent)
-            .ok()
-            .flatten()
-    };
-
-    let result = wirken_agent::attestation::verify_recent_attestations(
+    let result = verify_recent_attestations_on_disk(
         session_log.as_ref(),
         &session_ids,
-        &resolve,
+        &cfg.data_dir,
+        pin_agent.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("attestation verification: {e}"))?;
     use wirken_agent::attestation::RecentAttestationResult;
@@ -766,6 +808,107 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes one read, then fails the next.
+    struct SecondReadFails(
+        wirken_audit::SqliteSessionLog,
+        std::sync::atomic::AtomicUsize,
+    );
+
+    type Handle = wirken_audit::SessionHandle<wirken_audit::OwnSession>;
+    type Rows = Vec<wirken_audit::StoredSessionEvent>;
+
+    impl wirken_audit::SessionLog for SecondReadFails {
+        fn handle_for(&self, id: wirken_audit::SessionId) -> Handle {
+            self.0.handle_for(id)
+        }
+        fn append(
+            &self,
+            handle: &Handle,
+            trust: wirken_audit::TrustLevel,
+            event: wirken_audit::SessionEvent,
+        ) -> std::result::Result<u64, wirken_audit::AuditError> {
+            self.0.append(handle, trust, event)
+        }
+        fn get_range(
+            &self,
+            handle: &Handle,
+            range: std::ops::Range<u64>,
+        ) -> std::result::Result<Rows, wirken_audit::AuditError> {
+            self.0.get_range(handle, range)
+        }
+        fn get_since(
+            &self,
+            handle: &Handle,
+            start: u64,
+        ) -> std::result::Result<Rows, wirken_audit::AuditError> {
+            if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                return Err(wirken_audit::AuditError::ChannelClosed);
+            }
+            self.0.get_since(handle, start)
+        }
+        fn last_index(
+            &self,
+            handle: &Handle,
+        ) -> std::result::Result<Option<u64>, wirken_audit::AuditError> {
+            self.0.last_index(handle)
+        }
+        fn rewind(
+            &self,
+            handle: &Handle,
+            n_before: u64,
+            reason: &str,
+        ) -> std::result::Result<u64, wirken_audit::AuditError> {
+            self.0.rewind(handle, n_before, reason)
+        }
+        fn verify(
+            &self,
+            handle: &Handle,
+        ) -> std::result::Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError>
+        {
+            self.0.verify(handle)
+        }
+        fn verify_to_recorded_head(
+            &self,
+            handle: &Handle,
+        ) -> std::result::Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError>
+        {
+            self.0.verify_to_recorded_head(handle)
+        }
+    }
+
+    /// The read that finds which agent a sub-agent session ran as fails.
+    /// The check is an error, not a count of sessions with no identity.
+    #[test]
+    fn an_attested_session_whose_agent_is_unread_fails_the_check() {
+        use wirken_audit::SessionLog;
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "default/test/c1#sub-0".to_string();
+        let log = SecondReadFails(
+            wirken_audit::SqliteSessionLog::open_in_memory().unwrap(),
+            Default::default(),
+        );
+        let handle = log.handle_for(wirken_audit::SessionId::new(sid.clone()));
+        log.append(
+            &handle,
+            wirken_audit::TrustLevel::System,
+            serde_json::from_value(json!({
+                "kind": "attestation",
+                "chain_head_seq": 0,
+                "chain_head_hash": "0".repeat(64),
+                "signature": "00".repeat(64),
+                "signer_pubkey": "0".repeat(64),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let checked = verify_recent_attestations_on_disk(&log, &[sid], dir.path(), None);
+        let said = checked.unwrap_err().to_string();
+        assert!(
+            said.contains("the sub-agent's binding could not be read"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn session_view_decomposes_canonical_form() {
