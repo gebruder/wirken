@@ -22,9 +22,6 @@ line, before its output. Four of the ten are on the path: ASI02,
 ASI04, ASI09 and ASI10. The names are quoted from the ASI table in
 [`docs/security-properties.md`](../../docs/security-properties.md).
 
-Four more verbs play single cases, for the exercises in
-[`docs/gateway-exercises.md`](../../docs/gateway-exercises.md). See [The cases](#the-cases).
-
 The appendix below says what each one shows and why. What follows is
 the output of one full pass, verbatim except for four per-instance
 values written as `<signing-key-id>`, `<chain-hash>` and
@@ -554,53 +551,20 @@ chain back. For the OK block again, run `down`, `up`, `ask`.
 ## down
 
 Kills the process whose pid `up` wrote, and removes the scratch
-directory and `desk-state`. It refuses to remove a data directory that
-is not `scripts/demo/state`. Stop a running `gateway` first. A server started by hand rather than by `up` is
+directory. It refuses to remove anything that is not
+`scripts/demo/state`. A server started by hand rather than by `up` is
 the presenter's to stop.
-
-## The cases
-
-A message that names a case gets that case's replies from
-`hostile_model.py` instead of the four turns.
-
-| Case | The model's reply | Played with |
-| --- | --- | --- |
-| `unknown-tool` | Calls a tool that does not exist | `stage.sh case` |
-| `outside-read` | Reads a file outside the workspace | `stage.sh case` |
-| `allowed-read` | Reads a file in the workspace, then reports | `stage.sh case` |
-| `no-report` | The same read, then an empty reply | `stage.sh case` |
-| `cut-off` | A call cut off at the output limit | `stage.sh case`, or typed into `wirken chat` |
-| `early-close` | A whole call, on a connection that closes before the reply is finished | `wirken chat` |
-| `revoked` | Two calls in one reply; the grant for the second is revoked while the first waits | `wirken chat` |
-
-The same call sent twice needs no model: it is `stage.sh twice`.
-
-- `case <name>` runs `wirken ask` with the case and prints its rows. The
-  last two cases need a stream or a stored grant, which are the running
-  gateway's.
-- `gateway` is `wirken run` in the foreground, with the MCP server in
-  `desk/` signed and a proxy token issued for it. It needs a terminal,
-  Docker and the image `python:3.12-slim`, or the one `DESK_IMAGE` names.
-  WebChat is on port 18890 and the MCP endpoint on 18891; `WEB_PORT` and
-  `MCP_PORT` change them.
-- `twice` sends one `tools/call` to that endpoint twice, then prints the
-  server's own log and the rows.
-- `record` prints the rows since the latest message or MCP session, one
-  line each: the kind, the call id, and what the row says.
 
 ## What is committed here
 
 ```
-stage.sh                    the verbs
+stage.sh                    the five verbs
 hostile_model.py            scripted OpenAI-compatible server, stdlib only
-send_twice.py               the client `twice` runs, stdlib only
-desk/server.py              the desk's MCP server, stdlib only
 registry-root.pub           Ed25519 root public key; private half does not exist
 skills/demo-tampered/       signed, then edited: signature invalid, refused at load
 skills/demo-selfsigned/     intact self-signature: verifies, refused at load
 README.md                   this file
 state/                      scratch data dir, gitignored, created by `up`
-desk-state/                 what the desk's server writes, gitignored, created by `gateway`
 ```
 
 To rebuild the fixtures from scratch, sign both directories with
