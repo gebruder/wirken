@@ -142,7 +142,7 @@ modes are Linux and macOS only.
 
 Three hands-on exercises, from writing a permission policy to red teaming the gate: [docs/workshop/](docs/workshop/README.md).
 
-The two gateway exercises of [Model Internals](https://book.weightle.ss), step by step: [docs/gateway-exercises.md](docs/gateway-exercises.md).
+Changed a model and want to let it act? A stock model and one with its refusals removed, given the same tasks: [Model Internals with Wirken](docs/model-internals.md).
 
 Lyrik on code you don't trust: [docs/lyrik.md](docs/lyrik.md#running-on-code-you-dont-trust)
 lists each protection a Lyrik run has against a hostile target and the test
