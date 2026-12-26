@@ -1143,20 +1143,33 @@ impl AgentFactory {
             .get(agent_id)
             .ok_or_else(|| AgentError::ToolNotFound(format!("unknown agent_id '{agent_id}'")))?;
 
-        // The limits below are read back from this lane's rows, and an
-        // altered row still decodes. An agent woken only to verify the
+        // The limits below are read back from this lane's rows. An
+        // altered row still decodes, and a row cut from the end leaves
+        // a whole chain without it. An agent woken only to verify the
         // lane reports the break itself.
         if self.purpose == FactoryPurpose::Live {
             let handle = self
                 .session_log
                 .handle_for(SessionId::new(session_id.to_string()));
-            let chain = self.session_log.verify(&handle).map_err(|e| {
-                AgentError::Wake(format!("the session's hash chain could not be read: {e}"))
-            })?;
-            if let wirken_audit::SessionVerifyResult::Broken { seq, .. } = chain {
+            let chain = self
+                .session_log
+                .verify_to_recorded_head(&handle)
+                .map_err(|e| {
+                    AgentError::Wake(format!("the session's hash chain could not be read: {e}"))
+                })?;
+            if let wirken_audit::SessionVerifyResult::Broken {
+                seq, actual_hash, ..
+            } = chain
+            {
+                let what = if actual_hash.is_empty() {
+                    format!(
+                        "the session no longer has its signed head at row {seq}: rows are missing"
+                    )
+                } else {
+                    format!("the session's hash chain is broken at row {seq}")
+                };
                 return Err(AgentError::Wake(format!(
-                    "the session's hash chain is broken at row {seq}; \
-                     run `wirken sessions verify {session_id}`"
+                    "{what}; run `wirken sessions verify {session_id}`"
                 )));
             }
         }

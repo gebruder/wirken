@@ -225,13 +225,12 @@ pub async fn close(id: &str) -> Result<()> {
     // session-scoped grants emitted under it, so the tombstone
     // would be a no-op anyway.
     if let Some(composite) = resolve_to_composite_log_id(&cfg, id) {
-        let log = wirken_audit::SqliteSessionLog::open(&cfg.audit_db_path())
-            .context("Failed to open session log")?;
-        let active = count_active_session_scoped_approvals(&log, &composite)
+        let log = super::open_signed_session_log(&cfg)?;
+        let active = count_active_session_scoped_approvals(&*log, &composite)
             .context("Failed to count active session-scoped approvals")?;
         if active > 0 {
             emit_session_scoped_approvals_cleared(
-                &log,
+                &*log,
                 &composite,
                 active,
                 SESSION_CLEAR_REASON_ENDED,
@@ -242,6 +241,16 @@ pub async fn close(id: &str) -> Result<()> {
 
     println!("  Session '{id}' closed.");
     Ok(())
+}
+
+/// The hash a report shows for a row that did not match, empty when the
+/// row is not on the session any more.
+fn stored_hash(actual_hash: &str) -> &str {
+    if actual_hash.is_empty() {
+        "none, the row is gone"
+    } else {
+        actual_hash
+    }
 }
 
 /// `wirken sessions verify <session_id> [--strict]`.
@@ -486,7 +495,7 @@ pub async fn verify(
                 .is_some();
             let unverifiable = |reason: &str| -> ! {
                 let chain_status = session_log
-                    .verify(&probe_handle)
+                    .verify_to_recorded_head(&probe_handle)
                     .unwrap_or(wirken_audit::SessionVerifyResult::Empty);
                 println!();
                 println!("  wirken sessions verify {session_id}");
@@ -508,7 +517,8 @@ pub async fn verify(
                         ..
                     } => {
                         println!(
-                            "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                            "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {}",
+                            stored_hash(actual_hash)
                         );
                         println!();
                         std::process::exit(3);
@@ -786,7 +796,8 @@ pub async fn verify(
             ..
         } => {
             println!(
-                "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {}",
+                stored_hash(actual_hash)
             );
         }
     }
@@ -1020,7 +1031,7 @@ async fn verify_lyrik_multi_lane(
     // sandbox calls, Semgrep seeds) when it holds rows.
     let root_handle = session_log.handle_for(wirken_audit::SessionId::new(session_id.to_string()));
     if session_log.last_index(&root_handle)?.is_some() {
-        match session_log.verify(&root_handle)? {
+        match session_log.verify_to_recorded_head(&root_handle)? {
             wirken_audit::SessionVerifyResult::Ok { rows_verified } => {
                 println!("  run lane ({session_id}): OK ({rows_verified} rows)");
             }
@@ -1035,7 +1046,8 @@ async fn verify_lyrik_multi_lane(
             } => {
                 any_broken = true;
                 println!(
-                    "  run lane ({session_id}): BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                    "  run lane ({session_id}): BROKEN at seq {seq}: expected {expected_hash}, got {}",
+                    stored_hash(&actual_hash)
                 );
             }
         }
@@ -1149,7 +1161,8 @@ async fn verify_lyrik_multi_lane(
                 ..
             } => {
                 println!(
-                    "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {actual_hash}"
+                    "  chain:               BROKEN at seq {seq}: expected {expected_hash}, got {}",
+                    stored_hash(actual_hash)
                 );
             }
         }

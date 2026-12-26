@@ -3602,6 +3602,151 @@ mod chain_head_signing {
         }
     }
 
+    /// The check of one lane agrees with that of the whole log, through
+    /// a cut, a redaction, a rewind and a prune of its first rows.
+    #[test]
+    fn one_lane_is_held_to_its_newest_recorded_head() {
+        use crate::session_log::SessionVerifyResult;
+        let (log, h, _signer) = fresh_signed();
+        // A name that is the start of another lane's is not that lane.
+        let other = log.handle_for(SessionId::new("sig-sess-2"));
+        for n in 0..4 {
+            for h in [&h, &other] {
+                log.append(h, TrustLevel::User, user_msg(&format!("row {n}")))
+                    .unwrap();
+            }
+        }
+        let whole = |h| {
+            matches!(
+                log.verify_to_recorded_head(h).unwrap(),
+                SessionVerifyResult::Ok { .. }
+            )
+        };
+        log.redact(&h, 2, &user_msg("[removed]"), "op", "test")
+            .unwrap();
+        log.append(&h, TrustLevel::User, user_msg("later")).unwrap();
+        assert!(whole(&h));
+        log.rewind(&h, 1, "user_undo").unwrap();
+        assert!(whole(&h));
+        let head = log
+            .emit_chain_head(&h, ChainHeadReason::Checkpoint)
+            .unwrap()
+            .unwrap();
+        let delete = |lane: &str, op: &str, at: u64| {
+            log.raw_conn_for_test()
+                .lock()
+                .unwrap()
+                .execute(
+                    &format!("DELETE FROM session_events WHERE session_id = ?1 AND seq {op} ?2"),
+                    params![lane, at as i64],
+                )
+                .unwrap()
+        };
+        assert_eq!(delete("sig-sess", ">=", head), 1);
+        match log.verify_to_recorded_head(&h).unwrap() {
+            SessionVerifyResult::Broken {
+                seq, actual_hash, ..
+            } => assert_eq!((seq, actual_hash.as_str()), (head, "")),
+            cut => panic!("a cut lane verified: {cut:?}"),
+        }
+        assert!(
+            crate::legacy_compat::recorded_head_break(&log)
+                .unwrap()
+                .is_some()
+        );
+        assert!(whole(&other));
+        // Its newest head was the one after its first row.
+        delete("sig-sess-2", "<", 3);
+        assert!(
+            crate::legacy_compat::lane_recorded_head_break(
+                &log.raw_conn_for_test().lock().unwrap(),
+                "sig-sess-2"
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    /// Each restricting row is followed by one head over it, recorded
+    /// on the heads lane, and no other row gets one of its own.
+    #[test]
+    fn a_restricting_row_is_written_under_a_head() {
+        let (log, h, _signer) = fresh_signed();
+        let label = SessionEvent::ReadSensitivityObserved {
+            sensitivity: "workspace".into(),
+            tool: "read_file".into(),
+        };
+        log.append(&h, TrustLevel::User, user_msg("one")).unwrap();
+        let at = log.append(&h, TrustLevel::System, label.clone()).unwrap();
+        log.append(&h, TrustLevel::User, user_msg("two")).unwrap();
+        // The first row of a session opens it under one head, not two.
+        let first = log.handle_for(SessionId::new("opens-restricted"));
+        log.append(&first, TrustLevel::System, label).unwrap();
+
+        let ranges = |h| -> Vec<(ChainHeadReason, u64, u64)> {
+            head_rows(&log, h)
+                .into_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::ChainHead {
+                        reason,
+                        sequence_range_start,
+                        sequence_range_end,
+                        ..
+                    } => Some((reason, sequence_range_start, sequence_range_end)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(at, 2);
+        assert_eq!(
+            ranges(&h),
+            [
+                (ChainHeadReason::SessionStart, 0, 0),
+                (ChainHeadReason::Checkpoint, 2, 2),
+            ]
+        );
+        assert_eq!(ranges(&first), [(ChainHeadReason::SessionStart, 0, 0)]);
+        for h in [&h, &first] {
+            assert!(matches!(
+                log.verify_to_recorded_head(h).unwrap(),
+                crate::session_log::SessionVerifyResult::Ok { .. }
+            ));
+            let signatures = log.verify_signatures(h).unwrap();
+            assert_eq!(signatures.first_invalid, None);
+        }
+    }
+
+    /// The row and its head are one write: where the head cannot be
+    /// recorded, the row is not on the lane either.
+    #[test]
+    fn a_restricting_row_whose_head_fails_is_not_written() {
+        let (log, h, _signer) = fresh_signed();
+        log.append(&h, TrustLevel::User, user_msg("one")).unwrap();
+        let before = log.last_index(&h).unwrap();
+        let refuse = |sql: &str| {
+            log.raw_conn_for_test()
+                .lock()
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        refuse(
+            "CREATE TRIGGER no_heads BEFORE INSERT ON session_events
+             WHEN NEW.session_id = 'gateway-heads'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
+        let entered = SessionEvent::PhaseEntered {
+            skill_id: "s".into(),
+            phase_name: "p".into(),
+            denied: Default::default(),
+        };
+        log.append(&h, TrustLevel::System, entered.clone())
+            .unwrap_err();
+        assert_eq!(log.last_index(&h).unwrap(), before);
+        refuse("DROP TRIGGER no_heads;");
+        log.append(&h, TrustLevel::System, entered).unwrap();
+    }
+
     /// A redaction rewrites hashes under heads the heads lane recorded,
     /// and a rewind deletes one. Each writes a head in the same
     /// transaction, recorded in turn, so the log still verifies.

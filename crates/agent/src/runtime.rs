@@ -7181,10 +7181,25 @@ impl Agent {
     /// that the chain does not record. See [`VerifyOptions`].
     pub async fn verify_with(&self, opts: VerifyOptions) -> Result<VerifyReport, AgentError> {
         // 1. Chain integrity.
-        let chain_status = self
+        let mut chain_status = self
             .session_log
-            .verify(&self.session_handle)
+            .verify_to_recorded_head(&self.session_handle)
             .map_err(|e| AgentError::SessionLog(e.to_string()))?;
+        // A head still on the lane under another hash: its rows were
+        // rewritten and chained again. The replay says which diverge;
+        // where none does, the head is the finding.
+        let mut rewritten = None;
+        if let wirken_audit::SessionVerifyResult::Broken { actual_hash, .. } = &chain_status
+            && !actual_hash.is_empty()
+        {
+            let chain = self
+                .session_log
+                .verify(&self.session_handle)
+                .map_err(|e| AgentError::SessionLog(e.to_string()))?;
+            if !matches!(chain, wirken_audit::SessionVerifyResult::Broken { .. }) {
+                rewritten = Some(std::mem::replace(&mut chain_status, chain));
+            }
+        }
         if let wirken_audit::SessionVerifyResult::Broken { .. } = &chain_status {
             return Ok(VerifyReport {
                 events_total: 0,
@@ -7562,6 +7577,11 @@ impl Agent {
                 .iter()
                 .map(ExecLocationFinding::divergence),
         );
+        if let Some(rewritten) = rewritten
+            && divergences.is_empty()
+        {
+            chain_status = rewritten;
+        }
         Ok(VerifyReport {
             events_total,
             events_verified,

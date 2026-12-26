@@ -78,6 +78,12 @@ impl SessionLog for FailingAppendLog {
     ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
         self.inner.verify(handle)
     }
+    fn verify_to_recorded_head(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
+        self.inner.verify_to_recorded_head(handle)
+    }
 }
 
 /// A session log whose lock is poisoned after `left` more reads and
@@ -151,6 +157,13 @@ impl SessionLog for PoisonedAfter {
     ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
         self.take()?;
         self.inner.verify(handle)
+    }
+    fn verify_to_recorded_head(
+        &self,
+        handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+    ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
+        self.take()?;
+        self.inner.verify_to_recorded_head(handle)
     }
 }
 
@@ -5356,6 +5369,13 @@ mod subagent_bound_at_wake {
             handle: &SessionHandle<OwnSession>,
         ) -> Result<SessionVerifyResult, AuditError> {
             self.inner.verify(handle)
+        }
+
+        fn verify_to_recorded_head(
+            &self,
+            handle: &SessionHandle<OwnSession>,
+        ) -> Result<SessionVerifyResult, AuditError> {
+            self.inner.verify_to_recorded_head(handle)
         }
     }
 

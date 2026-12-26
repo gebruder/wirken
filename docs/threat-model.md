@@ -221,11 +221,15 @@ What the controls protect, in the order a loss matters:
     accept, and a row that misattributes its actor, channel, agent or key id.
     Each signed head is recorded on the `gateway-heads` lane, and
     verification holds each session to the newest head recorded for it, so
-    rows cut from the end of a session with its heads are a break. Not
-    detected: rows after a session's newest head cut alone, and the end of
-    `gateway-heads` cut together with every session's newest heads. The
-    SIEM forwarder's copy of the heads lane, forwarded by default, shows
-    that cut.
+    rows cut from the end of a session with its heads are a break. A head
+    is written over each row that limits an agent, and a wake makes the
+    same check. Not detected: rows after a session's newest head cut
+    alone, and the end of `gateway-heads` cut together with every
+    session's newest heads. A wake reads only its own session's records on
+    `gateway-heads`, so it does not notice those deleted or edited;
+    `wirken audit verify` does, up to that lane's own last head. The SIEM
+    forwarder's copy of the heads lane, forwarded by default, shows a cut
+    of both.
     What the hash covers is in [audit-cli.md](audit-cli.md), "Hash chain
     construction": the leaf hash is over the row's canonical-JSON payload,
     chained per session.
@@ -618,7 +622,8 @@ What each control leaves outside it, stated once. Other pages link here.
 - `wirken audit verify` without `--anchor` checks against a public key
   stored beside the chain. A same-user process can replace both.
 - Removing the last rows of a session after its last signed head is not
-  detected. Removing a whole session, `audit.db` or the data directory
+  detected. None of them limits the agent: each row that does is under a
+  head. A log with no signing key has no heads. Removing a whole session, `audit.db` or the data directory
   removes the evidence; an empty log verifies.
 - `wirken sessions verify` does not check head signatures; `wirken audit
   verify` does. Verification re-executes `read_file` and `list_files` only,

@@ -626,32 +626,77 @@ pub(crate) fn recorded_head_break(
             }
         }
         for (lane, (head_seq, recorded_hash)) in newest {
-            let first: Option<i64> = tx.query_row(
-                "SELECT MIN(seq) FROM session_events WHERE session_id = ?1",
-                params![lane],
-                |row| row.get(0),
-            )?;
-            if first.is_some_and(|first| head_seq < first as u64) {
-                continue;
-            }
-            let stored_hash: Option<String> = tx
-                .query_row(
-                    "SELECT hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
-                    params![lane, head_seq as i64],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if stored_hash.as_deref() != Some(recorded_hash.as_str()) {
-                return Ok(Some(RecordedHeadBreak {
-                    lane,
-                    head_seq,
-                    recorded_hash,
-                    stored_hash: stored_hash.unwrap_or_default(),
-                }));
+            let cut = head_break(&tx, lane, head_seq, recorded_hash)?;
+            if cut.is_some() {
+                return Ok(cut);
             }
         }
         Ok(None)
     })
+}
+
+/// [`recorded_head_break`] for one lane. Reads the heads lane from its
+/// end, so a lane with a recent head is answered from a few rows.
+pub(crate) fn lane_recorded_head_break(
+    conn: &rusqlite::Connection,
+    lane: &str,
+) -> Result<Option<RecordedHeadBreak>, AuditError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)?;
+    // The field as an append stores it.
+    let named = format!("\"lane\":{}", serde_json::to_string(lane)?);
+    let newest: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM session_events
+              WHERE session_id = ?1 AND instr(payload, ?2) > 0
+              ORDER BY seq DESC LIMIT 1",
+            params![GATEWAY_HEADS_SESSION, named],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = newest else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<SessionEvent>(&payload)? {
+        SessionEvent::LaneHeadRecorded {
+            lane,
+            head_seq,
+            head_hash,
+        } => head_break(&tx, lane, head_seq, head_hash.0),
+        _ => Ok(None),
+    }
+}
+
+/// The break where `lane` does not hold the head recorded for it.
+fn head_break(
+    conn: &rusqlite::Connection,
+    lane: String,
+    head_seq: u64,
+    recorded_hash: String,
+) -> Result<Option<RecordedHeadBreak>, AuditError> {
+    let first: Option<i64> = conn.query_row(
+        "SELECT MIN(seq) FROM session_events WHERE session_id = ?1",
+        params![lane],
+        |row| row.get(0),
+    )?;
+    if first.is_some_and(|first| head_seq < first as u64) {
+        return Ok(None);
+    }
+    let stored_hash: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM session_events WHERE session_id = ?1 AND seq = ?2",
+            params![lane, head_seq as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if stored_hash.as_deref() == Some(recorded_hash.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(RecordedHeadBreak {
+        lane,
+        head_seq,
+        recorded_hash,
+        stored_hash: stored_hash.unwrap_or_default(),
+    }))
 }
 
 pub(crate) fn list_session_ids(log: &SqliteSessionLog) -> Result<Vec<String>, AuditError> {

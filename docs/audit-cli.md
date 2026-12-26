@@ -268,11 +268,20 @@ hash, and the current chain hash. Heads are written at session boundaries, on
 a cadence of every 1000 appends or 5 minutes of wall-clock since the last
 head, on log rotation, after a redaction, and over the marker of a rewind.
 
+A head is also written over each row a later wake takes a limit on the agent
+from, in the transaction that writes the row: `subagent_session_bound`,
+`phase_entered`, `read_sensitivity_observed`,
+`session_scoped_approvals_cleared` and `session_grant_revoked`. Its `reason`
+is `checkpoint`, or `session_start` when the row opens the session.
+
 Each head on any other lane is recorded, in the same transaction, as a
 `lane_head_recorded` row on the `gateway-heads` lane, which has heads of its
 own. A redaction and a rewind write their head in the transaction that
 rewrites or deletes the rows, so the newest recorded head of a lane is always
-on it.
+on it. An agent is not woken on a session that no longer has its newest
+recorded head, or whose chain is broken; the error names the row and
+`wirken sessions verify`. A session with no recorded head, as on a log with no
+signing key, is held to its chain alone.
 
 ```text
 "wirken/audit-chain-head/v1\0"        (domain separator, including the NUL)
@@ -751,9 +760,9 @@ One level only. A child's own children are not opened. Any finding exits `5`.
 #### Sessions with no binding row
 
 A session whose id has the sub-agent shape but carries no binding row arises
-two ways: a chain written before the row existed, or one where the write
-failed or the chain was truncated. Either way the ceiling it ran under is
-unrecoverable.
+two ways: a chain written before the row existed, or one with no signed heads
+that was cut. Where the lane had signed heads, a cut fails the wake instead.
+Either way the ceiling it ran under is unrecoverable.
 
 **Running it.** A live-purpose wake clamps to `tier1` with an empty tool set
 and logs at `error`. That is deliberately unusable: the child cannot be

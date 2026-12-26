@@ -202,7 +202,7 @@ async fn tools(factory: &AgentFactory, agent: &str, session_id: &str) -> Value {
 pub(crate) async fn verify(log: Arc<SqliteSessionLog>, session_id: String) -> Value {
     let checked = tokio::task::spawn_blocking(move || {
         let handle = log.handle_for(SessionId::new(session_id));
-        let chain = log.verify(&handle);
+        let chain = log.verify_to_recorded_head(&handle);
         let signatures = log.verify_signatures(&handle);
         (chain, signatures)
     })

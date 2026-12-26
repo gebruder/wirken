@@ -194,8 +194,9 @@ pub enum ChainHeadReason {
     /// Explicit session-close head, also emitted on graceful gateway
     /// shutdown.
     SessionEnd,
-    /// Cadence-driven head: every 1000 appends or 5 minutes of
-    /// wall-clock since the last head, whichever comes first.
+    /// Every 1000 appends or 5 minutes of wall-clock since the last
+    /// head, whichever comes first, and over each row that
+    /// [`SessionEvent::restricts_the_agent`].
     Checkpoint,
     /// Audit-log file rotation. Emitted before the rotate so the
     /// pre-rotate file ends with a signed head.
@@ -3555,6 +3556,24 @@ pub enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    /// Whether a later wake takes a limit on the agent from this row: a
+    /// sub-agent's binding, an active phase, a label from a sensitive
+    /// read, or the end of a session-scoped grant. A signed log writes
+    /// a head over each, so a row cut from the end of its session is
+    /// noticed. A new row that a wake reads a limit from belongs here.
+    pub fn restricts_the_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::SubagentSessionBound { .. }
+                | Self::PhaseEntered { .. }
+                | Self::ReadSensitivityObserved { .. }
+                | Self::SessionScopedApprovalsCleared { .. }
+                | Self::SessionGrantRevoked { .. }
+        )
+    }
+}
+
 /// What a search of imported archives came to.
 ///
 /// Three outcomes, each meaning only itself. `Hits` says the term is
@@ -4371,6 +4390,17 @@ pub trait SessionLog: Send + Sync {
     /// [`SessionVerifyResult::Empty`] for a session with no events.
     fn verify(&self, handle: &SessionHandle<OwnSession>)
     -> Result<SessionVerifyResult, AuditError>;
+
+    /// [`Self::verify`], and hold the session to the newest signed head
+    /// recorded for it: rows cut from its end leave a shorter chain
+    /// that is whole. A session that no longer has that head is
+    /// [`SessionVerifyResult::Broken`] at it, with an empty
+    /// `actual_hash` when the row is gone. A session with no recorded
+    /// head is held to its chain alone.
+    fn verify_to_recorded_head(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<SessionVerifyResult, AuditError>;
 }
 
 /// A flattened `PermissionDenied` event, tagged with its session
@@ -5607,12 +5637,46 @@ impl SqliteSessionLog {
         let fresh =
             !is_chain_head && self.signer.is_some() && self.is_session_start(&conn, &session_id)?;
 
+        if let Some(signer) = &self.signer
+            && event.restricts_the_agent()
+        {
+            return self.append_under_head(&conn, handle, trust, event, ts_override, fresh, signer);
+        }
+
         let next_seq = append_inner(&conn, handle, trust, event, ts_override)?;
         if !is_chain_head {
             self.cadence_after_append(&conn, handle, fresh)?;
         }
 
         Ok(next_seq)
+    }
+
+    /// Append a row and the signed head over it as one transaction, so
+    /// neither is on the lane without the other.
+    #[allow(clippy::too_many_arguments)]
+    fn append_under_head(
+        &self,
+        conn: &Connection,
+        handle: &SessionHandle<OwnSession>,
+        trust: TrustLevel,
+        event: SessionEvent,
+        ts_override: Option<Timestamp>,
+        fresh: bool,
+        signer: &AuditSigningKey,
+    ) -> Result<u64, AuditError> {
+        let heads_fresh = self.heads_lane_fresh(conn, handle)?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let seq = insert_row(&tx, handle, trust, event, ts_override, None)?;
+        let reason = if fresh {
+            ChainHeadReason::SessionStart
+        } else {
+            ChainHeadReason::Checkpoint
+        };
+        let head = self.insert_chain_head(&tx, handle, reason, signer, None, None)?;
+        tx.commit()?;
+        self.after_chain_head(conn, handle, head, heads_fresh)?;
+        Ok(seq)
     }
 
     /// The chain-head cadence after a row that is not itself a head:
@@ -5941,6 +6005,29 @@ impl SessionLog for SqliteSessionLog {
                 rows_verified: count,
             })
         }
+    }
+
+    fn verify_to_recorded_head(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<SessionVerifyResult, AuditError> {
+        let chain = self.verify(handle)?;
+        let verified_count = match chain {
+            SessionVerifyResult::Ok { rows_verified } => rows_verified as u64,
+            SessionVerifyResult::Empty => 0,
+            SessionVerifyResult::Broken { .. } => return Ok(chain),
+        };
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
+        let cut = crate::legacy_compat::lane_recorded_head_break(&conn, handle.id.as_str())?;
+        Ok(match cut {
+            None => chain,
+            Some(cut) => SessionVerifyResult::Broken {
+                seq: cut.head_seq,
+                expected_hash: cut.recorded_hash,
+                actual_hash: cut.stored_hash,
+                verified_count,
+            },
+        })
     }
 }
 

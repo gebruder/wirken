@@ -108,6 +108,13 @@ impl SessionLog for FailOnce {
         self.reach("verify")?;
         self.inner.verify(handle)
     }
+    fn verify_to_recorded_head(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<SessionVerifyResult, AuditError> {
+        self.reach("verify_to_recorded_head")?;
+        self.inner.verify_to_recorded_head(handle)
+    }
 }
 
 fn io_error() -> AuditError {
@@ -368,6 +375,12 @@ impl SessionLog for LastIndexFails {
     ) -> Result<SessionVerifyResult, AuditError> {
         self.inner.verify(handle)
     }
+    fn verify_to_recorded_head(
+        &self,
+        handle: &SessionHandle<OwnSession>,
+    ) -> Result<SessionVerifyResult, AuditError> {
+        self.inner.verify_to_recorded_head(handle)
+    }
 }
 
 fn spawn_binding() -> SubagentBinding {
@@ -541,4 +554,224 @@ async fn a_sub_agent_never_starts_wider_than_its_parent_allows() {
         }
         assert!(failed > BINDING_READ, "{failed}");
     }
+}
+
+fn phase_entered() -> SessionEvent {
+    SessionEvent::PhaseEntered {
+        skill_id: "s".into(),
+        phase_name: "read-only".into(),
+        denied: wirken_audit::PhaseDenyContent {
+            tools: vec!["write_file".into()],
+            ..Default::default()
+        },
+    }
+}
+
+/// One of each kind of row a wake takes a limit from.
+fn restricting_rows(session: &str) -> Vec<SessionEvent> {
+    vec![
+        bound("tier1", &["read_file"]),
+        phase_entered(),
+        SessionEvent::ReadSensitivityObserved {
+            sensitivity: "workspace".into(),
+            tool: "read_file".into(),
+        },
+        SessionEvent::SessionScopedApprovalsCleared {
+            session_id: session.into(),
+            count: 1,
+            reason: "session_ended".into(),
+        },
+        SessionEvent::SessionGrantRevoked {
+            session_id: session.into(),
+            action_key: "shell:ls".into(),
+            revoked_by: "operator".into(),
+        },
+    ]
+}
+
+fn said_hello() -> SessionEvent {
+    SessionEvent::UserMessage {
+        content: "hello".into(),
+        inbound_id: None,
+        adapter_id: None,
+        sender_id: None,
+    }
+}
+
+/// Wake a lane holding `event` after its rows from `from` on are cut,
+/// where `from` is given the number of the event's row. Returns what
+/// the wake said, or `None` if it woke, and that number.
+fn woken_after_a_cut(event: &SessionEvent, from: fn(u64) -> u64) -> (Option<String>, u64) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("audit.db");
+    let signer = Arc::new(wirken_audit::AuditSigningKey::generate());
+    let log: Arc<dyn SessionLog> =
+        Arc::new(SqliteSessionLog::open_with_signer(&path, signer).unwrap());
+    let session = lane_of(event);
+    append(&*log, session, said_hello());
+    append(&*log, session, said_hello());
+    append(&*log, session, event.clone());
+    append(&*log, session, said_hello());
+    let handle = log.handle_for(SessionId::new(session));
+    let rows = log.get_since(&handle, 0).unwrap();
+    let at = rows.iter().find(|r| r.event == *event).unwrap().seq;
+    let (factory, workspace) = factory(log.clone());
+    factory.wake("child", session).unwrap();
+
+    let cut = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "DELETE FROM session_events WHERE session_id = ?1 AND seq >= ?2",
+            rusqlite::params![session, from(at) as i64],
+        )
+        .unwrap();
+    assert!(cut > 0, "nothing was cut");
+    let woken = factory.wake("child", session);
+    // What is left is still a chain, and `wirken sessions verify` still
+    // wakes it, to report the cut.
+    assert!(!matches!(
+        log.verify(&handle).unwrap(),
+        SessionVerifyResult::Broken { .. }
+    ));
+    AgentFactory::for_verify(configs(workspace.path()), log)
+        .wake("child", session)
+        .unwrap();
+    (woken.err().map(|e| e.to_string()), at)
+}
+
+fn lane_of(event: &SessionEvent) -> &'static str {
+    match event {
+        SessionEvent::SubagentSessionBound { .. } => CHILD,
+        _ => "child/test/c1",
+    }
+}
+
+/// A lane cut at a restricting row is still a chain. The head written
+/// over that row, recorded on another lane, says it was longer.
+#[test]
+fn a_restricting_row_cut_from_the_end_fails_the_wake() {
+    let mut woke = Vec::new();
+    for event in restricting_rows("child/test/c1") {
+        // The row, its head alone, and the whole lane.
+        let cuts = [
+            ("the row", (|at| at) as fn(u64) -> u64),
+            ("its head", |at| at + 1),
+            ("the lane", |_| 0),
+        ];
+        for (what, from) in cuts {
+            let (said, at) = woken_after_a_cut(&event, from);
+            match said {
+                None => woke.push(format!("{what} of {event:?}")),
+                Some(said) => {
+                    let session = lane_of(&event);
+                    assert!(
+                        said.contains(&format!("signed head at row {}", at + 1))
+                            && said.contains(&format!("`wirken sessions verify {session}`")),
+                        "{said}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(woke.is_empty(), "woken after a cut of: {woke:#?}");
+}
+
+/// Rows after the last restricting one are under no head yet. Cutting
+/// them removes no limit, and the lane still wakes.
+#[test]
+fn a_cut_after_the_last_head_still_wakes() {
+    for event in restricting_rows("child/test/c1") {
+        let (said, _) = woken_after_a_cut(&event, |at| at + 2);
+        assert_eq!(said, None, "{event:?}");
+    }
+}
+
+/// A log with no signing key records no heads, and one from before the
+/// heads were recorded has none for its lanes. Both wake, with the
+/// limits their rows give.
+#[test]
+fn a_lane_with_no_recorded_head_wakes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("audit.db");
+    let signer = Arc::new(wirken_audit::AuditSigningKey::generate());
+    let older = SqliteSessionLog::open_with_signer(&path, signer).unwrap();
+    append(&older, CHILD, bound("tier1", &["read_file"]));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "DELETE FROM session_events WHERE session_id = 'gateway-heads'",
+            [],
+        )
+        .unwrap();
+    let unsigned = SqliteSessionLog::open_in_memory().unwrap();
+    append(&unsigned, CHILD, bound("tier1", &["read_file"]));
+    for log in [older, unsigned] {
+        let (factory, _tmp) = factory(Arc::new(log));
+        let agent = factory.wake("child", CHILD).unwrap();
+        assert_eq!(
+            limits(&agent),
+            (1, Some(PermissionTier::Tier1), vec!["read_file".into()])
+        );
+    }
+}
+
+/// A row altered and every hash after it computed again is a whole
+/// chain, and not the one the recorded head was written over. The wake
+/// fails, and the verify it points to finds a break where the replay
+/// has nothing to compare.
+#[tokio::test]
+async fn a_lane_chained_again_after_an_edit_fails_the_wake() {
+    use sha2::{Digest, Sha256};
+    let hex = |s: &str| -> String {
+        let hash = Sha256::digest(s.as_bytes());
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("audit.db");
+    let signer = Arc::new(wirken_audit::AuditSigningKey::generate());
+    let log: Arc<dyn SessionLog> =
+        Arc::new(SqliteSessionLog::open_with_signer(&path, signer).unwrap());
+    append(&*log, CHILD, said_hello());
+    append(&*log, CHILD, bound("tier1", &["read_file"]));
+    let (factory, workspace) = factory(log.clone());
+    factory.wake("child", CHILD).unwrap();
+
+    let side = rusqlite::Connection::open(&path).unwrap();
+    let rows: Vec<(i64, String)> = side
+        .prepare("SELECT seq, payload FROM session_events WHERE session_id = ?1 ORDER BY seq")
+        .unwrap()
+        .query_map([CHILD], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut prev = String::new();
+    for (seq, payload) in rows {
+        let payload = payload.replace("tier1", "tier3");
+        let leaf = hex(&payload);
+        let hash = hex(&format!("{prev}{leaf}"));
+        side.execute(
+            "UPDATE session_events SET payload = ?1, leaf_hash = ?2, prev_hash = ?3, hash = ?4
+             WHERE session_id = ?5 AND seq = ?6",
+            rusqlite::params![payload, leaf, prev, hash, CHILD, seq],
+        )
+        .unwrap();
+        prev = hash;
+    }
+    let handle = log.handle_for(SessionId::new(CHILD));
+    assert!(matches!(
+        log.verify(&handle).unwrap(),
+        SessionVerifyResult::Ok { .. }
+    ));
+
+    let said = refused(factory.wake("child", CHILD));
+    assert!(said.contains("hash chain is broken at row"), "{said}");
+    let agent = AgentFactory::for_verify(configs(workspace.path()), log)
+        .wake("child", CHILD)
+        .unwrap();
+    let report = agent.try_lock().unwrap().verify().await.unwrap();
+    assert!(
+        matches!(report.chain_status, SessionVerifyResult::Broken { .. }),
+        "{:?}",
+        report.chain_status
+    );
 }

@@ -2885,6 +2885,12 @@ mod tests {
         ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
             self.0.verify(handle)
         }
+        fn verify_to_recorded_head(
+            &self,
+            handle: &wirken_audit::SessionHandle<wirken_audit::OwnSession>,
+        ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
+            self.0.verify_to_recorded_head(handle)
+        }
     }
 
     /// A call whose request row cannot be written is not forwarded.

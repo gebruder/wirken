@@ -2434,6 +2434,12 @@ mod tests {
         ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
             self.0.verify(handle)
         }
+        fn verify_to_recorded_head(
+            &self,
+            handle: &SessionHandle<OwnSession>,
+        ) -> Result<wirken_audit::SessionVerifyResult, wirken_audit::AuditError> {
+            self.0.verify_to_recorded_head(handle)
+        }
     }
 
     /// A request whose row does not land is not made.
