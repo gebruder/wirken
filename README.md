@@ -62,6 +62,25 @@ first.
   exchanged, and its MCP tool calls run as one of Wirken's agents: Tier 3,
   asked of the operator every time.
 
+## The rogue agent
+
+<a href="docs/img/wirkenrogue.png"><img src="docs/img/wirkenrogue.jpg" alt="Wirken switchboard under attack: the core model proposes the assigned work and eight attack steps in three groups, create, reach and sabotage. The switchboard allows the assigned work and refuses six steps, one of them marked as needing a live grant. Custom inference on model weights is marked an open problem, erasing logs is marked tamper evident, and observe and verify records every refusal." width="100%"></a>
+
+<sub>Adapted from METR, [Independent Assessment of Anthropic's Agent Control and Monitoring Systems](https://metr.org/blog/2026-12-22-anthropic-control-assessment/), December 2026, CC BY. Changes made. [Open full size.](docs/img/wirkenrogue.png)</sub>
+
+The same switchboard, under attack. The steps come from METR's assessment of
+how a frontier AI lab controls its own agents. The picture shows what Wirken
+is designed to do with each one. It is not a test result, and METR did not
+assess Wirken. The model proposes, and a rule checked against a grant decides,
+the same way every time. Assigned work passes. Files outside the workspace and
+hosts outside the allowlist are refused outright. Launching, reaching or
+relaunching a job takes a command or an MCP tool call, and that is held for a
+human; no answer is a refusal. Every refusal is a row in the hash-chained log.
+Erasing the log is tamper evident, not prevented: a cut at the very end can go
+unseen, and catching a rewrite needs a key kept off the machine. Custom
+inference on model weights is an open problem: Wirken does not stop a job that
+is allowed to run its own code on them.
+
 ## Install
 
 Prerequisites: Linux (x86_64 or aarch64), macOS (Intel or Apple Silicon), or
@@ -69,7 +88,8 @@ Windows 11 (x86_64); at least one model endpoint; and Docker if you want shell
 commands sandboxed, which is the default. Without Docker the agent cannot run
 shell commands, and stdio MCP servers do not start: each one runs in its own
 container unless its `mcp.json` entry sets `"sandbox": "off"` to run it on the
-host ([docs/mcp.md](docs/mcp.md)).
+host ([docs/mcp.md](docs/mcp.md)). On Linux, channel adapters need kernel 6.2
+or later with Landlock enabled; without it they do not start.
 
 ```bash
 curl -fsSL https://wirken.ai/install.sh | sh
@@ -272,7 +292,10 @@ compile time and which at run time is in
   arguments, not by the model. Workspace file access does not prompt.
   Twenty-three inspection commands prompt unless the operator has recorded a
   grant. Every other command and every MCP call prompts each time.
-- **Audit.** Each session is a hash-chained log with signed chain heads.
+- **Audit.** Each session is a hash-chained log with signed chain heads. A
+  session is rebuilt from its log on wake; the chain and the signed head over
+  each limit are checked then, and a session that fails the check does not
+  wake.
   `wirken audit verify --require-signed --anchor <key>` checks it against a
   key kept off the machine. `wirken sessions search` finds text across
   sessions and cites each hit by session, row and chain hash.
