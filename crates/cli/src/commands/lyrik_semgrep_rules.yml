@@ -39,13 +39,66 @@ rules:
               - pattern: std::env::args()
               - pattern: std::env::var($X)
               - pattern: $REQ.headers().get($H)
-    pattern-sinks:
-      # A format! whose string opens with a SQL verb.
+    # Semgrep keeps a macro's inline {name}, name = value and value.call()
+    # arguments as text, which carries no taint. This reads each name by
+    # regex, compares it with the variable the input was bound to, and
+    # marks the macro. The first regex reads {name} and {name:spec}, not
+    # {{name}} and not a name the macro sets itself. The second reads a
+    # name that opens an argument or its value, outside strings and
+    # comments; its \G goes on from the last match in the same macro.
+    pattern-propagators:
       - patterns:
-          - pattern: format!($SQL, ..., $X, ...)
+          - pattern-either:
+              - pattern-inside: |
+                  $N = $V;
+                  ...
+              - pattern-inside: |
+                  let $N: $T = $V;
+                  ...
+              - pattern-inside: if let $W($N) = $V { ... }
+              - pattern-inside: while let $W($N) = $V { ... }
+              - pattern-inside: for $N in $V { ... }
+          - pattern-inside: $MAC(...)
+          - metavariable-regex:
+              metavariable: $MAC
+              regex: '^(format|format_args|write|writeln)!$'
+          - pattern-either:
+              - pattern-regex: '(?<!\{)(?:\{\{)*\{(?<C>[A-Za-z_]\w*)\s*[:}](?!(?s:[^;]*),\s*\k<C>\s*=[^=])'
+              - pattern-regex: '(?s)(?:\b(?:format|format_args|write|writeln)!\s*[(\[{]|\G(?!\A))(?:r(#*)".*?"\1|"(?:[^"\\]|\\.)*+"|''"''|//[^\n]*+|(?!r#*"|''"''|//)[^";])*?[,=]\s*&?(?:mut\s+)?\K(?<C>[A-Za-z_]\w*)\b(?!\s*=[^=])'
+          - metavariable-comparison:
+              comparison: str($N) == str($C)
+          # Not a name that a later let binds to a literal.
+          - pattern-not:
+              patterns:
+                - pattern-inside: |
+                    let $L = $K;
+                    ...
+                - pattern-not-inside: |
+                    let mut $L = $K;
+                    ...
+                - metavariable-regex:
+                    metavariable: $K
+                    regex: '^("[^"]*"|-?\d[\w.]*|true|false)$'
+                - pattern-either:
+                    - pattern-regex: '(?<!\{)(?:\{\{)*\{(?<C>[A-Za-z_]\w*)\s*[:}](?!(?s:[^;]*),\s*\k<C>\s*=[^=])'
+                    - pattern-regex: '(?s)(?:\b(?:format|format_args|write|writeln)!\s*[(\[{]|\G(?!\A))(?:r(#*)".*?"\1|"(?:[^"\\]|\\.)*+"|''"''|//[^\n]*+|(?!r#*"|''"''|//)[^";])*?[,=]\s*&?(?:mut\s+)?\K(?<C>[A-Za-z_]\w*)\b(?!\s*=[^=])'
+                - metavariable-comparison:
+                    comparison: str($L) == str($C)
+        from: $V
+        to: $MAC
+    pattern-sinks:
+      # A macro whose string opens with a SQL verb. In lowercase or mixed
+      # case the verb needs the word that goes with it, so prose is left out.
+      - pattern-regex: '\b(?:format|format_args|write|writeln)!(?=\s*[(\[{](?:[^"]*,)?\s*(?:r#*)?"\s*(?:(?:SELECT|UPDATE|DELETE|INSERT)\b|(?i:select\b[^"]*\bfrom\b|update\b[^"]*\bset\b|delete\s+from\b|insert\s+into\b)))'
+      - patterns:
+          - pattern-either:
+              - pattern: format!($SQL, ..., $X, ...)
+              - pattern: format_args!($SQL, ..., $X, ...)
+              - pattern: write!($OUT, $SQL, ..., $X, ...)
+              - pattern: writeln!($OUT, $SQL, ..., $X, ...)
           - metavariable-regex:
               metavariable: $SQL
-              regex: '^[r#"\s]*(SELECT|UPDATE|DELETE|INSERT)\b'
+              regex: '^[r#"\s]*(?:(?:SELECT|UPDATE|DELETE|INSERT)\b|(?i:select\b[^"]*\bfrom\b|update\b[^"]*\bset\b|delete\s+from\b|insert\s+into\b))'
       # The input itself run as the query. Bound parameters are not a sink.
       - patterns:
           - pattern-either:
@@ -54,8 +107,8 @@ rules:
           - focus-metavariable: $X
     languages: [rust]
     message: |
-      Untrusted input flows into a SQL string built via format!, or is
-      run as the query. The
+      Untrusted input flows into a SQL string built via format!,
+      format_args!, write! or writeln!, or is run as the query. The
       injection framing's classical parameter-binding defence does not
       apply across the source/sink path.
     severity: WARNING

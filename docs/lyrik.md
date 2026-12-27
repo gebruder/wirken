@@ -125,6 +125,18 @@ scorers into a consensus, and does not send findings to any delivery channel.
   `test/`, `tests/`, `testsuite/`, `*_test.go`, `.semgrep`,
   `.semgrep_logs/` and `.lyrik/`. A `.semgrepignore` in the target is not
   read. In a git repository, files git ignores are not scanned.
+  `lyrik.rust.format-sql-taint` raises environment, argument and header input
+  in a SQL string built with `format!`, `format_args!`, `write!` or
+  `writeln!`, as a positional, inline `{name}` or named argument, and input
+  run as the query through `sqlx::query` or `execute`. Lowercase and
+  mixed-case SQL needs both words of the statement (`select` with `from`,
+  `update` with `set`, `delete from`, `insert into`); an uppercase verb is
+  enough alone. Semgrep 1.95.0 keeps macro arguments as text, so the rule
+  misses a macro inside another macro's arguments (`vec![format!(..)]`), an
+  argument that is itself a call (`escape(&n)`, `std::env::var(..)`), a
+  `{:n$}` width, and a name bound by a `match` arm or a tuple pattern. It
+  matches such names by text: one bound again to a literal is left out, one
+  bound again to another clean value is still raised.
 - **Tool-call preflight.** Before any target-touching work the runner probes
   the configured model through the same dispatch path, with one tool defined
   and a prompt asking the model to call it. Pass emits
