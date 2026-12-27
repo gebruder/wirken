@@ -5743,16 +5743,57 @@ impl SqliteSessionLog {
              CREATE INDEX IF NOT EXISTS idx_session_events_session_ts
                  ON session_events(session_id, ts);",
         )?;
-        // Finds the newest head recorded for a lane. Derived from the
-        // rows and in no hash. A log without it gets it on open.
-        conn.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS idx_session_events_recorded_lane
-                 ON session_events({key}, seq) WHERE {rows}",
+        build_recorded_lane_index(conn)
+    }
+}
+
+/// How long an open waits for the audit log while its index is missing.
+const INDEX_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Create the index that finds the newest head recorded for a lane, in a
+/// log without it. Derived from the rows and in no hash. The build reads
+/// the whole file, so an open that meets another process building it
+/// waits for that build and not for the usual busy timeout.
+fn build_recorded_lane_index(conn: &Connection) -> Result<(), AuditError> {
+    const NAME: &str = "idx_session_events_recorded_lane";
+    let missing = || -> Result<bool, rusqlite::Error> {
+        conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+            params![NAME],
+            |row| row.get(0),
+        )
+    };
+    if !missing()? {
+        return Ok(());
+    }
+    let usual: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    let lock =
+        || rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate);
+    conn.busy_timeout(std::time::Duration::from_secs(1))?;
+    let tx = match lock() {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            eprintln!("  Audit log: in use by another process, waiting for it.");
+            conn.busy_timeout(INDEX_BUILD_WAIT)?;
+            lock()?
+        }
+        other => other?,
+    };
+    // Another process may have built it while this one waited.
+    if missing()? {
+        if tx.query_row("SELECT EXISTS (SELECT 1 FROM session_events)", [], |row| {
+            row.get(0)
+        })? {
+            eprintln!("  Audit log: building an index, once. This reads the whole log.");
+        }
+        tx.execute_batch(&format!(
+            "CREATE INDEX {NAME} ON session_events({key}, seq) WHERE {rows}",
             key = crate::legacy_compat::RECORDED_LANE_KEY,
             rows = crate::legacy_compat::RECORDED_LANE_ROWS,
         ))?;
-        Ok(())
     }
+    tx.commit()?;
+    conn.busy_timeout(std::time::Duration::from_millis(usual.unsigned_abs()))?;
+    Ok(())
 }
 
 impl SessionLog for SqliteSessionLog {

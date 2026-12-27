@@ -1312,6 +1312,91 @@ mod session {
         assert_eq!(rows[1].hash.0, expected1);
     }
 
+    /// The build holds the log's write lock for longer than the usual busy
+    /// timeout, as a large log's does.
+    #[test]
+    fn an_open_waits_for_another_process_building_the_index() {
+        use crate::session_log::{SessionEvent, SessionId, SqliteSessionLog, TrustLevel};
+        use crate::{SessionLog, legacy_compat};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("audit.db");
+        let append = |log: &SqliteSessionLog| {
+            log.append(
+                &log.handle_for(SessionId::new("s".to_string())),
+                TrustLevel::User,
+                SessionEvent::AssistantMessage {
+                    content: "hi".into(),
+                    agent_id: "a".into(),
+                },
+            )
+            .unwrap()
+        };
+        append(&SqliteSessionLog::open(&db_path).unwrap());
+
+        let builder = rusqlite::Connection::open(&db_path).unwrap();
+        builder
+            .execute_batch("DROP INDEX idx_session_events_recorded_lane; BEGIN IMMEDIATE;")
+            .unwrap();
+        let started = Instant::now();
+        let second = {
+            let db_path = db_path.clone();
+            std::thread::spawn(move || SqliteSessionLog::open(&db_path))
+        };
+        std::thread::sleep(Duration::from_millis(7000));
+        assert!(!second.is_finished(), "the open did not wait");
+        builder
+            .execute_batch(&format!(
+                "CREATE INDEX idx_session_events_recorded_lane
+                   ON session_events({}, seq) WHERE {}; COMMIT;",
+                legacy_compat::RECORDED_LANE_KEY,
+                legacy_compat::RECORDED_LANE_ROWS,
+            ))
+            .unwrap();
+        let log = second.join().unwrap().expect("the second open succeeds");
+        assert!(started.elapsed() >= Duration::from_millis(7000));
+
+        assert_eq!(append(&log), 1);
+        let conn = log.raw_conn_for_test();
+        let conn = conn.lock().unwrap();
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000, "the usual busy timeout is back");
+    }
+
+    /// Opens that find the index missing at the same time all succeed, and
+    /// the log has it afterwards.
+    #[test]
+    fn opens_racing_to_build_the_index_all_succeed() {
+        use crate::session_log::SqliteSessionLog;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("audit.db");
+        drop(SqliteSessionLog::open(&db_path).unwrap());
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch("DROP INDEX idx_session_events_recorded_lane")
+            .unwrap();
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let db_path = db_path.clone();
+                std::thread::spawn(move || SqliteSessionLog::open(&db_path).map(|_| ()))
+            })
+            .collect();
+        for open in opens {
+            open.join().unwrap().unwrap();
+        }
+        let built: i64 = raw
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'idx_session_events_recorded_lane'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(built, 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_appends_across_distinct_connections_all_succeed() {
         // Regression for "database is locked" errors surfaced in the
