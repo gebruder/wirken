@@ -12,6 +12,20 @@ tagged.
 
 ### Operator notes
 
+- **Action needed:** a Linux kernel without Landlock ABI 3 can no longer run
+  channel adapters. They ran unconfined there before. Move the gateway to
+  Linux 6.2 or later with Landlock enabled. On other systems adapters start unconfined
+  and write an `adapter_unconfined` row.
+- **Action needed:** on Linux, channel adapters and the MCP proxy can no longer
+  reach a service on the host or a private network that is not configured. An
+  adapter reaches public addresses, the DNS servers in `/etc/resolv.conf`,
+  and, for iMessage, Matrix and Signal, its configured server. The MCP proxy
+  reaches public addresses, those DNS servers, and the HTTP servers in
+  `mcp.json`. List a local MCP server there.
+- **Action needed:** a credential can no longer be bound to both a model
+  provider and an MCP server or channel adapter. One already bound to both is
+  not handed to the MCP proxy or the adapter. Store a separate credential for
+  it.
 - A session whose hash chain is broken no longer wakes. Nor does one that has
   lost its newest signed head. The error names the row and
   `wirken sessions verify` ([audit-cli.md](docs/audit-cli.md)).
@@ -21,22 +35,11 @@ tagged.
 - The gateway raises its soft limit on open files to the hard limit at start
   and prints both. The commands, adapters and MCP proxy it starts keep the
   limit it had before.
-- The first process to open an existing audit log builds an index in it, once.
-  This reads the whole file: about 4 seconds for 4 million rows (8.9 GB) on an
-  NVMe disk, longer on a slower one. Another `wirken` process that opens the
-  log while the build runs waits 5 seconds, then fails with `database is
-  locked`; run it again. No row or hash changes.
-- On Linux an adapter does not start when the kernel lacks the Landlock support
-  its confinement needs (ABI 3, Linux 6.2). It started unconfined before. On
-  other systems it starts unconfined and writes an `adapter_unconfined` row.
-- On Linux a channel adapter connects to public addresses, the DNS servers in
-  `/etc/resolv.conf`, and, for iMessage, Matrix and Signal, its configured
-  server. The MCP proxy connects to public addresses, those DNS servers, and
-  the HTTP servers in `mcp.json`. A service on the host or a private network
-  that is not configured there is refused.
-- A credential cannot be bound both to a model provider and to an MCP server or
-  channel adapter. One already bound to both is not handed to the MCP proxy or
-  the adapter; store a separate credential for it.
+- The first process to open an existing audit log builds an index in it, once,
+  and prints a line saying so. This reads the whole file: about 4 seconds for 4
+  million rows (8.9 GB) on an NVMe disk, longer on a slower one. Another
+  `wirken` process that opens the log meanwhile waits for it, for up to an
+  hour. No row or hash changes.
 - Containers that run `exec` have a limit of one CPU.
 - Lyrik's Semgrep prescreen gives the same findings from any directory. It scans
   `vendor/`, does not read a `.semgrepignore` in the target, and its SQL rule
@@ -65,9 +68,10 @@ tagged.
   provider host list.
 - The hash chain is checked when a session wakes. It was not checked there
   before.
-- Rows cut from the end of a session can no longer drop a limit on its agent. A
-  signed head is written over each row that sets one, in the same transaction,
-  and checked on wake. A log with no signing key has no heads.
+- Rows cut from the end of a session alone can no longer drop a limit on its
+  agent. A signed head is written over each row that sets one, in the same
+  transaction, and checked on wake. What a cut can still do is under Known
+  limits.
 - A limit that cannot be written is not treated as set. A phase whose row fails
   ends the turn, a read label counts once its row is written, and
   `wirken agents stop` run again ends session grants left over from a failed
@@ -78,9 +82,9 @@ tagged.
   or in another letter case, so neither spelling goes round the injected route.
 - A credential bound to a model provider is not handed to the MCP proxy or to
   a channel adapter, even when it is also bound to one.
-- On Linux, adapters and the MCP proxy cannot connect to unconfigured services on
-  the host, such as a local Ollama, and an adapter that cannot be confined is not
-  started.
+- On Linux, adapters and the MCP proxy cannot connect to unconfigured services
+  on the host, such as a local Ollama, and an adapter that cannot be confined
+  is not started.
 - Tool names and error details a model supplies are cleaned before an approval
   card, a terminal table or a tool result shows them. A name or action key too
   long to show whole is refused.
@@ -118,16 +122,35 @@ tagged.
   through `sqlx::query` or `execute`. Its limits are in
   [lyrik.md](docs/lyrik.md).
 
+### Known limits
+
+- Someone who can write to `audit.db` can still cut rows from its end. Rows
+  after a session's newest signed head can be cut unnoticed; none of them sets
+  a limit on the agent. A session cut together with its records on the
+  `gateway-heads` lane wakes without the limits that were cut.
+  `wirken audit verify` reports that, unless the end of `gateway-heads` and
+  the newest heads of every session were cut too. The copy of that lane sent to
+  a SIEM, where forwarding is configured, shows such a cut. A log with no signing key has no heads, and a cut in
+  it is not detected ([threat-model.md](docs/threat-model.md)).
+
 ### Deferred
 
-- Dependabot alerts #29 and #30 (GHSA-c38w-74pg-36hr, `rsa` 0.9.10) stay open.
-  The fix is rsa 0.10.0, which no release of sev or tinfoil takes; only
-  public-key verification is reachable here, as `deny.toml` records.
-- Dependabot alerts #32 and #34 (GHSA-h35f-9h28-mq5c, GHSA-xmj3-9gf7-h52w,
-  `setuptools` 79.0.1) and #33 and #35 (GHSA-xcq7-p3pf-p88h,
-  GHSA-mf5v-w3w3-f6cg, `opentelemetry-api` 1.25.0) stay open. They are in the
-  Semgrep 1.95.0 environment CI runs the Lyrik rule tests in; nothing in it
-  ships.
+- Dependabot alerts #29 and #30, against rsa 0.9.10 (GHSA-c38w-74pg-36hr), stay
+  open. The flaw is in RSA private-key operations; only public-key verification
+  is reachable here, as `deny.toml` records. The fix is rsa 0.10.0, which no
+  release of sev or tinfoil takes.
+- Dependabot alerts #32 to #35 stay open. They are in
+  `.github/semgrep-requirements.txt`, the Semgrep 1.95.0 environment CI runs
+  the Lyrik rule tests in; nothing in it ships.
+  - #32, setuptools 79.0.1 (GHSA-h35f-9h28-mq5c): needs a source distribution
+    built on macOS. CI builds none and runs this on Linux.
+  - #34, setuptools 79.0.1 (GHSA-xmj3-9gf7-h52w): needs a crafted wheel
+    installed through setuptools on Windows. CI installs hash-pinned packages
+    with pip on Linux.
+  - #33 and #35, opentelemetry-api 1.25.0 (GHSA-xcq7-p3pf-p88h,
+    GHSA-mf5v-w3w3-f6cg): need an outside `tracestate` or `traceparent` value to
+    be parsed. Semgrep parses one only with `--trace`, which neither CI nor
+    Lyrik passes.
 - The Semgrep upgrade. Lyrik stays on 1.95.0 because 1.190.0 requires
   `mcp==1.29.0`, which has open advisories including GHSA-qx49-fqc8-xw99. To
   be revisited when Semgrep moves off that version.
