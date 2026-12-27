@@ -2,8 +2,6 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![CI](https://github.com/gebruder/wirken/actions/workflows/ci.yml/badge.svg)](https://github.com/gebruder/wirken/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/gebruder/wirken)](https://github.com/gebruder/wirken/releases) [![[PQ]probe code grade](https://pqprobe.eu/badge/github.com/gebruder/wirken)](https://pqprobe.eu/code/github.com/gebruder/wirken)
 
-<img src="docs/img/wirken-switchboard.jpeg" alt="Wirken: the switchboard for the agent era" width="240" align="right">
-
 Wirken is the enterprise gateway for autonomous agents: the switchboard
 between your team's messaging channels and the AI agents working on their
 behalf. Your people reach it from a browser or the chat platforms they already
@@ -30,6 +28,8 @@ with no price, in seconds of model time; it is off until configured. MIT
 licensed.
 
 ## How it works
+
+<img src="docs/img/wirkenboard.jpg" alt="Wirken switchboard: the core model proposes and the switchboard decides: allow, ask a human or refuse. It connects channels, context, action execution, persistence, observe and verify, and operator control." width="100%">
 
 A message comes in on a channel, Wirken wakes an agent to handle it, and every
 file it reads, API it calls, and tool it runs passes through Wirken's controls
