@@ -108,7 +108,7 @@ routes messages to the agent, and serves a WebChat UI at
 one-time login URL, or `wirken webchat open --browser`, which also opens it:
 
 ```
-  wirken v3.6.9
+  wirken v3.6.10
   ──────
 
   Provider: ollama/llama3.2

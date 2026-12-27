@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.10] - 2026-12-27
+
 ### Operator notes
 
 - **Action needed:** a Linux kernel without Landlock ABI 3 can no longer run
