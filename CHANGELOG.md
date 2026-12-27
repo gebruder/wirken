@@ -10,6 +10,42 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- A session whose hash chain is broken no longer wakes. Nor does one that has
+  lost its newest signed head. The error names the row and
+  `wirken sessions verify` ([audit-cli.md](docs/audit-cli.md)).
+- `wirken sessions close` and a grant revoke in WebChat fail with an error when
+  they cannot read or end the session's grants. Run them again; a session
+  marked closed whose grants were not ended says so.
+- The gateway raises its soft limit on open files to the hard limit at start
+  and prints both. The commands, adapters and MCP proxy it starts keep the
+  limit it had before.
+- The first process to open an existing audit log builds an index in it, once.
+  This reads the whole file: about 4 seconds for 4 million rows (8.9 GB) on an
+  NVMe disk, longer on a slower one. Another `wirken` process that opens the
+  log while the build runs waits 5 seconds, then fails with `database is
+  locked`; run it again. No row or hash changes.
+- On Linux an adapter does not start when the kernel lacks the Landlock support
+  its confinement needs (ABI 3, Linux 6.2). It started unconfined before. On
+  other systems it starts unconfined and writes an `adapter_unconfined` row.
+- On Linux a channel adapter connects to public addresses, the DNS servers in
+  `/etc/resolv.conf`, and, for iMessage, Matrix and Signal, its configured
+  server. The MCP proxy connects to public addresses, those DNS servers, and
+  the HTTP servers in `mcp.json`. A service on the host or a private network
+  that is not configured there is refused.
+- A credential cannot be bound both to a model provider and to an MCP server or
+  channel adapter. One already bound to both is not handed to the MCP proxy or
+  the adapter; store a separate credential for it.
+- Containers that run `exec` have a limit of one CPU.
+- Lyrik's Semgrep prescreen gives the same findings from any directory. It scans
+  `vendor/`, does not read a `.semgrepignore` in the target, and its SQL rule
+  matches more cases, so a run can start from more seeds than before.
+- **For wirken-siem:** new kinds `adapter_unconfined` (`adapter_id`, `channel`,
+  `platform`, `reason`) and `proxy_tool_repeated`; optional `allowed_by` on
+  `tool_result`; optional `call_id` and `grant_id` on the rows listed in
+  [audit-cli.md](docs/audit-cli.md#what-let-a-call-run).
+
 ### Added
 
 - `wirken sessions calls <ID>...` shows what an agent was told, each call it
@@ -17,9 +53,46 @@ tagged.
   are shown together, message by message.
 - `wirken ask --allow <KEY>` lets one ask use a shell inspection verb without a
   prompt, for a run with nobody at the terminal.
+- [Model Internals with Wirken](docs/model-internals.md), a guide to giving a
+  stock model and a changed one the same tasks and comparing what each did.
+
+### Security
+
+- A sub-agent no longer starts wider than its parent allows after a failed
+  read. When the row that binds it could not be read during a wake, it could
+  start with every tool, no tier cap and depth 0. That wake now fails, as does
+  one that cannot read the active phase, the session's approvals or the
+  provider host list.
+- The hash chain is checked when a session wakes. It was not checked there
+  before.
+- Rows cut from the end of a session can no longer drop a limit on its agent. A
+  signed head is written over each row that sets one, in the same transaction,
+  and checked on wake. A log with no signing key has no heads.
+- A limit that cannot be written is not treated as set. A phase whose row fails
+  ends the turn, a read label counts once its row is written, and
+  `wirken agents stop` run again ends session grants left over from a failed
+  stop.
+- Configured model-provider hosts are refused to `exec` in a sandbox and to
+  contained MCP servers, even where the allowlist names them or is `*`.
+- A host reached through an injected credential is matched with a trailing dot
+  or in another letter case, so neither spelling goes round the injected route.
+- A credential bound to a model provider is not handed to the MCP proxy or to
+  a channel adapter, even when it is also bound to one.
+- On Linux, adapters and the MCP proxy cannot connect to unconfigured services on
+  the host, such as a local Ollama, and an adapter that cannot be confined is not
+  started.
+- Tool names and error details a model supplies are cleaned before an approval
+  card, a terminal table or a tool result shows them. A name or action key too
+  long to show whole is refused.
+- A call to a tool that is not registered is refused without asking an operator.
 
 ### Fixed
 
+- Several commands reported a failed read as nothing there. `sessions close`,
+  a WebChat grant revoke, a sub-agent's binding and the chain line in
+  `sessions verify` now say the read failed.
+- The gateway panicked when it reached its open file limit while waking an
+  agent. The wake now fails with an error that names the cause.
 - An operator's approval covers the one call it was given for, with the
   arguments shown. After a chat grant is revoked, the next call with that verb
   is asked for.
@@ -47,9 +120,19 @@ tagged.
 
 ### Deferred
 
+- Dependabot alerts #29 and #30 (GHSA-c38w-74pg-36hr, `rsa` 0.9.10) stay open.
+  The fix is rsa 0.10.0, which no release of sev or tinfoil takes; only
+  public-key verification is reachable here, as `deny.toml` records.
+- Dependabot alerts #32 and #34 (GHSA-h35f-9h28-mq5c, GHSA-xmj3-9gf7-h52w,
+  `setuptools` 79.0.1) and #33 and #35 (GHSA-xcq7-p3pf-p88h,
+  GHSA-mf5v-w3w3-f6cg, `opentelemetry-api` 1.25.0) stay open. They are in the
+  Semgrep 1.95.0 environment CI runs the Lyrik rule tests in; nothing in it
+  ships.
 - The Semgrep upgrade. Lyrik stays on 1.95.0 because 1.190.0 requires
   `mcp==1.29.0`, which has open advisories including GHSA-qx49-fqc8-xw99. To
   be revisited when Semgrep moves off that version.
+- Dependabot PR #339 (`slack-morphism` 2.34.0 to 2.35.0) is held inside
+  `crates/adapter-slack`.
 
 ## [3.6.9] - 2026-12-25
 
