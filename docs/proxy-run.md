@@ -25,7 +25,7 @@ when the client exits. Its exit status is the client's.
 | Files | The workspace read-write at `/workspace`; each `--read-only` folder at `/mnt/ro/<its name>`, up to eight; a home at `/home/wirken`; a 64 MB `/tmp`. Nothing else: the root is read-only. |
 | Network | The listener at `http://127.0.0.1:18791` on the container's own loopback, and HTTPS on 443 or HTTP on 80 to the `--egress` hosts through its sidecar, and with `--egress-ask` to a host the operator allows when asked. No other host, no address, no resolver. |
 | Credentials | One token, minted for the run from the grant flags, the same flags `proxy token issue` takes. No provider key and no MCP server's credential. |
-| Limits | 4 GiB of memory, 1024 processes, two CPUs. Every capability dropped and none added back, `no-new-privileges`, the seccomp profile, and `runsc` where `sandbox.json` sets `gvisor`, as for an `exec` ([sandbox-properties.md](sandbox-properties.md#container-hardening-applies-to-execonly-and-gvisor)). It runs as the operator's uid. |
+| Limits | 4 GiB of memory, 1024 processes, two CPUs. Every capability dropped and none added back, `no-new-privileges`, the seccomp profile, and `runsc` or `kata` where `sandbox.json` sets `gvisor` or `kata`, as for an `exec` ([sandbox-properties.md](sandbox-properties.md#container-hardening-applies-to-execonly-and-gvisor)). It runs as the operator's uid. |
 
 The client finds the listener and its token in its environment:
 

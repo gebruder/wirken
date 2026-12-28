@@ -18,6 +18,8 @@ tagged.
 
 ### Added
 
+- [run-a-coding-agent.md](docs/run-a-coding-agent.md): running Pi through the
+  proxy listener and under `wirken proxy run`.
 - `wirken backup <file>` writes a consistent copy of each database and the
   configuration files to one zip archive. The device key and private key files
   are not in it ([cli.md](docs/cli.md#wirken-backup)).

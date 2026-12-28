@@ -449,8 +449,8 @@ print `skipping:` and pass on a host with no `runsc`.
 ## Kata mode (`SandboxMode::Kata`)
 
 When mode is `Kata`, `runtime_name()` returns `Some("kata")` and Docker
-launches the `exec` container, and each contained MCP server's container,
-under the runtime registered as `kata`: Kata Containers starts the container
+launches the `exec` container, each contained MCP server's container, and the
+client's container of a `wirken proxy run`, under the runtime registered as `kata`: Kata Containers starts the container
 in a virtual machine on KVM with a guest kernel of its own, so a kernel
 exploit from the workload reaches the guest's kernel, not the host's. The
 container settings above are sent as for `ExecOnly` and hold inside the
@@ -476,8 +476,12 @@ kernel 6.18.62 on a 7.0 host, reached a credential's route through the relay
 and was refused the bound host directly, as under `ExecOnly`; a contained MCP
 server started in the guest, read its `vault:` value from its secrets file,
 and was recorded as `mcp_server_sandboxed` with runtime `kata`, its container
-removed when the gateway stopped. `wirken doctor`
-says whether `kata` is registered.
+removed when the gateway stopped. Verified for `wirken proxy run` with Docker
+29.10.2 and Kata Containers 4.4.0: a coding agent in the guest, kernel 6.18.62,
+reached its model through the listener and wrote to the workspace, was refused
+a host it was not given, and with `--egress-ask` reached one only after the
+operator approved it. `proxy_run_started` recorded the runtime `kata`. `wirken
+doctor` says whether `kata` is registered.
 
 ## What is not enforced
 
