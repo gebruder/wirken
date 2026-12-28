@@ -114,10 +114,11 @@ denials, stops and revoked grants. So are the messages it sends. Without
 `webchat-user`; a bearer caller's decisions are `webchat:bearer`. The name is
 what the operator typed, not a verified identity. Two logins may share one.
 
-A read-only login is answered 403 on every route that is not a `GET`: it
-cannot send a message, approve or deny, stop a turn, revoke a grant or run the
-chain verifier. It sees everything another login sees. No login can create
-another; that takes the session token.
+A read-only login is answered 403 on every route that changes something: it
+cannot send a message, approve or deny, stop a turn or revoke a grant. It can
+run the chain verifier, which only reads the log; verifier runs share one rate
+limit across logins, and one runs at a time. It sees everything another login
+sees. No login can create another; that takes the session token.
 
 ### From another machine, over SSH
 

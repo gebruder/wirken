@@ -4557,9 +4557,9 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
     let Some(caller) = shared.auth.authenticate(req.raw) else {
         return Response::Complete(unauthorized());
     };
-    // Reads are GET; every other method changes something or costs a
-    // check of the whole chain.
-    if caller.read_only() && req.method != "GET" {
+    // Every route that is not a GET changes something but the chain
+    // verifier, which only reads.
+    if caller.read_only() && req.method != "GET" && req.path != "/api/verify" {
         return Response::Complete(json_forbidden("this login is read-only"));
     }
     match (req.method, req.path) {
@@ -5229,9 +5229,9 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
 }
 
 /// `POST /api/verify` — run the audit chain verifier and return its
-/// verdict with the anchor caveat attached. State-changing in cost if
-/// not in effect: Origin required, rate-limited, single-flight,
-/// blocking pool.
+/// verdict with the anchor caveat attached. It reads the log over a
+/// connection that cannot write, so a read-only login may run it. It is
+/// costly: Origin required, rate-limited, single-flight, blocking pool.
 async fn route_verify(req: &Request<'_>, shared: &Shared) -> Response {
     if let Some(resp) = api_preflight(req.raw, shared.port, true) {
         return Response::Complete(resp);
@@ -5282,7 +5282,7 @@ async fn verify_chain_off_runtime(
     cfg: wirken_gateway::config::GatewayConfig,
 ) -> Result<Result<wirken_audit::VerifyResult, wirken_audit::AuditError>, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
-        AuditLog::open(&cfg.audit_db_path()).and_then(|log| log.verify())
+        AuditLog::open_read_only(&cfg.audit_db_path()).and_then(|log| log.verify())
     })
     .await
 }
@@ -13816,8 +13816,9 @@ mod tests {
                 .await;
             let refused = matches!(&resp, Response::Complete(text)
                 if text.starts_with("HTTP/1.1 403") && text.contains("read-only"));
-            // The token route takes the session token alone, below.
-            let expected = method != "GET" && path != "/api/login-tokens";
+            // The verifier only reads; the token route takes the session
+            // token alone, below.
+            let expected = method != "GET" && !["/api/verify", "/api/login-tokens"].contains(&path);
             assert_eq!(refused, expected, "{method} {path}");
         }
         let resp = routes
@@ -13835,6 +13836,44 @@ mod tests {
             ))
             .await;
         assert!(complete(&resp).starts_with("HTTP/1.1 401"));
+    }
+
+    /// The verifier runs for a read-only login and leaves the log as it
+    /// was: no row, and no write to the schema.
+    #[tokio::test]
+    async fn a_read_only_login_verifies_the_chain_and_writes_nothing() {
+        let mut routes = Routes::open();
+        // Its own opens would write to the schema.
+        routes.halt_the_writer().await;
+        let path = cfg_at(routes.dir.path()).audit_db_path();
+        AuditLog::open(&path)
+            .unwrap()
+            .write_batch(&[wirken_audit::AuditEvent::new(
+                wirken_audit::ActorKind::Service,
+                "gateway",
+                "test",
+                "t",
+            )])
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let state = || {
+            let n = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            // `data_version` moves when another connection commits.
+            (
+                n("SELECT count(*) FROM session_events"),
+                n("PRAGMA schema_version"),
+                n("PRAGMA data_version"),
+            )
+        };
+        let before = state();
+        let headers = alice(&routes, true).await;
+        let resp = routes
+            .call(&request_with_credential("POST /api/verify", &headers, "{}"))
+            .await;
+        let (head, body) = answered(&resp);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body["result"], "ok", "{body}");
+        assert_eq!(state(), before);
     }
 
     #[tokio::test]

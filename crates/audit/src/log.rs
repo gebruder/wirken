@@ -215,6 +215,14 @@ impl AuditLog {
         })
     }
 
+    /// Open an existing audit log for reading, over a connection that
+    /// cannot write. Nothing is migrated.
+    pub fn open_read_only(db_path: &Path) -> Result<Self, AuditError> {
+        Ok(Self {
+            inner: Arc::new(SqliteSessionLog::open_read_only(db_path)?),
+        })
+    }
+
     /// Open or create an audit log at `db_path` with an audit
     /// signing key. ChainHead records are emitted on the cadence
     /// defined in [`crate::session_log`].

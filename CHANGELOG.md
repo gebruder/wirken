@@ -23,7 +23,7 @@ tagged.
   are not in it ([cli.md](docs/cli.md#wirken-backup)).
 - `wirken webchat open --name <who>` names a login. Its messages and decisions
   are recorded as `webchat:<who>`. With `--read-only` the login is refused on
-  every route that changes anything.
+  every route that changes anything. It can run the chain verifier.
 - [cli.md](docs/cli.md#from-another-machine-over-ssh) covers WebChat over an SSH
   port forward.
 - Each cron firing writes `cron.started` and `cron.finished`. A firing the last
@@ -35,6 +35,8 @@ tagged.
 
 ### Changed
 
+- WebChat's chain verifier opens the audit log over a connection that cannot
+  write.
 - `wirken lyrik run` refuses a `--run` value whose staging directory holds files
   of an earlier run.
 - A cron firing whose job cannot be marked as run is logged and skipped, with a

@@ -4507,6 +4507,20 @@ impl SqliteSessionLog {
         Self::open_inner(db_path, Some(signer))
     }
 
+    /// Open an existing session log for reading. The connection cannot
+    /// write: no schema, index or view is made, and a missing file is an
+    /// error.
+    pub(crate) fn open_read_only(db_path: &Path) -> Result<Self, AuditError> {
+        let conn =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            signer: None,
+            checkpoint_state: Mutex::new(HashMap::new()),
+        })
+    }
+
     fn open_inner(
         db_path: &Path,
         signer: Option<Arc<AuditSigningKey>>,

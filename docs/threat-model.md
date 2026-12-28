@@ -194,7 +194,7 @@ What the controls protect, in the order a loss matters:
     (`crates/cli/src/commands/webchat.rs`). The session token is in
     `webchat.json` at mode 0600; a login token is single-use and expires
     after 60 seconds. A read-only login is refused on every route that is not
-    a `GET`. In scope: a read-only login changing anything, a page in the
+    a `GET`, except the chain verifier, which opens the log read-only. In scope: a read-only login changing anything, a page in the
     operator's browser driving the agent cross-origin, and a local process of
     another user reaching any `/api` route without the cookie or token.
 
