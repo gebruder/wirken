@@ -631,6 +631,9 @@ const HTML: &str = r#"<!DOCTYPE html>
   #send { height: 42px; padding: 0 16px; border-radius: var(--radius-md); border: 1px solid var(--accent); color: var(--accent); font-size: 13px; flex: none; }
   #send:disabled { opacity: .5; cursor: default; }
   #readonly-bar { display: flex; gap: 12px; align-items: center; padding: 12px 24px 18px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); flex: none; }
+  #viewer-bar { padding: 12px 24px 18px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--muted); flex: none; }
+  .read-only-login #composer, .read-only-login #queue, .read-only-login #stop-turn, .read-only-login #grants-bar button,
+  .read-only-login .approval-actions, .read-only-login .approval-reason { display: none; }
   #readonly-bar .btn { margin-left: auto; white-space: nowrap; }
 
   /* Archive browse view, rendered inside the conversation column. */
@@ -726,6 +729,7 @@ const HTML: &str = r#"<!DOCTYPE html>
       <span id="context-use"></span>
       <button id="send" type="submit">Send</button>
     </form>
+    <div id="viewer-bar" hidden>This login is read-only: it shows the record and decides nothing.</div>
     <div id="readonly-bar" hidden>
       <span id="readonly-text"></span>
       <button id="back-to-live" type="button" class="btn">Back to the conversation</button>
@@ -2612,7 +2616,10 @@ let viewerAtStart = null;
 async function loadViewer() {
   try {
     const res = await fetch('/api/status?a=' + encodeURIComponent(currentAgent()));
-    if (res.ok) viewerAtStart = ((await res.json()).viewer || {}).actor || null;
+    const viewer = res.ok ? (await res.json()).viewer || {} : {};
+    viewerAtStart = viewer.actor || null;
+    document.body.classList.toggle('read-only-login', viewer.read_only === true);
+    document.getElementById('viewer-bar').hidden = viewer.read_only !== true;
   } catch (e) { /* the lines name the login until the status poll */ }
 }
 function viewerActor() {
@@ -4494,6 +4501,8 @@ struct AcceptedTurn {
     agent: String,
     conversation: String,
     message: String,
+    /// The named login's actor, or `webchat-user`.
+    sender: String,
 }
 
 /// Dispatch one request to its route.
@@ -4548,6 +4557,11 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
     let Some(caller) = shared.auth.authenticate(req.raw) else {
         return Response::Complete(unauthorized());
     };
+    // Reads are GET; every other method changes something or costs a
+    // check of the whole chain.
+    if caller.read_only() && req.method != "GET" {
+        return Response::Complete(json_forbidden("this login is read-only"));
+    }
     match (req.method, req.path) {
         ("GET", path) if path.starts_with("/api/sessions/") => route_session(req, shared),
         ("GET", path) if path.starts_with("/api/imported/") => route_imported(req, shared),
@@ -4556,7 +4570,7 @@ async fn dispatch(req: &Request<'_>, shared: &Shared) -> Response {
         ("GET", "/api/credentials") => route_credentials(req, shared),
         ("GET", "/api/status") => route_status(req, shared, &caller).await,
         ("GET", "/api/sessions") => route_sessions(req, shared),
-        ("POST", path) if path.starts_with("/api/chat") => route_chat(req, shared).await,
+        ("POST", path) if path.starts_with("/api/chat") => route_chat(req, shared, &caller).await,
         ("POST", path) if path.starts_with("/api/verify") => route_verify(req, shared).await,
         ("POST", "/api/grants/revoke") => route_revoke_grant(req, shared, &caller),
         ("POST", "/api/stop") => route_stop(req, shared, &caller),
@@ -4622,9 +4636,22 @@ fn route_login_token(req: &Request<'_>, shared: &Shared) -> Response {
     if !shared.auth.is_bearer(req.raw) {
         return Response::Complete(unauthorized());
     }
-    let login = shared.auth.mint_login(std::time::Instant::now());
+    let ask: serde_json::Value = serde_json::from_str(req.body()).unwrap_or_default();
+    let who = super::webchat_auth::Login {
+        name: ask["name"].as_str().map(str::to_string),
+        read_only: ask["read_only"].as_bool().unwrap_or(false),
+    };
+    if let Some(name) = &who.name
+        && let Err(why) = super::webchat_auth::check_name(name)
+    {
+        let body = serde_json::json!({ "error": why }).to_string();
+        return Response::Complete(json_bad_request(&body));
+    }
+    let (name, read_only) = (who.name.clone(), who.read_only);
+    let login = shared.auth.mint_login_for(who, std::time::Instant::now());
     Response::Complete(json_ok(
-        &serde_json::json!({ "login_token": login }).to_string(),
+        &serde_json::json!({ "login_token": login, "name": name, "read_only": read_only })
+            .to_string(),
     ))
 }
 
@@ -4821,7 +4848,7 @@ async fn route_status(
     if let Some(obj) = snapshot.as_object_mut() {
         obj.insert(
             "viewer".into(),
-            serde_json::json!({ "actor": caller.actor() }),
+            serde_json::json!({ "actor": caller.actor(), "read_only": caller.read_only() }),
         );
     }
     let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
@@ -4859,7 +4886,11 @@ fn route_sessions(req: &Request<'_>, shared: &Shared) -> Response {
 /// is read, the conversation's claim before the inbound row is
 /// written and before any stream is opened. What comes back on the
 /// accepted path is a claimed turn for [`run_turn`] to stream.
-async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
+async fn route_chat(
+    req: &Request<'_>,
+    shared: &Shared,
+    caller: &super::webchat_auth::Caller,
+) -> Response {
     // CSRF defence: a browser request must carry an `Origin` header
     // matching the WebChat origin. A page on attacker.com that POSTs
     // to http://127.0.0.1:18790/api/chat would carry
@@ -4924,6 +4955,10 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     // one so `target` stays a stable resource handle and the body
     // lives under `detail.content`.
     let inbound_target = format!("webchat:{}", uuid::Uuid::new_v4());
+    let (sender_kind, sender) = match caller.named_actor() {
+        Some(actor) => (ActorKind::User, actor),
+        None => (ActorKind::Service, "webchat-user".to_string()),
+    };
 
     let mut inbound_detail = serde_json::json!({ "content": &message });
 
@@ -4955,8 +4990,8 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
             .audit
             .log(
                 AuditEvent::new(
-                    ActorKind::Service,
-                    "webchat-user",
+                    sender_kind,
+                    &sender,
                     "message.threat_flagged",
                     &inbound_target,
                 )
@@ -4976,15 +5011,10 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     let inbound_logged = shared
         .audit
         .log(
-            AuditEvent::new(
-                ActorKind::Service,
-                "webchat-user",
-                "message.inbound",
-                &inbound_target,
-            )
-            .with_channel("webchat")
-            .with_session(conversation.as_str())
-            .with_detail(inbound_detail),
+            AuditEvent::new(sender_kind, &sender, "message.inbound", &inbound_target)
+                .with_channel("webchat")
+                .with_session(conversation.as_str())
+                .with_detail(inbound_detail),
         )
         .await;
     if let Err(e) = inbound_logged {
@@ -4995,15 +5025,10 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
 
     // A stopped agent's message is refused with a row: no reply.
     if shared.factory.is_stopped(&agent) {
-        let refused = AuditEvent::new(
-            ActorKind::Service,
-            "webchat-user",
-            "message.refused",
-            &inbound_target,
-        )
-        .with_channel("webchat")
-        .with_session(conversation.as_str())
-        .with_detail(serde_json::json!({ "reason": "agent_stopped", "agent_id": agent }));
+        let refused = AuditEvent::new(sender_kind, &sender, "message.refused", &inbound_target)
+            .with_channel("webchat")
+            .with_session(conversation.as_str())
+            .with_detail(serde_json::json!({ "reason": "agent_stopped", "agent_id": agent }));
         if let Err(e) = shared.audit.log(refused).await {
             tracing::error!("webchat: could not record a message refused for a stopped agent: {e}");
         }
@@ -5033,6 +5058,7 @@ async fn route_chat(req: &Request<'_>, shared: &Shared) -> Response {
     }
 
     Response::Turn(Box::new(AcceptedTurn {
+        sender,
         _open_turn: open_turn,
         agent,
         conversation,
@@ -5076,7 +5102,7 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
             let mut ag = agent_mutex.lock().await;
             let inbound_ctx = wirken_agent::InboundContext {
                 adapter_id: Some("webchat".to_string()),
-                sender_id: Some("webchat-user".to_string()),
+                sender_id: Some(turn.sender.clone()),
                 channel: Some("webchat".to_string()),
             };
             let stream_future =
@@ -13733,7 +13759,7 @@ mod tests {
         let label = match routes.shared.auth.authenticate(&format!(
             "GET / HTTP/1.1\r\nCookie: wirken_webchat={cookie}\r\n\r\n"
         )) {
-            Some(super::super::webchat_auth::Caller::Session { label }) => label,
+            Some(super::super::webchat_auth::Caller::Session { label, .. }) => label,
             other => panic!("{other:?}"),
         };
         let resp = routes
@@ -13747,6 +13773,101 @@ mod tests {
         assert_eq!(body["viewer"]["actor"], format!("webchat:{label}"));
         let resp = routes.call(&request("GET /api/status", "")).await;
         assert_eq!(answered(&resp).1["viewer"]["actor"], "webchat:bearer");
+    }
+
+    /// A login minted for `alice`, as a cookie header.
+    async fn alice(routes: &Routes, read_only: bool) -> String {
+        let minted = routes
+            .call(&request(
+                "POST /api/login-tokens",
+                &format!(r#"{{"name":"alice","read_only":{read_only}}}"#),
+            ))
+            .await;
+        let (_, body) = answered(&minted);
+        assert_eq!(body["name"], "alice");
+        assert_eq!(body["read_only"], read_only);
+        let resp = routes
+            .call(&request_with_credential(
+                &format!("GET /login?token={}", body["login_token"].as_str().unwrap()),
+                &format!("Host: 127.0.0.1:{TEST_PORT}"),
+                "",
+            ))
+            .await;
+        let text = complete(&resp).to_string();
+        let set = header_of(&text, "set-cookie").unwrap();
+        format!(
+            "{}\r\nCookie: {}",
+            page_headers(),
+            set.split(';').next().unwrap()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_read_only_login_reads_and_changes_nothing() {
+        let routes = Routes::open();
+        let headers = alice(&routes, true).await;
+        for (method, path, body) in every_api_route() {
+            let resp = routes
+                .call(&request_with_credential(
+                    &format!("{method} {path}"),
+                    &headers,
+                    body,
+                ))
+                .await;
+            let refused = matches!(&resp, Response::Complete(text)
+                if text.starts_with("HTTP/1.1 403") && text.contains("read-only"));
+            // The token route takes the session token alone, below.
+            let expected = method != "GET" && path != "/api/login-tokens";
+            assert_eq!(refused, expected, "{method} {path}");
+        }
+        let resp = routes
+            .call(&request_with_credential("GET /api/status", &headers, ""))
+            .await;
+        let (_, body) = answered(&resp);
+        assert_eq!(body["viewer"]["actor"], "webchat:alice");
+        assert_eq!(body["viewer"]["read_only"], true);
+        // Not the session token, so it mints no login of its own.
+        let resp = routes
+            .call(&request_with_credential(
+                "POST /api/login-tokens",
+                &headers,
+                "",
+            ))
+            .await;
+        assert!(complete(&resp).starts_with("HTTP/1.1 401"));
+    }
+
+    #[tokio::test]
+    async fn a_named_login_is_the_actor_of_its_messages() {
+        let routes = Routes::open();
+        let headers = alice(&routes, false).await;
+        let resp = routes
+            .call(&request_with_credential(
+                "POST /api/chat",
+                &headers,
+                r#"{"message":"hi"}"#,
+            ))
+            .await;
+        match resp {
+            Response::Turn(turn) => assert_eq!(turn.sender, "webchat:alice"),
+            Response::Complete(text) => panic!("{text}"),
+            Response::Asset { .. } => panic!("an asset"),
+        }
+        let rows = routes.recorded().await;
+        let inbound = rows
+            .iter()
+            .find(|r| r.event.action == "message.inbound")
+            .unwrap();
+        assert_eq!(inbound.event.actor_id, "webchat:alice");
+    }
+
+    #[tokio::test]
+    async fn a_login_name_that_is_not_plain_is_refused() {
+        let routes = Routes::open();
+        let resp = routes
+            .call(&request("POST /api/login-tokens", r#"{"name":"bearer"}"#))
+            .await;
+        assert!(complete(&resp).starts_with("HTTP/1.1 400"));
     }
 
     /// The header: the agent and model, the plan line, the recording
@@ -14792,7 +14913,7 @@ mod tests {
         let label = match routes.shared.auth.authenticate(&format!(
             "GET / HTTP/1.1\r\nCookie: wirken_webchat={cookie}\r\n\r\n"
         )) {
-            Some(super::super::webchat_auth::Caller::Session { label }) => label,
+            Some(super::super::webchat_auth::Caller::Session { label, .. }) => label,
             other => panic!("{other:?}"),
         };
         let (id, rx) = routes.shared.pending_approvals.register(pending(

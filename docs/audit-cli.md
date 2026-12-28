@@ -195,7 +195,7 @@ what was granted and for how long without a lookup against the store:
 
 `approved_by` is the decider's verified identity: a channel approver's
 platform user id, `operator:<key id>` from the terminal or the permissions
-socket, `webchat:<label>` or `webchat:bearer`, the surface label (`stdin`,
+socket, `webchat:<name>`, `webchat:<label>` or `webchat:bearer`, the surface label (`stdin`,
 `cli`) when the surface names no one, or the local OS user for a grant
 `wirken permissions approve` writes. `approver_display` is the unverified
 display name. A denial someone made carries `denied_by` and

@@ -199,7 +199,8 @@ expiry.
 
 `AgentId`, `AdapterId` and `SenderId` hold the field each is named after
 and nothing else. `SenderId` in particular is a platform sender id (a
-Slack uid, a Telegram user id, the literal `webchat-user`),
+Slack uid, a Telegram user id, the literal `webchat-user`, or
+`webchat:<name>` for a named WebChat login),
 `proxy-token:<token id>` on a row of a proxied call or a proxy client's tool
 call, or null. An
 operator or role label never goes there: a column that sometimes holds a

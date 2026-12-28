@@ -4,7 +4,8 @@
 //!   bearer by non-browser callers.
 //! - Login token: one-time, in-memory, valid for [`LOGIN_TOKEN_TTL`];
 //!   exchanged at `/login` for a cookie.
-//! - Cookie: per login, with a public label used as the approval actor.
+//! - Cookie: per login, with the login's name, or a random public label
+//!   without one, used as the actor. A read-only login changes nothing.
 //!
 //! Secrets are stored as SHA-256 digests and compared in constant time.
 
@@ -43,11 +44,40 @@ fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The longest login name.
+const MAX_NAME: usize = 64;
+
+/// Who a login is for and what it may do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Login {
+    pub name: Option<String>,
+    pub read_only: bool,
+}
+
+/// Refuse a login name that is not one plain word, or that is the actor
+/// of the session token.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@');
+    if name.is_empty() || name.len() > MAX_NAME || !name.chars().all(plain) {
+        return Err(format!(
+            "a login name is 1 to {MAX_NAME} letters, digits, '.', '_', '-' or '@'"
+        ));
+    }
+    if name.eq_ignore_ascii_case("bearer") {
+        return Err("the login name 'bearer' is reserved".to_string());
+    }
+    Ok(())
+}
+
 /// An authenticated caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
-    /// A logged-in browser.
-    Session { label: String },
+    /// A logged-in browser. `label` is the login's name when `named`.
+    Session {
+        label: String,
+        named: bool,
+        read_only: bool,
+    },
     /// A session-token bearer.
     Bearer,
 }
@@ -56,20 +86,35 @@ impl Caller {
     /// Approval actor id.
     pub fn actor(&self) -> String {
         match self {
-            Self::Session { label } => format!("webchat:{label}"),
+            Self::Session { label, .. } => format!("webchat:{label}"),
             Self::Bearer => "webchat:bearer".to_string(),
         }
+    }
+
+    /// The actor when the login has a name.
+    pub fn named_actor(&self) -> Option<String> {
+        matches!(self, Self::Session { named: true, .. }).then(|| self.actor())
+    }
+
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Session {
+                read_only: true,
+                ..
+            }
+        )
     }
 }
 
 struct Session {
     cookie: Digest32,
-    label: String,
+    caller: Caller,
 }
 
 #[derive(Default)]
 struct State {
-    logins: VecDeque<(Digest32, Instant)>,
+    logins: VecDeque<(Digest32, Instant, Login)>,
     sessions: VecDeque<Session>,
 }
 
@@ -121,17 +166,23 @@ impl WebchatAuth {
         Ok(path)
     }
 
-    /// Mint a one-time login token.
+    /// Mint a one-time login token for an unnamed login.
+    #[cfg(test)]
     pub fn mint_login(&self, now: Instant) -> String {
+        self.mint_login_for(Login::default(), now)
+    }
+
+    /// Mint a one-time login token for `who`.
+    pub fn mint_login_for(&self, who: Login, now: Instant) -> String {
         let login = random_hex(32);
         let mut state = self.state();
         state
             .logins
-            .retain(|(_, minted)| now.duration_since(*minted) < LOGIN_TOKEN_TTL);
+            .retain(|(_, minted, _)| now.duration_since(*minted) < LOGIN_TOKEN_TTL);
         if state.logins.len() >= MAX_LOGIN_TOKENS {
             state.logins.pop_front();
         }
-        state.logins.push_back((digest(&login), now));
+        state.logins.push_back((digest(&login), now, who));
         login
     }
 
@@ -141,23 +192,28 @@ impl WebchatAuth {
         let presented = digest(presented);
         let mut state = self.state();
         let mut found = None;
-        for (i, (stored, _)) in state.logins.iter().enumerate() {
+        for (i, (stored, _, _)) in state.logins.iter().enumerate() {
             if bool::from(stored.ct_eq(&presented)) {
                 found = Some(i);
             }
         }
-        let (_, minted) = state.logins.remove(found?)?;
+        let (_, minted, who) = state.logins.remove(found?)?;
         if now.duration_since(minted) >= LOGIN_TOKEN_TTL {
             return None;
         }
         let cookie = random_hex(32);
-        let label = random_hex(4);
+        let named = who.name.is_some();
+        let label = who.name.unwrap_or_else(|| random_hex(4));
         if state.sessions.len() >= MAX_SESSIONS {
             state.sessions.pop_front();
         }
         state.sessions.push_back(Session {
             cookie: digest(&cookie),
-            label: label.clone(),
+            caller: Caller::Session {
+                label: label.clone(),
+                named,
+                read_only: who.read_only,
+            },
         });
         Some((cookie, label))
     }
@@ -171,13 +227,13 @@ impl WebchatAuth {
         }
         let presented = digest(&cookie_value(raw_request, COOKIE)?);
         let state = self.state();
-        let mut label = None;
+        let mut caller = None;
         for session in &state.sessions {
             if bool::from(session.cookie.ct_eq(&presented)) {
-                label = Some(session.label.clone());
+                caller = Some(session.caller.clone());
             }
         }
-        label.map(|label| Caller::Session { label })
+        caller
     }
 
     /// Whether the request carries the session token as a bearer.
@@ -242,17 +298,22 @@ pub fn read_file(data_dir: &Path) -> anyhow::Result<(u16, String)> {
 }
 
 /// `wirken webchat open`: mint a login token and print the login URL.
-pub async fn open(browser: bool) -> anyhow::Result<()> {
+pub async fn open(browser: bool, name: Option<String>, read_only: bool) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if let Some(name) = &name {
+        check_name(name).map_err(anyhow::Error::msg)?;
+    }
     let cfg = super::config();
     let (port, token) = read_file(&cfg.data_dir)?;
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .with_context(|| format!("connect to webchat on 127.0.0.1:{port}"))?;
+    let ask = serde_json::json!({ "name": name, "read_only": read_only }).to_string();
     let request = format!(
         "POST /api/login-tokens HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+         Authorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ask}",
+        ask.len()
     );
     stream.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
@@ -267,10 +328,18 @@ pub async fn open(browser: bool) -> anyhow::Result<()> {
         );
     }
     let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
-    let login = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["login_token"].as_str().map(str::to_string))
+    let answer: serde_json::Value =
+        serde_json::from_str(body).context("the gateway's answer is not JSON")?;
+    let login = answer["login_token"]
+        .as_str()
         .context("the gateway's answer carried no login token")?;
+    // A gateway from before named logins mints an unnamed one with every
+    // right.
+    if answer["name"].as_str() != name.as_deref()
+        || answer["read_only"].as_bool().unwrap_or(false) != read_only
+    {
+        bail!("the running gateway does not know --name and --read-only; restart it");
+    }
     let url = format!("http://127.0.0.1:{port}/login?token={login}");
     println!("{url}");
     println!(
@@ -334,20 +403,48 @@ mod tests {
         assert_eq!(
             a.authenticate(&get(&format!("Cookie: other=1; {COOKIE}={cookie}"))),
             Some(Caller::Session {
-                label: label.clone()
+                label: label.clone(),
+                named: false,
+                read_only: false,
             })
-        );
-        assert_eq!(
-            Caller::Session {
-                label: label.clone()
-            }
-            .actor(),
-            format!("webchat:{label}")
         );
         assert_eq!(
             a.authenticate(&get(&format!("Cookie: {COOKIE}=00{cookie}"))),
             None
         );
+    }
+
+    #[test]
+    fn a_named_login_is_its_actor() {
+        let a = auth();
+        let t0 = Instant::now();
+        let who = Login {
+            name: Some("alice".into()),
+            read_only: true,
+        };
+        let (cookie, label) = a.redeem_login(&a.mint_login_for(who, t0), t0).unwrap();
+        assert_eq!(label, "alice");
+        let caller = a
+            .authenticate(&get(&format!("Cookie: {COOKIE}={cookie}")))
+            .unwrap();
+        assert_eq!(caller.actor(), "webchat:alice");
+        assert_eq!(caller.named_actor().as_deref(), Some("webchat:alice"));
+        assert!(caller.read_only());
+        assert!(!Caller::Bearer.read_only());
+        assert_eq!(Caller::Bearer.named_actor(), None);
+    }
+
+    #[test]
+    fn a_login_name_is_one_plain_word() {
+        for ok in ["alice", "Bob.K", "ops-1", "a@example.org", "x_y"] {
+            assert!(check_name(ok).is_ok(), "{ok}");
+        }
+        let long = "a".repeat(MAX_NAME + 1);
+        for bad in [
+            "", " ", "a b", "a:b", "a/b", "a\nb", "\u{e9}", "bearer", "Bearer", &long,
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

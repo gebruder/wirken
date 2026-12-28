@@ -1567,6 +1567,14 @@ enum WebchatCommands {
         /// Open the URL in the default browser as well.
         #[arg(long)]
         browser: bool,
+        /// Who the login is for. Audit rows name it as
+        /// `webchat:<name>`: letters, digits, `.`, `_`, `-` and `@`.
+        #[arg(long)]
+        name: Option<String>,
+        /// A login that reads and changes nothing: it cannot send,
+        /// approve, stop or revoke.
+        #[arg(long, requires = "name")]
+        read_only: bool,
     },
 }
 
@@ -2629,7 +2637,11 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Webchat(cmd) => match cmd {
-            WebchatCommands::Open { browser } => commands::webchat_auth::open(browser).await,
+            WebchatCommands::Open {
+                browser,
+                name,
+                read_only,
+            } => commands::webchat_auth::open(browser, name, read_only).await,
         },
         Commands::Senders(cmd) => match cmd {
             SenderCommands::Add {

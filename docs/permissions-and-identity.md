@@ -120,7 +120,7 @@ Seven events, so a reviewer can tell seven different situations apart.
 
 | Event | Means |
 | --- | --- |
-| `PermissionApproved` | A grant was written where none existed. Carries the `tier` granted and the `expires_at` written, so the row says what was granted and for how long without a lookup against the store. `approved_by` is the decider's verified identity (a channel approver's platform user id, `operator:<key id>`, `webchat:<label>`), and `approver_display` the unverified name beside it; see [audit-cli.md](audit-cli.md). |
+| `PermissionApproved` | A grant was written where none existed. Carries the `tier` granted and the `expires_at` written, so the row says what was granted and for how long without a lookup against the store. `approved_by` is the decider's verified identity (a channel approver's platform user id, `operator:<key id>`, `webchat:<name>`), and `approver_display` the unverified name beside it; see [audit-cli.md](audit-cli.md). |
 | `PermissionRevoked` | An operator took a grant back. Carries `revoked_by` and the `tier` and `expires_at` the row held, which is the only surviving record of what was removed. |
 | `PermissionApprovalRefused` | A decision arrived from a caller the gate would not take it from: someone not on the channel's approver list, another channel's request, or another conversation's. Written on the session that raised the request. Carries `request_id`, `caller`, `reason` and `channel`, and `actor_id`, the presser's platform user id, when an adapter relayed it. The attempt is recorded whether or not it succeeded, so enumerating request ids leaves a trail. |
 | `PermissionRenewed` | A grant was written over one that was already there. Carries `previous_expires_at` alongside `expires_at`. |

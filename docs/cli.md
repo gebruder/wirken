@@ -91,7 +91,7 @@ opened from: that chat's agent and conversation.
 ## wirken webchat
 
 ```bash
-wirken webchat open [--browser]
+wirken webchat open [--browser] [--name <WHO> [--read-only]]
 ```
 
 Asks the running gateway for a one-time login token, using the session token
@@ -99,10 +99,25 @@ in `webchat.json`, and prints the login URL; `--browser` opens it too. The URL
 carries only the login token. `GET /login` exchanges it, once, for an
 `HttpOnly; SameSite=Strict` cookie and redirects to the page, so the token
 leaves the address bar; a second use, or a use more than 60 seconds after it
-was minted, is refused. Run the command again for another login. Each login
-has a short public label, and a decision made in that browser is recorded with
-the actor `webchat:<label>`; a bearer caller's is `webchat:bearer`. Cookies
-last until the gateway restarts.
+was minted, is refused. Run the command again for another login. Cookies last
+until the gateway restarts.
+
+| Option | Description |
+| --- | --- |
+| `--browser` | Open the URL in the default browser too |
+| `--name <WHO>` | Who the login is for: up to 64 letters, digits, `.`, `_`, `-` and `@`. `bearer` is reserved |
+| `--read-only` | The login reads and changes nothing. Needs `--name` |
+
+What a login decides is recorded with the actor `webchat:<name>`: approvals,
+denials, stops and revoked grants. So are the messages it sends. Without
+`--name`, decisions carry a random label, `webchat:<label>`, and messages
+`webchat-user`; a bearer caller's decisions are `webchat:bearer`. The name is
+what the operator typed, not a verified identity. Two logins may share one.
+
+A read-only login is answered 403 on every route that is not a `GET`: it
+cannot send a message, approve or deny, stop a turn, revoke a grant or run the
+chain verifier. It sees everything another login sees. No login can create
+another; that takes the session token.
 
 ## wirken ask
 

@@ -13,9 +13,14 @@ tagged.
 ### Operator notes
 
 - **For wirken-siem:** new kind `turn_interrupted` (`agent_id`, `message_seq`).
+  `sender_id` and the actor of a WebChat message are `webchat:<name>` for a
+  named login; `webchat-user` stays for the others.
 
 ### Added
 
+- `wirken webchat open --name <who>` names a login. Its messages and decisions
+  are recorded as `webchat:<who>`. With `--read-only` the login is refused on
+  every route that changes anything.
 - Each cron firing writes `cron.started` and `cron.finished`. A firing the last
   run did not finish is a `cron.interrupted` row at the next start and is not
   run again.

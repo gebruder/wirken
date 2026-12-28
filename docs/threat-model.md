@@ -193,9 +193,10 @@ What the controls protect, in the order a loss matters:
     an `Origin` check on state-changing routes
     (`crates/cli/src/commands/webchat.rs`). The session token is in
     `webchat.json` at mode 0600; a login token is single-use and expires
-    after 60 seconds. In scope: a page in the operator's browser driving the
-    agent cross-origin, and a local process of another user reaching any
-    `/api` route without the cookie or token.
+    after 60 seconds. A read-only login is refused on every route that is not
+    a `GET`. In scope: a read-only login changing anything, a page in the
+    operator's browser driving the agent cross-origin, and a local process of
+    another user reaching any `/api` route without the cookie or token.
 
 11. **Vault.** XChaCha20-Poly1305 with an Argon2id-derived or keychain device
     key (`crates/vault`). No process the gateway starts opens it or holds
