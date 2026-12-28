@@ -668,10 +668,8 @@ impl EgressDecider for RunEgress {
             allowed,
             reason: (!allowed).then_some(wirken_audit::SandboxEgressDenyReason::NotAllowed),
             escalated: true,
-            basis: vec![match decided_by {
-                Some(by) => format!("operator:{by}"),
-                None => "operator:unanswered".to_string(),
-            }],
+            // The gateway names the actor in full, as on every other row.
+            basis: vec![decided_by.unwrap_or_else(|| "operator:unanswered".to_string())],
         }
     }
 
@@ -1714,7 +1712,10 @@ mod tests {
             _method: &str,
         ) -> (bool, Option<String>) {
             self.asked.lock().unwrap().push(host.to_string());
-            (self.allow.contains(&host), Some("key-1 (op)".into()))
+            (
+                self.allow.contains(&host),
+                Some("operator:1cef208cbd1e3353".into()),
+            )
         }
     }
 
@@ -1745,12 +1746,80 @@ mod tests {
         assert!(decide("registry.npmjs.org").await.allowed);
         let first = decide("pypi.org").await;
         assert!(first.allowed && first.escalated);
-        assert_eq!(first.basis, ["operator:key-1 (op)"]);
+        assert_eq!(first.basis, ["operator:1cef208cbd1e3353"]);
         assert!(decide("pypi.org").await.allowed);
         assert!(!decide("evil.example").await.allowed);
         assert!(!decide("evil.example").await.allowed);
         assert!(!decide("10.0.0.1").await.allowed);
         assert_eq!(*answers.asked.lock().unwrap(), ["pypi.org", "evil.example"]);
+    }
+
+    /// Rows written by 3.6.5 to 3.6.10 name the operator as
+    /// `operator:operator:<key id>`. One of those and one written now
+    /// verify on the same lane, and each reads back as it was written.
+    #[tokio::test]
+    async fn a_lane_with_both_operator_forms_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Arc::new(wirken_audit::AuditSigningKey::load_or_create(tmp.path()).unwrap());
+        let log = Arc::new(
+            wirken_audit::SqliteSessionLog::open_with_signer(&tmp.path().join("audit.db"), signer)
+                .unwrap(),
+        );
+        let egress = RunEgress {
+            lane: "proxy-t".into(),
+            sender: "proxy-token:t".into(),
+            hosts: Vec::new(),
+            audit: Some(log.clone()),
+            ask: Some(Arc::new(Answers {
+                allow: vec!["pypi.org"],
+                asked: Default::default(),
+            })),
+            answers: Default::default(),
+            asking: Default::default(),
+        };
+        let old = Verdict {
+            escalated: true,
+            basis: vec!["operator:operator:1cef208cbd1e3353".into()],
+            ..Verdict::allow()
+        };
+        egress.record("example.com", 443, "CONNECT", &old).unwrap();
+        let seen = RequestSeen {
+            method: "CONNECT",
+            path: "",
+        };
+        let new = egress
+            .decide("pypi.org", 443, RequestKind::Connect, seen)
+            .await;
+        egress.record("pypi.org", 443, "CONNECT", &new).unwrap();
+
+        let handle = log.handle_for(SessionId::new("proxy-t".to_string()));
+        // The lane's attestation row, then the two verdicts.
+        let verified = log.verify(&handle).unwrap();
+        assert!(
+            matches!(
+                verified,
+                wirken_audit::SessionVerifyResult::Ok { rows_verified: 3 }
+            ),
+            "{verified:?}"
+        );
+        let bases: Vec<String> = log
+            .get_since(&handle, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.event {
+                SessionEvent::SandboxEgressVerdict {
+                    sensitivity_basis, ..
+                } => Some(sensitivity_basis.join(",")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bases,
+            [
+                "operator:operator:1cef208cbd1e3353",
+                "operator:1cef208cbd1e3353"
+            ]
+        );
     }
 
     fn request(dirs: &Path) -> RunRequest {

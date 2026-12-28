@@ -129,8 +129,10 @@ allowed host whose address is not global unicast is still refused. With no
 gateway running, nothing can be asked and the request is refused.
 
 Each answered request is a `sandbox_egress_verdict` row like any other, with
-`escalated` set and `sensitivity_basis` naming the operator key that answered,
-`operator:<key>`, or `operator:unanswered`.
+`escalated` set and `sensitivity_basis` naming who answered:
+`operator:<key id>` from `wirken permissions pending`, `webchat:<name>` from
+WebChat, or `operator:unanswered`. Rows from 3.6.5 to 3.6.10 have a second
+`operator:` in front, as in `operator:operator:<key id>`.
 
 ## Instruction files
 

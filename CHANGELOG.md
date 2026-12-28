@@ -14,7 +14,10 @@ tagged.
 
 - **For wirken-siem:** new kind `turn_interrupted` (`agent_id`, `message_seq`).
   `sender_id` and the actor of a WebChat message are `webchat:<name>` for a
-  named login; `webchat-user` stays for the others.
+  named login; `webchat-user` stays for the others. `sensitivity_basis` on an
+  answered `--egress-ask` row is the actor as other rows write it,
+  `operator:<key id>` or `webchat:<name>`; rows from 3.6.5 to 3.6.10 have a
+  second `operator:` in front.
 
 ### Added
 

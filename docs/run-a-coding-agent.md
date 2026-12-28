@@ -196,8 +196,10 @@ answer in 300 seconds is a refusal.
 ## What is recorded
 
 A run prints its token's id when it ends. Its lane holds the start and end of
-the run and one `sandbox_egress_verdict` row for each request to a host, with
-your answer. The model calls are on a lane of their own:
+the run and one `sandbox_egress_verdict` row for each request to a host. On a
+request you were asked about, `allowed` is your answer and `sensitivity_basis`
+names you, as `operator:<key id>`; releases up to 3.6.10 write
+`operator:operator:<key id>`. The model calls are on a lane of their own:
 
 ```bash
 wirken sessions verify proxy-<token id>
