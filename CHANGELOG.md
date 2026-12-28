@@ -21,6 +21,8 @@ tagged.
 - `wirken webchat open --name <who>` names a login. Its messages and decisions
   are recorded as `webchat:<who>`. With `--read-only` the login is refused on
   every route that changes anything.
+- [cli.md](docs/cli.md#from-another-machine-over-ssh) covers WebChat over an SSH
+  port forward.
 - Each cron firing writes `cron.started` and `cron.finished`. A firing the last
   run did not finish is a `cron.interrupted` row at the next start and is not
   run again.

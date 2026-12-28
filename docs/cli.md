@@ -119,6 +119,37 @@ cannot send a message, approve or deny, stop a turn, revoke a grant or run the
 chain verifier. It sees everything another login sees. No login can create
 another; that takes the session token.
 
+### From another machine, over SSH
+
+WebChat listens on loopback only. To use it from another machine, forward the
+port over SSH and give each person a named login.
+
+1. On the machine with the browser, forward the port and leave it open:
+
+   ```bash
+   ssh -N -L 18790:127.0.0.1:18790 <user>@<gateway-host>
+   ```
+
+2. On the gateway host, as the user the gateway runs as, print a login:
+
+   ```bash
+   wirken webchat open --name alice
+   wirken webchat open --name bob --read-only
+   ```
+
+3. Open the printed URL in the browser within 60 seconds.
+
+**Use the same port at both ends.** The gateway compares the `Host` and
+`Origin` headers with the port it listens on, so a browser at another local
+port, as with `-L 9000:127.0.0.1:18790`, is answered 403 `forbidden host` or
+`forbidden origin`. If the port is taken on the browser's machine, move the
+gateway instead: `wirken run --port 18791`, and forward 18791 to 18791. Open
+the page as `127.0.0.1` or `localhost`; another name for it is refused too.
+
+Anyone who can log in over SSH as the gateway's user can print a login of their
+own, with any name and every right. For someone who should only read, use an
+SSH account limited to the forward, and send them a read-only login's URL.
+
 ## wirken ask
 
 Send a message to an agent and print the response. No channel setup needed.
