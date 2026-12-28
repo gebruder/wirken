@@ -78,7 +78,8 @@ serde-saphyr = "3.0"
 indexmap = { version = "2", features = ["serde"] }
 openssl = { workspace = true }
 libc = "0.2"
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
+zip = { workspace = true }
 # `wirken chat`: the terminal screen. ratatui without its default
 # widgets, macros and palette; only the crossterm backend.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

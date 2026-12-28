@@ -5,6 +5,7 @@ pub mod agent;
 pub mod agents;
 pub mod approvers;
 pub mod audit;
+pub mod backup;
 pub mod channel;
 #[cfg(unix)]
 pub mod chat;

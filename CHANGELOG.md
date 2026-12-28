@@ -18,6 +18,9 @@ tagged.
 
 ### Added
 
+- `wirken backup <file>` writes a consistent copy of each database and the
+  configuration files to one zip archive. The device key and private key files
+  are not in it ([cli.md](docs/cli.md#wirken-backup)).
 - `wirken webchat open --name <who>` names a login. Its messages and decisions
   are recorded as `webchat:<who>`. With `--read-only` the login is refused on
   every route that changes anything.

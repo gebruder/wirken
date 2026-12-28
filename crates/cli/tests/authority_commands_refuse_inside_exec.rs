@@ -193,6 +193,7 @@ const INVOCATIONS: &[(&str, &str, &[&str])] = &[
     ("preset", "schedule", &["preset", "schedule", "zirkel"]),
     ("preset", "unschedule", &["preset", "unschedule", "zirkel"]),
     ("webchat", "open", &["webchat", "open"]),
+    ("backup", "", &["backup", "copy.zip"]),
     (
         "zirkel",
         "bind",

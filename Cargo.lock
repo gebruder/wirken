@@ -6428,6 +6428,7 @@ dependencies = [
  "wirken-vault",
  "wirken-zirkel",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

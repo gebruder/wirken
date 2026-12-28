@@ -237,6 +237,13 @@ enum Commands {
         sealed: bool,
     },
 
+    /// Copy each database and the configuration files to one zip
+    /// archive. The device key is not in it.
+    Backup {
+        /// The archive to write. It must not exist.
+        file: std::path::PathBuf,
+    },
+
     /// Run diagnostics
     Doctor {
         /// Execute boundary probes inside the configured sandbox mode
@@ -2157,6 +2164,7 @@ fn authority_change(command: &Commands) -> Option<(&'static str, &'static str)> 
         // Not changes of authority, and refused all the same: inside an
         // `exec` these would read sessions, and an archive's bodies, to
         // the agent that ran them, across channels.
+        Commands::Backup { .. } => ("backup", ""),
         Commands::Sessions(SessionCommands::Search { .. }) => ("sessions", "search"),
         Commands::Sessions(SessionCommands::Calls { .. }) => ("sessions", "calls"),
         Commands::Sessions(SessionCommands::Export { .. }) => ("sessions", "export"),
@@ -3026,6 +3034,7 @@ async fn main() -> Result<()> {
             allow,
         } => commands::agent::send(&message, &agent, &allow).await,
         Commands::Import { archive, sealed } => commands::import::run(&archive, sealed).await,
+        Commands::Backup { file } => commands::backup::run(&file),
         Commands::Doctor { sandbox } => commands::doctor::run(sandbox).await,
         Commands::Status => {
             print!("{}", build_info::status_text(wirken_time::now()));

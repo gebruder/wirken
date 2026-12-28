@@ -16,7 +16,7 @@ every `credentials` subcommand but `list` and `show`; `vault reset` and
 `preset install`, `schedule` and `unschedule`; `webchat open`; `zirkel bind`,
 `unbind` and `auth-set`; `proxy token issue` and `revoke`, `proxy archive
 redact`, and `proxy identity grant-set set` and `remove`, `map` and `unmap`;
-`setup`; `import`. Other reads run, and so does `sessions close`,
+`setup`; `import`; `backup`. Other reads run, and so does `sessions close`,
 which only takes authority away. `ask --allow` is refused too. `sessions
 calls`, `sessions search`, `sessions export` and `sessions verify` are reads and are refused all the same, as are `proxy
 recording` and `sessions redact`: inside an `exec`
@@ -769,6 +769,34 @@ wirken lyrik validate --path PATH
 ```
 
 See [lyrik.md](lyrik.md). Brocard rejections, as they appear in `findings.json`, SARIF and the run summary: [lyrik-brocards.md](lyrik-brocards.md).
+
+## wirken backup
+
+```bash
+wirken backup <FILE>
+```
+
+Writes one zip archive, mode 0600, that must not exist yet. It holds a copy of
+each database under the data directory, and the configuration files: `*.json`,
+`*.toml`, `*.pub`, `org.url` and everything under `lyrik/`. The gateway may be
+running. Each database is copied in one read, so its copy is consistent; two
+databases may be a moment apart. While it runs it needs free space beside the
+archive for the largest database.
+
+**The device key is not in it**, and the command says so and where the key is.
+Without the key nobody can read the credentials in `vault.db`, the content in
+`workspace_history_keys.db`'s care or the archived proxy bodies. Keep a copy of
+`keychain/`, or of the OS keychain entry, somewhere other than the archive.
+Sessions, messages and configuration files in the archive are not encrypted.
+
+Also left out, and named in the output: private key files (the operator key, the
+audit signing key, agents' identity keys, the skill signing seed), workspaces
+and their history, installed skills and presets, and any other file.
+`webchat.json` is written again at every start and is left out.
+
+To restore, stop the gateway, unpack the archive into an empty data directory,
+put `keychain/` back and start. A key that is missing is made again: rows
+signed before it still verify against the public key they name.
 
 ## wirken import
 

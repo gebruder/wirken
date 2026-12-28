@@ -185,7 +185,7 @@ stay readable:
 
 ```bash
 wirken audit log --all --format json > wirken-audit-export.json
-cp ~/.wirken/audit.db wirken-audit-backup.db
+wirken backup wirken-backup.zip
 ```
 
 Then, in order, because the first two steps call the binary:
