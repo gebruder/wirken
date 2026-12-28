@@ -10,6 +10,21 @@ tagged.
 
 ## [Unreleased]
 
+### Operator notes
+
+- **For wirken-siem:** new kind `turn_interrupted` (`agent_id`, `message_seq`).
+
+### Added
+
+- `wirken run` finds turns its last run left without a reply. Each gets a
+  `turn_interrupted` row, and its channel is told that the previous turn did
+  not finish. Nothing is run again.
+
+### Changed
+
+- A WebChat turn that ends in an error writes a `message.outbound` row with the
+  error.
+
 ## [3.6.10] - 2026-12-27
 
 ### Operator notes

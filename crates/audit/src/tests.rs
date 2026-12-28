@@ -5254,6 +5254,7 @@ fn variant_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionLivenessUnavailable { .. } => "SessionLivenessUnavailable",
         SessionEvent::AgentStopped { .. } => "AgentStopped",
         SessionEvent::TurnCancelled { .. } => "TurnCancelled",
+        SessionEvent::TurnInterrupted { .. } => "TurnInterrupted",
         SessionEvent::AgentResumed { .. } => "AgentResumed",
         SessionEvent::CredentialDestinationRefused { .. } => "CredentialDestinationRefused",
         SessionEvent::CredentialDestinationGranted { .. } => "CredentialDestinationGranted",

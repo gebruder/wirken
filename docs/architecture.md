@@ -265,6 +265,14 @@ wakes each agent by replaying its session log. An incomplete tool round, an
 and surfaced as a failure: the harness never silently re-executes a
 non-idempotent tool.
 
+At start the gateway also looks for turns its last run left without a reply: a
+channel, WebChat, terminal or cron session whose last user message is followed
+by no answer, error or cancel. It writes one `turn_interrupted` row on each and
+tells the channel, once its adapter connects, that the previous turn did not
+finish. Nothing is run again or continued. WebChat shows the row in the
+conversation. A session whose chain does not verify gets no row; the log names
+it.
+
 **Performance.** Legacy audit writes batch through an mpsc channel. Session
 events are written synchronously per turn, one insert per event, with the
 chain hash computed inline.

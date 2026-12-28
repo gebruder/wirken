@@ -2510,6 +2510,9 @@ function renderEvent(ev, live) {
       if (stopLine) { stopLine.replaceWith(addDecision(line, '○')); stopLine = null; } else addDecision(line, '○');
       break;
     }
+    case 'turn_interrupted':
+      addDecision('the previous turn did not finish · ' + hhmm(new Date(ev.ts)) + ' · recorded', '○');
+      break;
     case 'session_grant_revoked':
       addDecision('turned off for this chat · ' + grantWords(ev.action_key) + ' · by ' + actorWords(ev.revoked_by) + ' · recorded', '○');
       break;
@@ -2702,6 +2705,7 @@ function turnRowWords(ev) {
     case 'permission_renewed': return 'grant renewed · ' + ev.action_key;
     case 'session_grant_revoked': return 'turned off for this chat · ' + ev.action_key;
     case 'turn_cancelled': return 'Stopped by ' + actorWords(ev.cancelled_by);
+    case 'turn_interrupted': return 'The previous turn did not finish';
     case 'permission_grant_expired': return 'grant expired · ' + ev.action_key;
     case 'permission_grant_pruned': return 'grant pruned · ' + ev.action_key;
     case 'sandbox_egress_verdict': return 'egress ' + (ev.allowed ? 'allowed' : 'refused') + ' · ' + ev.host + ':' + ev.port;
@@ -5162,6 +5166,20 @@ async fn run_turn(turn: AcceptedTurn, stream: &mut tokio::net::TcpStream, shared
                     let _ = stream.flush().await;
                 }
                 Err(e) => {
+                    let _ = shared
+                        .audit
+                        .log(
+                            AuditEvent::new(
+                                ActorKind::Agent,
+                                &turn.agent,
+                                "message.outbound",
+                                format!("webchat:out:{}", uuid::Uuid::new_v4()),
+                            )
+                            .with_channel("webchat")
+                            .with_session(turn.conversation.as_str())
+                            .with_detail(serde_json::json!({ "error": e.to_string() })),
+                        )
+                        .await;
                     let err = format!(
                         "data: {}\n\n",
                         serde_json::json!({"type": "error", "text": e.to_string()})
@@ -6735,6 +6753,9 @@ pub fn session_events(
                 "kind": "turn_cancelled",
                 "cancelled_by": cancelled_by,
                 "approvals_denied": approvals_denied,
+            })),
+            SessionEvent::TurnInterrupted { .. } => Some(json!({
+                "kind": "turn_interrupted",
             })),
             SessionEvent::SessionGrantRevoked {
                 action_key,

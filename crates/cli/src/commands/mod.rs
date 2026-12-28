@@ -19,6 +19,7 @@ pub mod doctor;
 pub mod hooks;
 pub mod import;
 pub mod inbound_scan;
+pub mod interrupted;
 pub mod live_reload;
 pub mod lyrik;
 pub mod lyrik_agent_config;

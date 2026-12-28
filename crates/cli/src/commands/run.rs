@@ -2722,6 +2722,25 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         }
         None => None,
     };
+    // Before anything below can start a turn, so one under way is never
+    // taken for one a crash left.
+    let interrupted = {
+        let channels: Vec<String> = registry
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .map(|a| a.channel)
+            .collect();
+        super::interrupted::record(&session_log_for_shutdown, &channels)
+    };
+    if interrupted.recorded > 0 {
+        println!(
+            "  Interrupted turns: {} left unfinished by the last run, recorded and not run again",
+            interrupted.recorded
+        );
+    }
+
     // Every task an accept loop spawns for one connection is tracked
     // here, so shutdown can stop it before sealing the session chains.
     let connection_tasks = super::connection_tasks::ConnectionTasks::new(audit.clone());
@@ -2828,6 +2847,12 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     // unregister on disconnect; the orchestrator-push listener below
     // looks up the writer when forwarding a push.
     let dispatcher = Arc::new(OutboundDispatcher::new());
+    let interrupted_handle = tokio::spawn(super::interrupted::tell_channels(
+        interrupted.notices,
+        dispatcher.clone(),
+        session_log_for_shutdown.clone(),
+        audit.clone(),
+    ));
 
     // Channel-adapter approval gate. Sessions whose id parses with
     // channel `"telegram"` route through `TelegramApprovalGate`;
@@ -3381,6 +3406,7 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
         handle.abort();
     }
     scheduler_handle.abort();
+    interrupted_handle.abort();
 
     // With the accept loops stopped no new connection task starts.
     // Stop the ones running, and wait until each has: a turn still in
@@ -5633,21 +5659,13 @@ async fn handle_orchestrator_push(
             // Minted before the send, not after, so the frame can
             // carry the handle the adapter echoes back.
             let outbound_target = format!("{}:out:{}", req.channel, uuid::Uuid::new_v4());
-            let mut reply = capnp::message::Builder::new_default();
-            {
-                let fb = reply.init_root::<frame::Builder<'_>>();
-                let mut outbound = fb.init_outbound();
-                outbound.set_conversation_id(&req.conversation_id);
-                outbound.set_text(&req.text);
-                outbound.set_reply_to_id(&req.reply_to_id);
-                outbound.set_metadata("{}");
-                outbound.set_correlation_id(mint_delivery_handle(
-                    delivery_mac_key(),
-                    &req.channel,
-                    &req.conversation_id,
-                    &outbound_target,
-                ));
-            }
+            let reply = outbound_push(
+                &req.channel,
+                &req.conversation_id,
+                &req.reply_to_id,
+                &req.text,
+                &outbound_target,
+            );
             // Waiting before the write, so a result that comes back
             // before this task is scheduled again still lands.
             let delivery = dispatcher.expect_delivery(&outbound_target);
@@ -5693,6 +5711,30 @@ async fn handle_orchestrator_push(
 
     write_orchestrator_response(&mut writer, &resp).await?;
     Ok(())
+}
+
+/// The frame that sends `text` to a conversation with no inbound
+/// message to answer. `outbound_target` names its audit row.
+pub(super) fn outbound_push(
+    channel: &str,
+    conversation_id: &str,
+    reply_to_id: &str,
+    text: &str,
+    outbound_target: &str,
+) -> capnp::message::Builder<capnp::message::HeapAllocator> {
+    let mut msg = capnp::message::Builder::new_default();
+    let mut outbound = msg.init_root::<frame::Builder<'_>>().init_outbound();
+    outbound.set_conversation_id(conversation_id);
+    outbound.set_text(text);
+    outbound.set_reply_to_id(reply_to_id);
+    outbound.set_metadata("{}");
+    outbound.set_correlation_id(mint_delivery_handle(
+        delivery_mac_key(),
+        channel,
+        conversation_id,
+        outbound_target,
+    ));
+    msg
 }
 
 #[cfg(unix)]
@@ -7197,7 +7239,7 @@ type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 /// need not survive a restart, and not persisting it means a handle
 /// captured from an earlier process cannot be replayed into a later
 /// one.
-fn delivery_mac_key() -> &'static [u8; 32] {
+pub(super) fn delivery_mac_key() -> &'static [u8; 32] {
     static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
         let mut k = [0u8; 32];
@@ -7234,7 +7276,7 @@ fn delivery_mac_hex(key: &[u8], channel: &str, session_id: &str, outbound_target
 /// adapter could return a handle it composed and have the gateway
 /// append a delivery row to a session chain of the adapter's
 /// choosing. Adapters treat the whole string as bytes.
-fn mint_delivery_handle(
+pub(super) fn mint_delivery_handle(
     key: &[u8],
     channel: &str,
     session_id: &str,

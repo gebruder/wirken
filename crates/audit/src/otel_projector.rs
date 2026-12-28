@@ -592,6 +592,7 @@ impl OtelProjector {
             | SessionEvent::WorkspaceRestored { .. } => Vec::new(),
             // The run's span closes with the run.
             SessionEvent::TurnCancelled { .. } => Vec::new(),
+            SessionEvent::TurnInterrupted { .. } => Vec::new(),
             SessionEvent::AgentResumed { .. } => Vec::new(),
             // The verdict lands on the tool result the tool span already
             // times.

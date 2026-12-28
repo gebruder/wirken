@@ -2615,6 +2615,14 @@ pub enum SessionEvent {
         /// the cancel.
         approvals_denied: u32,
     },
+    /// The gateway started and found this session's last message with no
+    /// reply after it. On the session's own lane, once per message. The
+    /// turn is not run again.
+    TurnInterrupted {
+        agent_id: String,
+        /// The `seq` of the `UserMessage` that has no reply.
+        message_seq: u64,
+    },
     /// `wirken agents resume`, on the operator lane, sealed by a chain
     /// head.
     AgentResumed {
@@ -5503,6 +5511,65 @@ impl SqliteSessionLog {
         Ok(rows.into_iter().filter_map(|r| parse_row(r).ok()).collect())
     }
 
+    /// The session's last user message when no reply, cancel or
+    /// recorded interruption follows it, or one that is recorded and
+    /// not yet told to the channel. `None` when the turn ended.
+    ///
+    /// A turn that ended in an error writes no `AssistantMessage`; its
+    /// error went out as the agent's `message.outbound` row on the
+    /// `conversation` lane, which is read here for that reason.
+    pub fn unfinished_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        channel: &str,
+        conversation: &str,
+    ) -> Result<Option<UnfinishedTurn>, AuditError> {
+        let conn = self.conn.lock().map_err(|_| AuditError::LockPoisoned)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, seq, json_extract(payload, '$.kind') FROM session_events
+             WHERE session_id = ?1 ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut recorded = false;
+        let (id, message_seq) = loop {
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            match row.get::<_, Option<String>>(2)?.as_deref() {
+                Some("user_message") => break (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+                Some("assistant_message" | "turn_cancelled") => return Ok(None),
+                Some("turn_interrupted") => recorded = true,
+                _ => {}
+            }
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM session_events
+                 WHERE session_id = ?1 AND id > ?2
+                   AND json_extract(payload, '$.kind') = 'audit_legacy'
+                   AND json_extract(payload, '$.channel') = ?3
+                   AND (json_extract(payload, '$.action') = 'message.refused'
+                        OR (json_extract(payload, '$.action') = 'message.outbound'
+                            AND json_extract(payload, '$.actor_id') IN (?4, ?5)))
+             )",
+        )?;
+        let ended: bool = stmt.query_row(
+            params![
+                conversation,
+                id,
+                channel,
+                agent_id,
+                INTERRUPTED_NOTICE_ACTOR
+            ],
+            |row| row.get(0),
+        )?;
+        Ok((!ended).then_some(UnfinishedTurn {
+            message_seq: message_seq as u64,
+            recorded,
+        }))
+    }
+
     /// The newest legacy audit row for each target, among the rows
     /// whose action is one of `actions`, oldest first. An adapter's
     /// connection state is read this way: the newest lifecycle row per
@@ -5745,6 +5812,19 @@ impl SqliteSessionLog {
         )?;
         build_recorded_lane_index(conn)
     }
+}
+
+/// The actor of the `message.outbound` row that tells a channel its
+/// previous turn did not finish.
+pub const INTERRUPTED_NOTICE_ACTOR: &str = "gateway";
+
+/// A user message no turn answered. See
+/// [`SqliteSessionLog::unfinished_turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnfinishedTurn {
+    pub message_seq: u64,
+    /// Whether a `TurnInterrupted` row already follows the message.
+    pub recorded: bool,
 }
 
 /// How long an open waits for the audit log while its index is missing.
