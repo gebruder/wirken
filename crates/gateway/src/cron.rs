@@ -27,6 +27,15 @@ pub struct CronJob {
     pub paused: bool,
 }
 
+/// A firing that started and has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFiring {
+    pub firing_id: String,
+    pub job_id: String,
+    pub agent_id: String,
+    pub started_at: String,
+}
+
 /// SQLite-backed cron job store.
 pub struct CronStore {
     conn: Connection,
@@ -52,7 +61,13 @@ impl CronStore {
                  paused INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_cron_next_run
-                 ON cron_jobs(next_run_at) WHERE paused = 0;",
+                 ON cron_jobs(next_run_at) WHERE paused = 0;
+             CREATE TABLE IF NOT EXISTS cron_firings (
+                 firing_id TEXT PRIMARY KEY,
+                 job_id TEXT NOT NULL,
+                 agent_id TEXT NOT NULL,
+                 started_at TEXT NOT NULL
+             );",
         )?;
         Ok(Self { conn })
     }
@@ -154,8 +169,9 @@ impl CronStore {
         Ok(jobs)
     }
 
-    /// Mark a job as run and compute the next run time.
-    pub fn mark_run(&self, id: &str) -> Result<(), GatewayError> {
+    /// Mark a job as run, compute its next run time and hold the firing
+    /// open until [`Self::end_firing`].
+    pub fn mark_run(&self, id: &str, firing_id: &str) -> Result<(), GatewayError> {
         let now = Timestamp::now();
 
         // Get the schedule to compute next run
@@ -174,13 +190,47 @@ impl CronStore {
         let next = next_after(&cron_schedule, Timestamp::now())
             .ok_or_else(|| GatewayError::Config("no upcoming times".into()))?;
 
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE cron_jobs SET last_run_at = ?1, next_run_at = ?2, run_count = run_count + 1
              WHERE id = ?3",
             params![now.to_rfc3339(), next.to_rfc3339(), id],
         )?;
 
+        tx.execute(
+            "INSERT INTO cron_firings (firing_id, job_id, agent_id, started_at)
+             SELECT ?1, id, agent_id, ?2 FROM cron_jobs WHERE id = ?3",
+            params![firing_id, now.to_rfc3339(), id],
+        )?;
+        tx.commit()?;
+
         Ok(())
+    }
+
+    /// Close a firing opened by [`Self::mark_run`].
+    pub fn end_firing(&self, firing_id: &str) -> Result<(), GatewayError> {
+        self.conn.execute(
+            "DELETE FROM cron_firings WHERE firing_id = ?1",
+            params![firing_id],
+        )?;
+        Ok(())
+    }
+
+    /// The firings that have not ended, oldest first.
+    pub fn open_firings(&self) -> Result<Vec<OpenFiring>, GatewayError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT firing_id, job_id, agent_id, started_at FROM cron_firings
+             ORDER BY started_at, firing_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OpenFiring {
+                firing_id: row.get(0)?,
+                job_id: row.get(1)?,
+                agent_id: row.get(2)?,
+                started_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Delete a cron job.
@@ -339,10 +389,31 @@ mod tests {
             .create("default", "0 * * * * *", "task", "", "user")
             .unwrap();
 
-        store.mark_run(&job.id).unwrap();
+        store.mark_run(&job.id, "f1").unwrap();
         let jobs = store.list(None).unwrap();
         assert_eq!(jobs[0].run_count, 1);
         assert!(jobs[0].last_run_at.is_some());
+    }
+
+    #[test]
+    fn a_firing_is_open_until_it_ends() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("cron.db");
+        let store = CronStore::open(&path).unwrap();
+        let job = store
+            .create("default", "0 * * * * *", "task", "", "user")
+            .unwrap();
+        store.mark_run(&job.id, "f1").unwrap();
+        store.mark_run(&job.id, "f2").unwrap();
+        store.end_firing("f1").unwrap();
+        // Kept across a reopen, and past the job's deletion.
+        store.delete(&job.id).unwrap();
+        drop(store);
+        let open = CronStore::open(&path).unwrap().open_firings().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].firing_id, "f2");
+        assert_eq!(open[0].job_id, job.id);
+        assert_eq!(open[0].agent_id, "default");
     }
 
     #[test]

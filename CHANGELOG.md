@@ -16,12 +16,17 @@ tagged.
 
 ### Added
 
+- Each cron firing writes `cron.started` and `cron.finished`. A firing the last
+  run did not finish is a `cron.interrupted` row at the next start and is not
+  run again.
 - `wirken run` finds turns its last run left without a reply. Each gets a
   `turn_interrupted` row, and its channel is told that the previous turn did
   not finish. Nothing is run again.
 
 ### Changed
 
+- A cron firing whose job cannot be marked as run is logged and skipped, with a
+  `cron.skipped` row.
 - A WebChat turn that ends in an error writes a `message.outbound` row with the
   error.
 

@@ -36,6 +36,14 @@ A message to a stopped agent is a `message.refused` row with detail
 reply is sent; a terminal is sent the refusal after the row instead. A cron firing for a stopped agent is a `cron.skipped` row with
 the same detail, targeting the job id; the firing is not deferred.
 
+Every other cron firing is a `cron.started` row and a `cron.finished` row, both
+targeting the job id and carrying `firing`, the id they share, and `agent_id`.
+`cron.finished` adds `outcome` (`completed`, `failed` with an `error`, or
+`agent_stopped`). A firing the gateway did not live to finish is a
+`cron.interrupted` row at its next start, with `started_at`, and is not run
+again. A firing whose job could not be marked as run is a `cron.skipped` row
+with reason `mark_run_failed`; it does not run, and the job keeps its schedule.
+
 | `kind` | Identity fields | Emit context |
 |--------|-----------------|--------------|
 | `user_message` | `adapter_id`, `sender_id`, `inbound_id` | Inbound that triggered a turn. `None` for subagent recursion. |

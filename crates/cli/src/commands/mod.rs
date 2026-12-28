@@ -14,6 +14,7 @@ pub mod connection_tasks;
 pub mod credential;
 pub mod credential_binding;
 pub mod cron;
+pub mod cron_scheduler;
 pub mod destinations;
 pub mod doctor;
 pub mod hooks;

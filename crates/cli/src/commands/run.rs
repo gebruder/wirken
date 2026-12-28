@@ -2771,66 +2771,17 @@ pub async fn run(port: Option<u16>, over: ProviderOverride) -> Result<()> {
     let scheduler_factory = factory.clone();
     let scheduler_cron = cron_store.clone();
     let scheduler_audit = audit.clone();
-    let scheduler_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        loop {
-            interval.tick().await;
-
-            let due = match scheduler_cron.lock().unwrap().due_jobs() {
-                Ok(jobs) => jobs,
-                Err(e) => {
-                    tracing::error!("Cron query failed: {e}");
-                    continue;
-                }
-            };
-
-            for job in due {
-                tracing::info!("Cron firing: {} -> agent:{}", job.id, job.agent_id);
-                let _ = scheduler_cron.lock().unwrap().mark_run(&job.id);
-
-                // Cron has no platform message id; synthesize one per
-                // firing so dedup works.
-                let inbound_id = format!("cron-{}", uuid::Uuid::new_v4());
-                let session_id = session_id_for(&job.agent_id, "cron", &job.id);
-
-                // A firing during a stop is skipped, not deferred.
-                if scheduler_factory.is_stopped(&job.agent_id) {
-                    record_cron_skipped(&scheduler_audit, &job.id, &job.agent_id).await;
-                    continue;
-                }
-                match scheduler_factory.wake(&job.agent_id, &session_id) {
-                    Ok(agent_mutex) => {
-                        let mut agent = agent_mutex.lock().await;
-                        match agent.process_message(&job.message, inbound_id).await {
-                            Ok(result) => {
-                                tracing::info!(
-                                    "Cron response: {}",
-                                    truncate(&result.response, 100)
-                                );
-                                for denial in &result.denials {
-                                    tracing::warn!(
-                                        "Cron permission denied: agent '{}' tool '{}'",
-                                        denial.agent_id,
-                                        denial.tool_name,
-                                    );
-                                }
-                            }
-                            Err(wirken_agent::error::AgentError::AgentStopped { .. }) => {
-                                record_cron_skipped(&scheduler_audit, &job.id, &job.agent_id).await;
-                            }
-                            Err(e) => tracing::error!("Cron job failed: {e}"),
-                        }
-                    }
-                    Err(wirken_agent::error::AgentError::AgentStopped { .. }) => {
-                        record_cron_skipped(&scheduler_audit, &job.id, &job.agent_id).await;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Cron: factory.wake failed for '{}': {e}", job.agent_id);
-                    }
-                }
-            }
-        }
-    });
+    let unfinished = super::cron_scheduler::report_unfinished(&cron_store, &audit).await;
+    if unfinished > 0 {
+        println!(
+            "  Cron: {unfinished} firing(s) of the last run did not finish, recorded and not run again"
+        );
+    }
+    let scheduler_handle = tokio::spawn(super::cron_scheduler::run(
+        scheduler_cron,
+        scheduler_factory,
+        scheduler_audit,
+    ));
 
     println!("  WebChat: http://127.0.0.1:{webchat_port} (log in with `wirken webchat open`)");
     println!();
@@ -3782,15 +3733,6 @@ fn stopped_refusal_detail(agent_id: &str) -> String {
         "agent '{agent_id}' is stopped; nothing runs under it until \
          `wirken agents resume {agent_id}`"
     )
-}
-
-/// The row for a cron firing skipped because its agent is stopped.
-async fn record_cron_skipped(audit: &AuditWriter, job_id: &str, agent_id: &str) {
-    let row = AuditEvent::new(ActorKind::Service, "cron", "cron.skipped", job_id)
-        .with_detail(serde_json::json!({ "reason": "agent_stopped", "agent_id": agent_id }));
-    if let Err(e) = audit.log(row).await {
-        tracing::error!("could not record a cron firing skipped for a stopped agent: {e}");
-    }
 }
 
 /// What a denial at a stop says, on its row and to the model.
@@ -7338,7 +7280,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     clippy::string_slice,
     reason = "cut is walked back to a char boundary before slicing"
 )]
-fn truncate(s: &str, max: usize) -> String {
+pub(super) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -10415,18 +10357,18 @@ fn test_inbound_gate(
 }
 
 #[cfg(all(test, unix))]
-mod scripted_model {
+pub(in crate::commands) mod scripted_model {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// An OpenAI-compatible model that answers each request with the
     /// next scripted body, in order: a streamed one for a body of SSE
     /// lines, a JSON completion otherwise. Returns the base URL.
-    pub(super) async fn serve(bodies: Vec<String>) -> String {
+    pub(in crate::commands) async fn serve(bodies: Vec<String>) -> String {
         serve_recording(bodies).await.0
     }
 
     /// [`serve`], keeping the body of every request it was sent.
-    pub(super) async fn serve_recording(
+    pub(in crate::commands) async fn serve_recording(
         bodies: Vec<String>,
     ) -> (
         String,
@@ -10485,7 +10427,7 @@ mod scripted_model {
     }
 
     /// A reply streamed in `pieces`.
-    pub(super) fn text_body(pieces: &[&str]) -> String {
+    pub(in crate::commands) fn text_body(pieces: &[&str]) -> String {
         let mut body = String::new();
         for piece in pieces {
             body.push_str(&format!(
@@ -10502,7 +10444,7 @@ mod scripted_model {
     }
 
     /// One call to `name` with `arguments`.
-    pub(super) fn tool_call_body(name: &str, arguments: &str) -> String {
+    pub(in crate::commands) fn tool_call_body(name: &str, arguments: &str) -> String {
         format!(
             "data: {}\n\n\
              data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
@@ -10514,14 +10456,14 @@ mod scripted_model {
     }
 
     /// A whole reply, not streamed.
-    pub(super) fn text_completion(text: &str) -> String {
+    pub(in crate::commands) fn text_completion(text: &str) -> String {
         serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
             "message": {"role": "assistant", "content": text}}]})
         .to_string()
     }
 
     /// One call to `name` with `arguments`, not streamed.
-    pub(super) fn tool_call_completion(name: &str, arguments: &str) -> String {
+    pub(in crate::commands) fn tool_call_completion(name: &str, arguments: &str) -> String {
         serde_json::json!({"choices": [{"index": 0, "finish_reason": "tool_calls",
         "message": {"role": "assistant", "content": null, "tool_calls": [
             {"id": "call_1", "type": "function",
@@ -10531,7 +10473,7 @@ mod scripted_model {
     }
 
     /// The default agent's static config, talking to `model`.
-    pub(super) fn default_agent(
+    pub(in crate::commands) fn default_agent(
         model: String,
         workspace: std::path::PathBuf,
     ) -> std::collections::HashMap<String, wirken_agent::AgentStaticConfig> {

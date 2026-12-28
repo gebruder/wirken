@@ -590,6 +590,10 @@ Standard 6-field cron: `sec min hour day month weekday`. `0 0 9 * * *` is
 daily at 09:00, `0 */30 * * * *` every 30 minutes, `0 0 0 * * Mon` Mondays at
 midnight.
 
+A firing is marked before it runs, so it runs at most once. One the gateway did
+not live to finish is reported at the next start and not run again; its rows are
+in [audit-cli.md](audit-cli.md).
+
 ## wirken audit
 
 ```bash
