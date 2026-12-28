@@ -810,6 +810,9 @@ pub async fn run(
         .join("state")
         .join("runs")
         .join(run_id);
+    if use_fixture.is_none() {
+        refuse_leftover_staging(&run_dir, run_id)?;
+    }
     std::fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
 
     let mut audit = AuditLogger::open(&run_dir.join("audit.log"), run_id, bench_mode)?;
@@ -1632,6 +1635,42 @@ fn check_run_id(run_id: &str) -> Result<()> {
     #[cfg(windows)]
     if run_id.contains(':') {
         return refuse("contains `:`, which Windows reads as a drive or stream".to_string());
+    }
+    Ok(())
+}
+
+/// Refuse a run id whose staging directory holds a file: aggregation
+/// reads whatever is staged there, whichever run staged it. Directories
+/// alone are what a run creates before it stages anything.
+fn refuse_leftover_staging(run_dir: &Path, run_id: &str) -> Result<()> {
+    fn first_file(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            // Not followed: a link is a leftover like any file.
+            if !entry.file_type()?.is_dir() {
+                return Ok(Some(entry.path()));
+            }
+            if let Some(found) = first_file(&entry.path())? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+    let staging = run_dir.join("staging");
+    if let Some(found) =
+        first_file(&staging).with_context(|| format!("read {}", staging.display()))?
+    {
+        anyhow::bail!(
+            "run id {run_id:?} has files an earlier run staged ({}), which this run would \
+             report as its own. Give --run another value, or move {} away",
+            found.display(),
+            staging.display()
+        );
     }
     Ok(())
 }

@@ -25,6 +25,8 @@ tagged.
 
 ### Changed
 
+- `wirken lyrik run` refuses a `--run` value whose staging directory holds files
+  of an earlier run.
 - A cron firing whose job cannot be marked as run is logged and skipped, with a
   `cron.skipped` row.
 - A WebChat turn that ends in an error writes a `message.outbound` row with the

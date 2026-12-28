@@ -194,9 +194,10 @@ scorers into a consensus, and does not send findings to any delivery channel.
    run id names a directory under `.lyrik/state/runs/`, so an empty id, an
    empty, `.` or `..` component, an absolute path, `"`, `\` and control
    characters are refused, and on Windows `:` too; anything else, a timestamp
-   or a name with spaces, is kept as given. Before any model call the run shows what it is about to
-   do: the target's HEAD and whether tracked files changed, the rubric and
-   context with their source and sha256, the provider and model, the walks and
+   or a name with spaces, is kept as given. An id whose `staging/` holds files of
+   an earlier run is refused; use another. Before any model call the run shows
+   what it is about to do: the target's HEAD and whether tracked files changed,
+   the rubric and context with their source and sha256, the provider and model, the walks and
    the commands each may run through `exec`, and for a per-walk run
    [the envelope](#the-exec-envelope) they run in. It then asks
    `Sign off this run? [y/N]`. A yes is recorded on the signed chain as a
