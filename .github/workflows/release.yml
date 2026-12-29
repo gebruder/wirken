@@ -161,28 +161,25 @@ jobs:
           name: wirken-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/wirken
 
+  # Both macOS targets build in one job, so a release needs one macOS
+  # runner.
   build-macos:
-    name: Build macOS (${{ matrix.target }})
+    name: Build macOS (x86_64 and aarch64)
     needs: [gate]
     if: ${{ !inputs.gate_only }}
     runs-on: macos-latest
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-apple-darwin
-          - target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable as of 2026-03-27
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      # The action adds the target to the toolchain it installed; cargo
-      # builds with the one rust-toolchain.toml names, so add it there.
-      - name: Add target to the pinned toolchain
-        run: rustup target add ${{ matrix.target }}
+      # The action adds the targets to the toolchain it installed; cargo
+      # builds with the one rust-toolchain.toml names, so add them there.
+      - name: Add targets to the pinned toolchain
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
       - name: Install Cap'n Proto compiler
         run: brew install capnp
@@ -196,19 +193,30 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-apple-darwin-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p wirken-cli
+      - name: Build release binary (x86_64)
+        run: cargo build --release --target x86_64-apple-darwin -p wirken-cli
 
-      - name: Strip binary
-        run: strip target/${{ matrix.target }}/release/wirken
+      - name: Build release binary (aarch64)
+        run: cargo build --release --target aarch64-apple-darwin -p wirken-cli
 
-      - name: Upload artifact
+      - name: Strip binaries
+        run: |
+          strip target/x86_64-apple-darwin/release/wirken
+          strip target/aarch64-apple-darwin/release/wirken
+
+      - name: Upload artifact (x86_64)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wirken-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/wirken
+          name: wirken-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release/wirken
+
+      - name: Upload artifact (aarch64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wirken-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release/wirken
 
   build-windows:
     name: Build Windows (x86_64-pc-windows-msvc)
