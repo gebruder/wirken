@@ -160,13 +160,15 @@ and not now: the advisories this release closes. When that set is not empty,
 the release's CHANGELOG section (`## [Unreleased]` before the bump, the new
 version's section after it) must carry a `### Security` heading, or the
 check fails naming the ids. `build-releases-json.py` sets `security` in
-`releases.json` from that heading alone, so a dependency bump that closes an
+`releases.json` from that heading, so a dependency bump that closes an
 advisory without the heading ships a manifest that tells every installed
 binary there is nothing security-related to install. A `### Security` heading
 with no closed advisory is allowed: a fix in this repo's own code counts, and
 goes under that heading, not under the operator notes alone. The script does
 not read a missing heading as "no security fixes": it builds a release
-without the heading only with `--no-security-fixes`.
+without the heading only with `--no-security-fixes`. Where the heading covers
+only code that no release binary has, build with `--security-not-in-binaries`
+and `--summary "<line>"`: the release is not marked and shows that line.
 
 **`scripts/check-names.sh`** fails on an AI-tool name in any tracked file or
 path, and on a co-author trailer naming the tool or its vendor, or a
@@ -318,6 +320,8 @@ gh release download -R gebruder/wirken --pattern releases.json --dir previous \
 PREV=; [ -f previous/releases.json ] && PREV="--previous previous/releases.json"
 # Add --no-security-fixes when the release's CHANGELOG section has no
 # `### Security` heading; without one or the other the script refuses.
+# Add --security-not-in-binaries --summary "<line>" when that heading
+# covers only code no release binary has.
 "$REPO"/scripts/build-releases-json.py --current vX.Y.Z \
     --checksums checksums.sha256 $PREV > releases.json
 
@@ -334,11 +338,13 @@ gh release upload vX.Y.Z checksums.sha256.sig releases.json releases.json.sig \
 
 Read `releases.json` before signing it, because `wirken update --check` tells
 operators what it says. Check that the new entry's artifacts are the five lines
-of `checksums.sha256`, that `security` is true exactly for the versions whose
-CHANGELOG section has a `### Security` heading, and that each `summary` reads
-well. A release with that heading is summarised by the first sentence of each
+of `checksums.sha256`, that its `security` is true exactly when its CHANGELOG
+section has a `### Security` heading and it was not built with
+`--security-not-in-binaries`, that the older entries are unchanged, and that its
+`summary` reads well. A release with that heading is summarised by the first sentence of each
 bullet under it, any other by its first bullet; a summary that reads badly is
-corrected in the CHANGELOG and the manifest built again. Versions the script left out are
+corrected in the CHANGELOG or given with `--summary`, and the manifest built
+again. Versions the script left out are
 named on stderr. Its top-level `issued_at` is the time it ran: every published
 manifest must carry a later one than the last, because an install refuses a
 manifest older than the newest it has verified.
@@ -399,8 +405,8 @@ export WIRKEN_DATA_DIR=/tmp/wirken-smoke/data
 
 `update --check` from the previous binary must verify the published
 `releases.json` against the key compiled into it, name `X.Y.Z` as latest,
-and say `Security fixes in: X.Y.Z` exactly when this release's CHANGELOG
-section has a `### Security` heading. `update` must show the download's
+and say `Security fixes in: X.Y.Z` exactly when this release's entry has
+`security` true. `update` must show the download's
 progress bar, then `sha256 matches; installing`, then `Installed wirken
 X.Y.Z at ... checked against releases.json signed by <fingerprint>`, where
 the fingerprint is the release key's. A refused signature, a fetch error, or

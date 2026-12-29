@@ -27,7 +27,8 @@ section and published checksums (`scripts/build-releases-json.py`; the
 with the date it was issued,
 whether it carries security fixes, a one-line summary, and the sha256 of
 each release artifact. A release is marked as a security release when its
-CHANGELOG section has a `### Security` heading. The manifest as a whole
+CHANGELOG section has a `### Security` heading, unless what the heading covers
+is in no release binary. The manifest as a whole
 carries an `issued_at` timestamp.
 
 The signature is an SSH signature under the namespace

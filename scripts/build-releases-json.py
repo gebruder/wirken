@@ -13,10 +13,12 @@ maintainer already has, for the maintainer to read before signing it:
 - CHANGELOG.md, for whether each version has a `### Security` section,
   and a summary: the first sentence of each bullet under `### Security`
   where the version has that section, of its first bullet where it has
-  not. An older version keeps the summary --previous gave it.
+  not. An older version keeps the flag and summary --previous gave it.
   The release being cut has the section or is built with
   --no-security-fixes: a missing heading is never read as "no security
-  fixes" on its own.
+  fixes" on its own. Where the section covers only code that no release
+  binary has, --security-not-in-binaries leaves the release unmarked and
+  --summary, required with it, gives the line to show.
 - Each release's published checksums.sha256, for the artifacts. The
   release being cut reads its checksums from a local file (the draft's,
   downloaded in the release runbook); older releases come from
@@ -223,7 +225,20 @@ def main():
         action="store_true",
         help="the release being cut fixes no security defect; required when its section has no `### Security` heading",
     )
+    ap.add_argument(
+        "--security-not-in-binaries",
+        action="store_true",
+        help="nothing under the release's `### Security` heading is in a release binary: "
+        "leave it unmarked; needs --summary",
+    )
+    ap.add_argument("--summary", help=f"the release's summary, at most {MAX_SUMMARY} characters, in place of the CHANGELOG's")
     args = ap.parse_args()
+
+    if args.summary is not None:
+        if not args.summary.strip() or not args.summary.isprintable():
+            sys.exit("--summary is one line of text")
+        if len(args.summary) > MAX_SUMMARY:
+            sys.exit(f"--summary is {len(args.summary)} characters; the limit is {MAX_SUMMARY}")
 
     current = args.current.removeprefix("v")
     sections = changelog_sections(pathlib.Path(args.changelog).read_text())
@@ -239,6 +254,10 @@ def main():
         )
     if stated and args.no_security_fixes:
         sys.exit(f"--no-security-fixes, but the {current} section of {args.changelog} has a `### Security` heading")
+    if args.security_not_in_binaries and not stated:
+        sys.exit(f"--security-not-in-binaries, but the {current} section of {args.changelog} has no `### Security` heading")
+    if args.security_not_in_binaries and args.summary is None:
+        sys.exit("--security-not-in-binaries needs --summary: the CHANGELOG's summary is that section's")
 
     previous = {}
     if args.previous:
@@ -273,16 +292,23 @@ def main():
             else:
                 issued_at = f"{date}T00:00:00Z"
                 print(f"{version}: no tag; issued_at is its CHANGELOG date at midnight UTC", file=sys.stderr)
+        # A published entry keeps the flag and summary it was signed
+        # with; only the release being cut is written anew.
+        if version != current and version in previous:
+            security = previous[version]["security"]
+            line = previous[version]["summary"]
+        else:
+            security = has_security(body)
+            line = summary(body)
+        if version == current:
+            security = security and not args.security_not_in_binaries
+            line = line if args.summary is None else args.summary
         releases.append(
             {
                 "version": version,
                 "issued_at": issued_at,
-                "security": has_security(body),
-                # A published entry keeps the summary it was signed
-                # with; only the release being cut is written anew.
-                "summary": previous[version]["summary"]
-                if version != current and version in previous
-                else summary(body),
+                "security": security,
+                "summary": line,
                 "artifacts": dict(sorted(artifacts.items())),
             }
         )

@@ -92,13 +92,16 @@ class SecurityIsStated(unittest.TestCase):
     """The release being cut says whether it carries security fixes: by
     its heading, or by the flag. A missing heading alone builds nothing."""
 
-    def build(self, changelog, *flags):
+    def build(self, changelog, *flags, previous=None):
         import subprocess, sys, tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "CHANGELOG.md").write_text(changelog)
             (tmp / "checksums.sha256").write_text("0" * 64 + "  wirken-x86_64-unknown-linux-musl\n")
+            if previous is not None:
+                (tmp / "previous.json").write_text(__import__("json").dumps({"releases": previous}))
+                flags += ("--previous", str(tmp / "previous.json"))
             return subprocess.run(
                 [sys.executable, str(SCRIPT), "--current", self.TAG, "--offline",
                  "--checksums", str(tmp / "checksums.sha256"),
@@ -134,6 +137,37 @@ class SecurityIsStated(unittest.TestCase):
 
     def test_the_flag_against_a_heading_is_refused(self):
         self.assertNotEqual(self.build(self.FIXES, "--no-security-fixes").returncode, 0)
+
+    def test_fixes_in_no_binary_leave_the_release_unmarked(self):
+        out = self.build(self.FIXES, "--security-not-in-binaries", "--summary", "A round.")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        entry = __import__("json").loads(out.stdout)["releases"][0]
+        self.assertEqual((entry["security"], entry["summary"]), (False, "A round."))
+
+    def test_fixes_in_no_binary_need_a_summary_and_a_heading(self):
+        out = self.build(self.FIXES, "--security-not-in-binaries")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("--summary", out.stderr)
+        out = self.build(self.PLAIN, "--security-not-in-binaries", "--summary", "A round.")
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_a_summary_alone_leaves_the_mark(self):
+        out = self.build(self.FIXES, "--summary", "A round.")
+        entry = __import__("json").loads(out.stdout)["releases"][0]
+        self.assertEqual((entry["security"], entry["summary"]), (True, "A round."))
+
+    def test_a_summary_past_the_limit_empty_or_of_two_lines_is_refused(self):
+        for text in ("x" * (module.MAX_SUMMARY + 1), " ", "a\nb"):
+            self.assertNotEqual(self.build(self.FIXES, "--summary", text).returncode, 0, repr(text))
+
+    def test_a_published_entry_keeps_its_flag_and_summary(self):
+        older = "\n## [3.4.0] - 2026-11-01\n\n### Security\n\n- In no binary.\n"
+        entry = {"version": "3.4.0", "issued_at": "2026-11-01T00:00:00Z", "security": False,
+                 "summary": "As signed.", "artifacts": {"wirken-x86_64-unknown-linux-musl": "1" * 64}}
+        out = self.build(self.FIXES + older, previous=[entry])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        got = __import__("json").loads(out.stdout)["releases"][1]
+        self.assertEqual((got["version"], got["security"], got["summary"]), ("3.4.0", False, "As signed."))
 
 
 if __name__ == "__main__":
