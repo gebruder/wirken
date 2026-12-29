@@ -10,6 +10,8 @@ tagged.
 
 ## [Unreleased]
 
+## [3.6.11] - 2026-12-29
+
 ### Operator notes
 
 - **For wirken-siem:** new kind `turn_interrupted` (`agent_id`, `message_seq`).
@@ -48,6 +50,36 @@ tagged.
   `cron.skipped` row.
 - A WebChat turn that ends in an error writes a `message.outbound` row with the
   error.
+
+### Security
+
+- zbus 6.9.0 closes RUSTSEC-2026-0724, where a message with an unknown header
+  field cut a program off from D-Bus. It is built only with the optional
+  `keychain-linux` feature, which no release binary has.
+
+### Deferred
+
+- Dependabot alerts #29 and #30, against rsa 0.9.10 (GHSA-c38w-74pg-36hr), stay
+  open. The flaw is in RSA private-key operations; only public-key verification
+  is reachable here, as `deny.toml` records. The fix is rsa 0.10.0, which no
+  release of sev or tinfoil takes.
+- Dependabot alerts #32 to #35 stay open. They are in
+  `.github/semgrep-requirements.txt`, the Semgrep 1.95.0 environment CI runs
+  the Lyrik rule tests in; nothing in it ships.
+  - #32, setuptools 79.0.1 (GHSA-h35f-9h28-mq5c): needs a source distribution
+    built on macOS. CI builds none and runs this on Linux.
+  - #34, setuptools 79.0.1 (GHSA-xmj3-9gf7-h52w): needs a crafted wheel
+    installed through setuptools on Windows. CI installs hash-pinned packages
+    with pip on Linux.
+  - #33 and #35, opentelemetry-api 1.25.0 (GHSA-xcq7-p3pf-p88h,
+    GHSA-mf5v-w3w3-f6cg): need an outside `tracestate` or `traceparent` value to
+    be parsed. Semgrep parses one only with `--trace`, which neither CI nor
+    Lyrik passes.
+- The Semgrep upgrade. Lyrik stays on 1.95.0 because 1.190.0 requires
+  `mcp==1.29.0`, which has open advisories including GHSA-qx49-fqc8-xw99. To
+  be revisited when Semgrep moves off that version.
+- Dependabot PR #339 (`slack-morphism` 2.34.0 to 2.35.0) is held inside
+  `crates/adapter-slack`.
 
 ## [3.6.10] - 2026-12-27
 
