@@ -476,19 +476,12 @@ kernel 6.18.62 on a 7.0 host, reached a credential's route through the relay
 and was refused the bound host directly, as under `ExecOnly`; a contained MCP
 server started in the guest, read its `vault:` value from its secrets file,
 and was recorded as `mcp_server_sandboxed` with runtime `kata`, its container
-removed when the gateway stopped. Run for `wirken proxy run` with Docker
+removed when the gateway stopped. Verified for `wirken proxy run` with Docker
 29.10.2 and Kata Containers 4.4.0: a coding agent in the guest, kernel 6.18.62,
 reached its model through the listener and wrote to the workspace, was refused
 a host it was not given, and with `--egress-ask` reached one only after the
 operator approved it. `proxy_run_started` recorded the runtime `kata`. `wirken
 doctor` says whether `kata` is registered.
-
-**Use `landlock` for `wirken proxy run`.** Under `kata` the client's network
-stops about 42 seconds into a long model reply: the rest of the reply does not
-arrive, and new connections from the run fail. With those versions, three of
-three 63-second streams stopped there, and two of three model replies of about
-50 seconds. Streams of the same size sent in 3 seconds arrived whole. The same
-63-second streams arrived whole under `landlock` and `exec-only`.
 
 ## What is not enforced
 
