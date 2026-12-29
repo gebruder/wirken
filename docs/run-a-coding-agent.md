@@ -7,7 +7,7 @@ its model calls through Wirken, and with its shell and files confined:
 |---|---|---|
 | [`models.json` at the listener](#modelsjson-at-the-listener) | Recorded, limited by a token | Not confined |
 | [`proxy run` with landlock](#proxy-run-with-landlock) | Recorded, limited by a token | Confined on this host |
-| [`proxy run` with kata](#proxy-run-with-kata) | Recorded, limited by a token | Confined in a virtual machine |
+| [`proxy run` with kata](#proxy-run-with-kata) | Recorded, limited by a token | Confined in a virtual machine; its network [stops during a long reply](#proxy-run-with-kata) |
 
 **Wirken confines Pi's own tool calls. It does not approve them one by one.**
 Pi runs its tools itself, so under `proxy run` a command runs at once, inside
@@ -144,10 +144,16 @@ The run mints its token and revokes it at the end.
 - `os.cpus()` returns an empty list.
 - Opening a local port is refused with `EACCES`.
 
-A Pi extension that needs any of these fails here. Run it under kata, where all
-three work.
+A Pi extension that needs any of these fails here. All three work under kata,
+which has the network limit below.
 
 ## `proxy run` with kata
+
+**Use landlock for `proxy run`.** Under kata the client's network stops about 42
+seconds into a long model reply. The rest of the reply does not arrive, Pi waits
+for it, and new connections from the run fail. Wirken records the reply as
+complete. Replies under 40 seconds arrived whole
+([sandbox-properties.md](sandbox-properties.md#kata-mode-sandboxmodekata)).
 
 Pi runs in a container inside a virtual machine with a kernel of its own. It
 sees the workspace at `/workspace` and the folders at `/mnt/ro/<name>`.
