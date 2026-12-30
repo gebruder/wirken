@@ -554,6 +554,252 @@ pub struct ClaimDecision {
     pub how: Option<String>,
 }
 
+/// Whether `name`, in a walk's `claims/`, is a claim, not the runner's
+/// answer to one or the walk's record of dropping one.
+fn is_claim_file(name: &str) -> bool {
+    name.ends_with(".json") && !name.ends_with(".decision.json") && !name.ends_with(".dropped.json")
+}
+
+/// A claim a walk registered: its file's stem, and what it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegisteredClaim {
+    pub stem: String,
+    pub class: String,
+    pub file: String,
+    pub line: u64,
+}
+
+/// Where a walk staged a record: its class, file and line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedAt {
+    pub class: String,
+    pub file: String,
+    pub line: u64,
+}
+
+impl StagedAt {
+    /// Read off a `<class>::<file>:<line>` id.
+    pub fn from_id(id: &str) -> Option<StagedAt> {
+        let (class, place) = id.split_once("::")?;
+        let (file, line) = place.rsplit_once(':')?;
+        Some(StagedAt {
+            class: class.to_string(),
+            file: file.to_string(),
+            line: line.parse().ok()?,
+        })
+    }
+}
+
+/// A claim that ended with no staged finding, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DroppedClaim {
+    pub walk: String,
+    /// The claim file's name, `claim-NNN.json`.
+    pub claim: String,
+    pub class: String,
+    pub file: String,
+    pub line: u64,
+    pub reason: String,
+    /// `walk` when the reason is the walk's, `runner` when it gave none.
+    pub by: &'static str,
+}
+
+/// The claims under `<walk_dir>/claims/` the runner did not refuse, in
+/// file order. One that cannot be read was answered `refused`.
+fn registered_claims(walk_dir: &Path) -> Vec<RegisteredClaim> {
+    let dir = walk_dir.join("claims");
+    let read = |name: &str| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).ok()?).ok()
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| is_claim_file(n))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|name| {
+            let stem = name.trim_end_matches(".json");
+            let refused = read(&format!("{stem}.decision.json"))
+                .is_some_and(|d| d.get("decision").and_then(Value::as_str) == Some("refused"));
+            if refused {
+                return None;
+            }
+            let (class, file, line) = claim_fields(&read(name)?)?;
+            Some(RegisteredClaim {
+                stem: stem.to_string(),
+                class,
+                file,
+                line,
+            })
+        })
+        .collect()
+}
+
+/// What `walk_dir` holds staged: its findings, its rejections, and the
+/// findings the ledger refused.
+fn staged_in(walk_dir: &Path) -> Vec<StagedAt> {
+    let mut out = Vec::new();
+    for sub in ["findings", "rejections", "ledger-refused"] {
+        for e in std::fs::read_dir(walk_dir.join(sub))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Ok(v) = super::lyrik_walks::read_staged_json(&e.path()) else {
+                continue;
+            };
+            let by_id = v
+                .get("stable_id")
+                .and_then(Value::as_str)
+                .and_then(StagedAt::from_id);
+            let at = v
+                .pointer("/location/file")
+                .and_then(Value::as_str)
+                .zip(v.pointer("/location/line_start").and_then(Value::as_u64));
+            match (at, by_id) {
+                (Some((file, line)), id) => out.push(StagedAt {
+                    class: v
+                        .pointer("/framing/0")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or(id.map(|i| i.class))
+                        .unwrap_or_default(),
+                    file: file.to_string(),
+                    line,
+                }),
+                (None, Some(id)) => out.push(id),
+                (None, None) => {}
+            }
+        }
+    }
+    out
+}
+
+/// The claims no staged record answers. A record answers a claim in its
+/// file within [`LINE_WINDOW`] lines, whatever its class; one left over
+/// answers the nearest claim of its own class in the file, once.
+fn unanswered_claims(claims: Vec<RegisteredClaim>, staged: &[StagedAt]) -> Vec<RegisteredClaim> {
+    let near = |c: &RegisteredClaim, s: &StagedAt| {
+        c.file == s.file && c.line.abs_diff(s.line) <= LINE_WINDOW
+    };
+    let mut spare: Vec<&StagedAt> = staged
+        .iter()
+        .filter(|s| !claims.iter().any(|c| near(c, s)))
+        .collect();
+    let mut open: Vec<RegisteredClaim> = claims
+        .into_iter()
+        .filter(|c| !staged.iter().any(|s| near(c, s)))
+        .collect();
+    while let Some((_, i, j)) = open
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            spare
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.file == c.file && s.class == c.class)
+                .map(move |(j, s)| (s.line.abs_diff(c.line), i, j))
+        })
+        .min()
+    {
+        open.remove(i);
+        spare.remove(j);
+    }
+    open
+}
+
+/// The walk's reason for dropping a claim, where it gave one.
+fn dropped_reason(walk_dir: &Path, stem: &str) -> Option<String> {
+    let path = walk_dir.join(format!("claims/{stem}.dropped.json"));
+    super::lyrik_walks::read_staged_json(&path)
+        .ok()?
+        .get("reason")?
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+}
+
+/// The turn that asks a walk about each claim it registered and left with
+/// no finding and no reason. `None` when there is none.
+pub fn open_claims_prompt(walk_dir: &Path, walk: &str, run_id: &str) -> Option<String> {
+    let open: Vec<RegisteredClaim> =
+        unanswered_claims(registered_claims(walk_dir), &staged_in(walk_dir))
+            .into_iter()
+            .filter(|c| dropped_reason(walk_dir, &c.stem).is_none())
+            .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let list: String = open
+        .iter()
+        .map(|c| format!("- `{}`: `{}` at `{}:{}`\n", c.stem, c.class, c.file, c.line))
+        .collect();
+    Some(format!(
+        "You registered the claims below in {walk} and staged no finding for them. End each one \
+         now. If the defect stands, stage its finding under \
+         `.lyrik/state/runs/{run_id}/staging/{walk}/findings/`. If the code rules it out, write \
+         `.lyrik/state/runs/{run_id}/staging/{walk}/claims/<claim>.dropped.json` with \
+         `{{\"reason\": \"<what in the code rules it out, with file and line>\"}}`. If you staged it \
+         under another line, say which in the reason. Do not start new work.\n\n{list}"
+    ))
+}
+
+/// Every claim of `walk` that ended with no staged record, with the walk's
+/// reason, or `otherwise` where it gave none. `staged` is what the walk
+/// staged; `None` reads its staging directory.
+pub fn dropped_claims(
+    walk_dir: &Path,
+    walk: &str,
+    staged: Option<&[StagedAt]>,
+    otherwise: &str,
+) -> Vec<DroppedClaim> {
+    let read;
+    let staged = match staged {
+        Some(s) => s,
+        None => {
+            read = staged_in(walk_dir);
+            &read
+        }
+    };
+    unanswered_claims(registered_claims(walk_dir), staged)
+        .into_iter()
+        .map(|c| {
+            let given = dropped_reason(walk_dir, &c.stem);
+            DroppedClaim {
+                walk: walk.to_string(),
+                claim: format!("{}.json", c.stem),
+                class: c.class,
+                file: c.file,
+                line: c.line,
+                by: if given.is_some() { "walk" } else { "runner" },
+                reason: given.unwrap_or_else(|| otherwise.to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The class, file and line a claim names, in either of its shapes.
+fn claim_fields(c: &Value) -> Option<(String, String, u64)> {
+    let class = c
+        .get("class")
+        .and_then(Value::as_str)
+        .or_else(|| c.pointer("/framing/0").and_then(Value::as_str))?;
+    let file = c
+        .get("file")
+        .and_then(Value::as_str)
+        .or_else(|| c.pointer("/location/file").and_then(Value::as_str))?;
+    let line = c
+        .get("line")
+        .and_then(Value::as_u64)
+        .or_else(|| c.pointer("/location/line_start").and_then(Value::as_u64))?;
+    Some((class.to_string(), file.to_string(), line))
+}
+
 /// Answer each claim under `<walk_dir>/claims/` that has no answer
 /// yet. A claim is `claim-NNN.json` with `class` (or the first of
 /// `framing`), `file` and `line` (or a `location`). The answer is
@@ -583,7 +829,7 @@ pub fn answer_claims(
         .with_context(|| format!("read {}", dir.display()))?
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|n| n.ends_with(".json") && !n.ends_with(".decision.json") && !n.ends_with(".tmp"))
+        .filter(|n| is_claim_file(n))
         .collect();
     names.sort();
     let mut out = Vec::new();
@@ -596,21 +842,10 @@ pub fn answer_claims(
         let parsed: Option<Value> = std::fs::read_to_string(dir.join(&name))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok());
-        let claim = parsed.as_ref().and_then(|c| {
-            let class = c
-                .get("class")
-                .and_then(Value::as_str)
-                .or_else(|| c.pointer("/framing/0").and_then(Value::as_str))?;
-            let file = c
-                .get("file")
-                .and_then(Value::as_str)
-                .or_else(|| c.pointer("/location/file").and_then(Value::as_str))?;
-            let line = c
-                .get("line")
-                .and_then(Value::as_u64)
-                .or_else(|| c.pointer("/location/line_start").and_then(Value::as_u64))?;
-            Some((format!("{class}::{file}:{line}"), file.to_string(), line))
-        });
+        let claim = parsed
+            .as_ref()
+            .and_then(claim_fields)
+            .map(|(class, file, line)| (format!("{class}::{file}:{line}"), file, line));
         let text = |k: &str| {
             parsed
                 .as_ref()
@@ -1570,5 +1805,72 @@ mod tests {
         assert!(file_sha256(tmp.path(), "../outside").is_none());
         assert!(file_sha256(tmp.path(), "/etc/hostname").is_none());
         assert!(file_sha256(tmp.path(), "src/missing.rs").is_none());
+    }
+
+    /// Each registered claim ends with a staged record or as dropped: with
+    /// the walk's reason, or the runner's where it gave none. The runner
+    /// asks only about the ones with neither.
+    #[test]
+    fn a_claim_with_no_finding_is_recorded_as_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sink-walk");
+        for sub in ["claims", "findings"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let write = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        for (n, class, line) in [
+            (1, "auth", 10),
+            (2, "auth", 50),
+            (3, "auth", 90),
+            (4, "xss", 200),
+            (5, "auth", 300),
+        ] {
+            write(
+                &format!("claims/claim-00{n}.json"),
+                json!({"class": class, "file": "a.js", "line": line}),
+            );
+        }
+        write(
+            "claims/claim-005.decision.json",
+            json!({"decision": "refused"}),
+        );
+        write(
+            "claims/claim-002.dropped.json",
+            json!({"reason": "a.js:48 checks the caller"}),
+        );
+        // One at the first claim's place under another class, one that
+        // moved eight lines from the third.
+        for (n, class, line) in [(1, "idor", 11), (2, "auth", 98)] {
+            write(
+                &format!("findings/finding-00{n}.json"),
+                json!({
+                    "stable_id": format!("{class}::a.js:{line}"), "framing": [class],
+                    "location": {"file": "a.js", "line_start": line}
+                }),
+            );
+        }
+        let dropped = dropped_claims(&dir, "sink-walk", None, "none given");
+        let got: Vec<(&str, &str, &str)> = dropped
+            .iter()
+            .map(|d| (d.claim.as_str(), d.by, d.reason.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("claim-002.json", "walk", "a.js:48 checks the caller"),
+                ("claim-004.json", "runner", "none given"),
+            ]
+        );
+        let ask = open_claims_prompt(&dir, "sink-walk", "r1").unwrap();
+        assert!(ask.contains("`claim-004`: `xss` at `a.js:200`"), "{ask}");
+        assert!(!ask.contains("claim-002"), "{ask}");
+        // The record of a drop is not itself a claim to answer.
+        let answered = answer_claims(&dir, "sink-walk", &[], "ledger").unwrap();
+        assert_eq!(answered.len(), 4);
+        write(
+            "claims/claim-004.dropped.json",
+            json!({"reason": "a.js:199 escapes it"}),
+        );
+        assert_eq!(open_claims_prompt(&dir, "sink-walk", "r1"), None);
     }
 }

@@ -3129,6 +3129,27 @@ async fn dispatch_via_agent_runtime(
     // whether its step records were written and valid.
     let chain_execs = executed_commands_from_lanes(&*session_log, &run_lanes)?;
     let scanned_rev = extras.get("target_sha").and_then(serde_json::Value::as_str);
+    // Each claim a walk registered and staged nothing for, with the walk's
+    // reason or that it gave none.
+    let claims_dropped: Vec<super::lyrik_ledger::DroppedClaim> = walk_outcomes
+        .iter()
+        .flatten()
+        .flat_map(|o| {
+            super::lyrik_ledger::dropped_claims(
+                &staging.join(&o.walk_name),
+                &o.walk_name,
+                None,
+                if matches!(o.status, WalkStatus::TurnEnded) {
+                    "the walk staged no finding for it and gave no reason"
+                } else {
+                    "the walk stopped before it staged a finding or gave a reason"
+                },
+            )
+        })
+        .collect();
+    for d in &claims_dropped {
+        audit.emit("lyrik.claim.dropped", serde_json::to_value(d)?)?;
+    }
     let walk_summary: Vec<serde_json::Value> = walk_outcomes
         .iter()
         .flatten()
@@ -3162,6 +3183,7 @@ async fn dispatch_via_agent_runtime(
                 "claims_registered": claims("registered"),
                 "registered_as_distinct": claims("registered_distinct"),
                 "refused_at_registration": claims("refused"),
+                "claims_dropped": claims_dropped.iter().filter(|d| d.walk == o.walk_name).count(),
                 "refused_at_aggregation": at_aggregation,
                 "completed": matches!(o.status, WalkStatus::TurnEnded),
                 "step_records": step_status,
@@ -3267,6 +3289,12 @@ async fn dispatch_via_agent_runtime(
         extras.insert(
             "claims_refused".into(),
             serde_json::to_value(&claims_refused)?,
+        );
+    }
+    if !claims_dropped.is_empty() {
+        extras.insert(
+            "claims_dropped".into(),
+            serde_json::to_value(&claims_dropped)?,
         );
     }
     if !ledger_refused.is_empty() {
@@ -6423,6 +6451,12 @@ fn walk_summary_lines(summary: &[serde_json::Value]) -> Vec<String> {
                     n("refused_at_registration")
                 ));
             }
+            if n("claims_dropped") > 0 {
+                line.push_str(&format!(
+                    ", {} claim(s) dropped with the reason recorded",
+                    n("claims_dropped")
+                ));
+            }
             if n("registered_as_distinct") > 0 {
                 line.push_str(&format!(
                     ", {} registered as distinct from a settled record",
@@ -7170,6 +7204,13 @@ async fn dispatch_walks_concurrent(
                     c.coverage.gaps(&c.files)
                 },
                 move || follow_ups_t.as_mut().and_then(|f| f.next_turn()),
+                || {
+                    super::lyrik_ledger::open_claims_prompt(
+                        &run_dir_t.join("staging").join(&walk_name),
+                        &walk_name,
+                        &run_id_t,
+                    )
+                },
             )
             .await;
             let coverage = {

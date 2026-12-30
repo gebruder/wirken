@@ -982,7 +982,11 @@ fn staging_section(walk_name: &str) -> String {
          place, register again as a new claim file with two more fields, \
          `\"differs_from\": \"<record id>\"` and `\"how\": \"<one sentence on how it \
          differs>\"`; that is accepted and recorded. A finding staged at a refused \
-         place without that is refused again when the run's results are put together.\n{}",
+         place without that is refused again when the run's results are put together.\n\
+         - End every claim you register: with its finding, or, when the code rules it out, \
+         with `claims/claim-NNN.dropped.json` holding `{{\"reason\": \"<what in the code \
+         rules it out, with file and line>\"}}`. The runner asks about a claim left with \
+         neither.\n{}",
         super::lyrik_cexec::driver_section(walk_name)
     )
 }
@@ -1559,6 +1563,9 @@ pub trait WalkSession {
     fn limit_rounds(&mut self, _rounds: usize) {}
 }
 
+/// Tool rounds of the turn that asks a walk about its open claims.
+pub const CLAIM_ROUNDS: usize = 20;
+
 /// Run a walk: send the first prompt and, while a reply ends at the
 /// output token limit and the cap allows, send a continuation that
 /// names what is staged. `session` runs one turn in the walk's own
@@ -1580,6 +1587,11 @@ pub trait WalkSession {
 /// work, if there is one, such as the lifetime review's sites past the
 /// first batch. When a turn ends, a batch is sent before any coverage
 /// turn, with the walk's full `rounds` again.
+///
+/// `open_claims` returns the prompt that asks about the claims the walk
+/// registered and left with no finding and no reason. It is sent once,
+/// when nothing else is left to send, held to [`CLAIM_ROUNDS`] tool rounds.
+/// A walk that spends them has still ended: what it left open is recorded.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_walk_turns(
     walk_name: &str,
@@ -1591,6 +1603,7 @@ pub async fn drive_walk_turns(
     mut staged: impl FnMut() -> Vec<String> + Send,
     mut gaps: impl FnMut() -> Vec<super::lyrik_coverage::Gap> + Send,
     mut next_batch: impl FnMut() -> Option<String> + Send,
+    mut open_claims: impl FnMut() -> Option<String> + Send,
 ) -> WalkTurns {
     let mut prompt = first_prompt;
     let mut skipped = Vec::new();
@@ -1600,28 +1613,37 @@ pub async fn drive_walk_turns(
     let mut batches = 0;
     let mut used = 0usize;
     let mut sent_gaps: Option<Vec<super::lyrik_coverage::Gap>> = None;
+    // How the walk ended before it was asked about its open claims.
+    let mut before_claims: Option<TurnEnd> = None;
     loop {
         let end = session.send(prompt).await;
         let kept = staged();
-        let end = match end {
-            Ok(end) => end,
-            Err(mut failure) => {
-                skipped.extend(failure.skipped.iter().cloned());
-                // A coverage turn held to the rounds left that used them
-                // reached the walk's own limit.
-                if sent_gaps.is_some() && failure.tool_rounds.is_some() {
-                    failure.tool_rounds = Some(rounds);
+        let end = match (end, &before_claims) {
+            (Err(failure), Some(ended)) if failure.tool_rounds.is_some() => TurnEnd {
+                rounds: 0,
+                skipped: failure.skipped,
+                ..ended.clone()
+            },
+            (end, _) => match end {
+                Ok(end) => end,
+                Err(mut failure) => {
+                    skipped.extend(failure.skipped.iter().cloned());
+                    // A coverage turn held to the rounds left that used them
+                    // reached the walk's own limit.
+                    if sent_gaps.is_some() && failure.tool_rounds.is_some() {
+                        failure.tool_rounds = Some(rounds);
+                    }
+                    return WalkTurns {
+                        last: Err(failure),
+                        skipped,
+                        truncations,
+                        continuations,
+                        coverage_continuations,
+                        batches,
+                        findings_staged: kept.len(),
+                    };
                 }
-                return WalkTurns {
-                    last: Err(failure),
-                    skipped,
-                    truncations,
-                    continuations,
-                    coverage_continuations,
-                    batches,
-                    findings_staged: kept.len(),
-                };
-            }
+            },
         };
         used += end.rounds;
         skipped.extend(end.skipped.iter().cloned());
@@ -1645,6 +1667,14 @@ pub async fn drive_walk_turns(
         let unread = gaps();
         let progressed = sent_gaps.as_ref().is_none_or(|sent| *sent != unread);
         if unread.is_empty() || used >= rounds || !progressed {
+            if before_claims.is_none()
+                && let Some(ask) = open_claims()
+            {
+                before_claims = Some(end);
+                session.limit_rounds(CLAIM_ROUNDS);
+                prompt = ask;
+                continue;
+            }
             return WalkTurns {
                 last: Ok(end),
                 skipped,
@@ -1866,6 +1896,7 @@ mod tests {
             },
             Vec::new,
             || None,
+            || None,
         )
         .await
     }
@@ -1936,9 +1967,41 @@ mod tests {
                 c.gaps(&files)
             },
             || None,
+            || None,
         )
         .await;
         (out, session)
+    }
+
+    /// A walk is asked once about the claims it left open, after its other
+    /// turns, and spending that turn's rounds does not undo how it ended.
+    #[tokio::test]
+    async fn a_walk_is_asked_once_about_its_open_claims() {
+        let ends: [std::result::Result<(), ()>; 2] = [Ok(()), Err(())];
+        for claims_turn in ends {
+            let mut session = Reading {
+                turns: vec![(50, None, Ok(())), (3, None, claims_turn)],
+                coverage: Default::default(),
+                prompts: Vec::new(),
+                limits: Vec::new(),
+            };
+            let out = drive_walk_turns(
+                "sink-walk",
+                "r1",
+                "first prompt".to_string(),
+                2,
+                60,
+                &mut session,
+                Vec::new,
+                Vec::new,
+                || None,
+                || Some("open claims".to_string()),
+            )
+            .await;
+            assert!(out.last.is_ok());
+            assert_eq!(session.prompts, ["first prompt", "open claims"]);
+            assert_eq!(session.limits, [CLAIM_ROUNDS]);
+        }
     }
 
     /// Further batches of a walk's work are sent one turn each, every
@@ -1963,6 +2026,7 @@ mod tests {
             Vec::new,
             Vec::new,
             move || batches.pop_front(),
+            || None,
         )
         .await;
         assert!(out.last.is_ok());

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::lyrik_fix::{self, Confirmed, FixInputs, FixOutcome, JudgeInput, TreeRecord};
 use super::lyrik_fix_arms::{self as arms, Layout, Observed};
+use super::lyrik_ledger::{StagedAt, dropped_claims};
 
 /// Every `exec` result the run's fix directories kept, in order, once each.
 fn stored_observed(run_dir: &Path) -> Vec<Observed> {
@@ -276,6 +277,59 @@ fn decide_evidence(
     }
 }
 
+/// The records the run staged, off its index: the findings themselves are
+/// removed once they are put together.
+fn staged_index(run_dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(run_dir.join("staging/index.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Each claim a walk registered and staged nothing for, and who gave the
+/// reason it ended.
+fn report_dropped_claims(run_dir: &Path) {
+    let index = staged_index(run_dir);
+    let mut walks: Vec<std::path::PathBuf> = std::fs::read_dir(run_dir.join("staging"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("claims").is_dir())
+        .collect();
+    walks.sort();
+    for dir in walks {
+        let Some(walk) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let staged: Vec<StagedAt> = index
+            .iter()
+            .filter(|e| e.get("walk").and_then(Value::as_str) == Some(walk))
+            .filter_map(|e| {
+                let mut at = StagedAt::from_id(e.get("id")?.as_str()?);
+                if let (Some(file), Some(line)) = (
+                    e.get("file").and_then(Value::as_str),
+                    e.get("line").and_then(Value::as_u64),
+                ) {
+                    at = Some(StagedAt {
+                        class: at.map(|a| a.class).unwrap_or_default(),
+                        file: file.to_string(),
+                        line,
+                    });
+                }
+                at
+            })
+            .collect();
+        for d in dropped_claims(&dir, walk, Some(&staged), "no reason given") {
+            line(
+                &format!("{walk} {} {}::{}:{}", d.claim, d.class, d.file, d.line),
+                "claim",
+                format!("dropped, reason by the {}", d.by),
+            );
+        }
+    }
+}
+
 /// Decide the stored run at `run_dir` (`<target>/.lyrik/state/runs/<run>`)
 /// again and print the stage lines.
 pub fn run(run_dir: &Path) -> Result<()> {
@@ -386,6 +440,7 @@ pub fn run(run_dir: &Path) -> Result<()> {
         line(id, "confirmation", confirmation);
         line(id, "reproduction_execution", execution);
     }
+    report_dropped_claims(&run_dir);
     // Each fix record, its first round and its revision.
     let records = body
         .get("fixes")

@@ -1008,6 +1008,15 @@ had scanned:
 Each answer is a `lyrik.claim.registered` or `lyrik.claim.refused` row, and
 `findings.json` lists the refusals under `claims_refused`.
 
+Every registered claim ends with a staged finding or a recorded reason. A walk
+that rules a claim out writes `claims/claim-NNN.dropped.json` with a `reason`.
+When a walk has nothing else left to do, the runner sends it one turn, of at
+most 20 tool rounds, that lists the claims with neither. A finding answers a
+claim in the same file within two lines; one further away answers the nearest
+claim of its class in that file. A claim with no finding is a
+`lyrik.claim.dropped` row and an entry in `claims_dropped`, with the walk's
+reason, or the runner's note that it gave none.
+
 A second check stands behind the first. When a run's results are put together,
 a staged finding that repeats a settled record is refused: it is moved to
 `staging/<walk>/ledger-refused/`, a `lyrik.ledger.refused` row names the record
@@ -2899,14 +2908,14 @@ without a marker and exits zero.
 
 ### Carried outside the schema
 
-Seventeen additions sit outside the schema contract. The validator tolerates unknown
+Eighteen additions sit outside the schema contract. The validator tolerates unknown
 keys, so they do not change `schema_version`, and a later minor release may
 change them:
 
 - `walk_summary`, a top-level array with one entry per walk: `walk`,
   `findings_staged`, `truncations`, `kept_at_truncation`, `continuations`,
   `coverage_continuations`, `claims_registered`, `registered_as_distinct`, `refused_at_registration`,
-  `refused_at_aggregation`, `step_records` (the walk's `status`, `accepted`,
+  `claims_dropped`, `refused_at_aggregation`, `step_records` (the walk's `status`, `accepted`,
   `refused`, `checks_not_executed`, and `refused_files`), `completed`,
   `incomplete_at_tool_rounds` for a walk stopped at the tool round limit, and
   `stopped_at_cost_ceiling` with `ceiling_reached` for a walk stopped at any
@@ -2949,6 +2958,9 @@ change them:
 - `claims_refused`, a top-level array present when a claim was refused at
   registration: `walk`, `file`, `key`, `decision`, `record` and
   `established_by_run`.
+- `claims_dropped`, a top-level array present when a registered claim ended
+  with no staged finding: `walk`, `claim`, `class`, `file`, `line`, `reason` and
+  `by` (`walk`, or `runner` when the walk gave no reason).
 - `ledger_refused`, a top-level array present when a staged finding was refused
   at aggregation: `walk`, `file`, `key`, `record` and `established_by_run`. See
   [The ledger](#the-ledger).

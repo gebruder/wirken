@@ -10,6 +10,13 @@ tagged.
 
 ## [Unreleased]
 
+### Changed
+
+- Lyrik: every claim a walk registers ends with a staged finding or a recorded
+  reason. A walk is asked once about the claims it left open, and
+  `findings.json` lists the ones it dropped under `claims_dropped`
+  ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
+
 ## [3.6.11] - 2026-12-29
 
 ### Operator notes
