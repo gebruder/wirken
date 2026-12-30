@@ -16,6 +16,8 @@ tagged.
   reason. A walk is asked once about the claims it left open, and
   `findings.json` lists the ones it dropped under `claims_dropped`
   ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
+- Lyrik: a finding the lifetime review stages on a site's line decides the
+  site's state in place of a clearance, and the review is asked about the two.
 
 ## [3.6.11] - 2026-12-29
 

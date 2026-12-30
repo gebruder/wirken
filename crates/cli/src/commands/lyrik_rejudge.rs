@@ -330,6 +330,47 @@ fn report_dropped_claims(run_dir: &Path) {
     }
 }
 
+/// The state of each lifetime site the review staged a finding on: the
+/// state the run recorded, a clearance replaced by the finding.
+fn report_found_sites(run_dir: &Path, body: &Value) {
+    let staged: std::collections::HashSet<(String, u64)> = staged_index(run_dir)
+        .iter()
+        .filter(|e| {
+            e.get("walk").and_then(Value::as_str) == Some(super::lyrik_lifetime::LIFETIME_WALK)
+                && e.get("kind").and_then(Value::as_str) == Some("finding")
+        })
+        .filter_map(|e| {
+            Some((
+                e.get("file")?.as_str()?.to_string(),
+                e.get("line")?.as_u64()?,
+            ))
+        })
+        .collect();
+    let checks = body
+        .pointer("/lifetime_review/verdicts/checks")
+        .and_then(Value::as_array);
+    for c in checks.into_iter().flatten() {
+        let (Some(file), Some(at), Some(state)) = (
+            c.get("file").and_then(Value::as_str),
+            c.get("line").and_then(Value::as_u64),
+            c.get("state").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if staged.contains(&(file.to_string(), at)) {
+            line(
+                &super::lyrik_cexec::site_id(file, at as usize),
+                "lifetime_site",
+                if state == "cleared" {
+                    "finding, clearance replaced"
+                } else {
+                    state
+                },
+            );
+        }
+    }
+}
+
 /// Decide the stored run at `run_dir` (`<target>/.lyrik/state/runs/<run>`)
 /// again and print the stage lines.
 pub fn run(run_dir: &Path) -> Result<()> {
@@ -441,6 +482,7 @@ pub fn run(run_dir: &Path) -> Result<()> {
         line(id, "reproduction_execution", execution);
     }
     report_dropped_claims(&run_dir);
+    report_found_sites(&run_dir, &body);
     // Each fix record, its first round and its revision.
     let records = body
         .get("fixes")

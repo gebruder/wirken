@@ -3625,8 +3625,24 @@ pub fn settle_with(
             detail,
         });
     }
+    let staged = staged_locations(staging);
+    for c in &mut settled.checks {
+        if c.state == SiteState::Cleared && staged.contains(&(c.file.clone(), c.line)) {
+            settled.cleared -= 1;
+            settled.findings += 1;
+            c.state = SiteState::Finding;
+            c.basis = None;
+            c.detail.push(CLEARED_WITH_A_FINDING.to_string());
+        }
+    }
     settled
 }
+
+/// What a site's record says when the review cleared it and also staged a
+/// finding on its line: the finding is what the run reports, so it decides
+/// the state.
+pub const CLEARED_WITH_A_FINDING: &str = "the review's verdict cleared the site and the review staged a finding on its line; the \
+     finding stands";
 
 /// The most sites in one turn of sites sent again because the walk left
 /// them unanswered. A group with more is split.
@@ -3641,8 +3657,8 @@ pub const SINGLE_SITES: usize = 40;
 
 /// The turns the lifetime walk is sent after its first: the further
 /// batches; then, once, a turn showing each check that did not pass
-/// (and each site found not to hold with no finding staged), for the
-/// walk to answer again; then the sites still unanswered, at most
+/// (and each site found not to hold with no finding staged, or cleared
+/// with a finding staged on its line), for the walk to answer again; then the sites still unanswered, at most
 /// [`RESEND_SITES`] a turn, again in each round (up to
 /// [`RESEND_ROUNDS`]) while the round before answered at least one. A site
 /// still without a verdict after that is unreviewed. What the walk
@@ -3846,6 +3862,17 @@ impl FollowUps {
                             ],
                         ));
                     }
+                }
+                Eval::Cleared(_) if staged.contains(&(site.file.clone(), site.line)) => {
+                    again.push((
+                        site,
+                        vec![
+                            "your verdict says it holds, but a finding of yours is staged on \
+                             this line, and a site is one or the other: write the verdict that \
+                             it does not hold. While the finding is staged, it decides the site"
+                                .to_string(),
+                        ],
+                    ));
                 }
                 _ => {}
             }
@@ -5366,6 +5393,64 @@ static void req_free(struct req *x) { release(x); }
         let again = f.next_turn().unwrap();
         assert!(again.contains("`h.c:4`"), "{again}");
         assert!(again.contains("no finding is staged"), "{again}");
+    }
+
+    /// A site the review clears and also stages a finding on is a finding,
+    /// whichever it wrote first, and the review is asked about it.
+    #[test]
+    fn a_finding_on_a_cleared_site_replaces_the_clearance() {
+        let (tmp, site) = guarded();
+        let staging = tmp.path().join("staging");
+        for d in [VERDICTS_DIR, "findings"] {
+            std::fs::create_dir_all(staging.join(d)).unwrap();
+        }
+        std::fs::write(
+            staging.join(VERDICTS_DIR).join("site-001.json"),
+            serde_json::json!({
+                "file": "m.c", "line": site.line, "holds": true, "guarantee": "guard",
+                "why": "the flag blocks re-entrant calls",
+                "guard": guard_json(&guard_via("api_remove")),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let one = std::slice::from_ref(&site);
+        let stage = |line: usize| {
+            std::fs::write(
+                staging.join("findings/finding-001.json"),
+                serde_json::json!({
+                    "stable_id": format!("use_after_free::m.c:{line}"),
+                    "location": {"file": "m.c", "line_start": line},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        // Another line of the function leaves the clearance.
+        stage(site.line + 1);
+        let s = settle(tmp.path(), &staging, one, &[]);
+        assert_eq!((s.checks[0].state, s.cleared), (SiteState::Cleared, 1));
+
+        stage(site.line);
+        let s = settle(tmp.path(), &staging, one, &[]);
+        assert_eq!(
+            (s.checks[0].state, s.checks[0].basis),
+            (SiteState::Finding, None)
+        );
+        assert_eq!((s.cleared, s.findings), (0, 1));
+        assert_eq!(s.checks[0].detail, [CLEARED_WITH_A_FINDING]);
+
+        let group = Group {
+            file: "m.c".into(),
+            function: site.function.clone(),
+            sites: vec![site.clone()],
+            first_line: site.line,
+            code: vec![String::new()],
+        };
+        let mut f = FollowUps::new(tmp.path(), &staging, vec![vec![group]], HashMap::new());
+        let again = f.next_turn().unwrap();
+        assert!(again.contains(&format!("`m.c:{}`", site.line)), "{again}");
+        assert!(again.contains("your verdict says it holds"), "{again}");
     }
 
     /// A header the target owns, taken from the system include path, is
