@@ -3954,13 +3954,19 @@ pub const RESEND_ROUNDS: usize = 4;
 /// The most sites sent alone, one a turn, after the rounds.
 pub const SINGLE_SITES: usize = 40;
 
+/// How many turns of unanswered sites in a row may decide none before no
+/// more are sent. An undecided verdict decides nothing.
+pub const IDLE_TURNS: usize = 3;
+
 /// The turns the lifetime walk is sent after its first: the further
 /// batches; then, once, a turn showing each check that did not pass
 /// (and each site found not to hold with no finding staged, or cleared
 /// with a finding of its own kind staged on its line), for the walk to
 /// answer again; then the sites still unanswered, at most
 /// [`RESEND_SITES`] a turn, again in each round (up to
-/// [`RESEND_ROUNDS`]) while the round before answered at least one. A site
+/// [`RESEND_ROUNDS`]) while the round before answered at least one, and
+/// last each alone. After [`IDLE_TURNS`] of these in a row that decide no
+/// site, no more are sent. A site
 /// still without a verdict after that is unreviewed. What the walk
 /// answers to these decides each site's state.
 pub struct FollowUps {
@@ -3969,7 +3975,13 @@ pub struct FollowUps {
     batches: Vec<Vec<Group>>,
     sent: usize,
     checked: bool,
-    queue: std::collections::VecDeque<String>,
+    /// The turns to send, each with whether it carries unanswered sites.
+    queue: std::collections::VecDeque<(bool, String)>,
+    /// For the last turn of unanswered sites sent: how many sites had been
+    /// decided before it.
+    decided_before: Option<usize>,
+    /// How many such turns in a row decided none.
+    idle: usize,
     generated: HashMap<String, GenFn>,
     /// Rounds of unanswered sites sent so far, and how many were open
     /// when the last one was sent.
@@ -3993,6 +4005,8 @@ impl FollowUps {
             batches,
             checked: false,
             queue: Default::default(),
+            decided_before: None,
+            idle: 0,
             resends: 0,
             last_open: None,
             singles_sent: false,
@@ -4006,6 +4020,16 @@ impl FollowUps {
             self.sent += 1;
             return Some(p);
         }
+        if let Some(before) = self.decided_before.take() {
+            self.idle = if self.decided() > before {
+                0
+            } else {
+                self.idle + 1
+            };
+        }
+        if self.idle >= IDLE_TURNS {
+            return None;
+        }
         if !self.checked {
             self.checked = true;
             self.plan();
@@ -4017,7 +4041,26 @@ impl FollowUps {
             self.singles_sent = true;
             self.single_sites();
         }
-        self.queue.pop_front()
+        let (open, prompt) = self.queue.pop_front()?;
+        if open {
+            self.decided_before = Some(self.decided());
+        }
+        Some(prompt)
+    }
+
+    /// How many sites have a verdict that decides them.
+    fn decided(&self) -> usize {
+        let sites: Vec<Site> = self
+            .batches
+            .iter()
+            .flatten()
+            .flat_map(|g| g.sites.iter().cloned())
+            .collect();
+        read_verdicts(&self.staging, &sites)
+            .by_site
+            .values()
+            .filter(|(v, _)| v.guarantee.trim() != "undecided")
+            .count()
     }
 
     /// Each site still without a verdict after the rounds, alone: one turn
@@ -4039,7 +4082,7 @@ impl FollowUps {
             .collect();
         let total = singles.len();
         for (k, g) in singles.iter().enumerate() {
-            self.queue.push_back(format!(
+            self.queue.push_back((true, format!(
                 "Lifetime review, one site, {} of {}: this site still has no verdict. Answer it \
                  alone, from the function below: write its verdict under `sites/`, numbered on \
                  from the last verdict file you wrote. It holds, with evidence that checks; or \
@@ -4050,7 +4093,7 @@ impl FollowUps {
                 k + 1,
                 total,
                 sites_section(std::slice::from_ref(g), 0)
-            ));
+            )));
         }
     }
 
@@ -4114,7 +4157,7 @@ impl FollowUps {
         }
         let total = turns.len();
         for (k, chunk) in turns.iter().enumerate() {
-            self.queue.push_back(format!(
+            self.queue.push_back((true, format!(
                 "Lifetime review, sites you have not answered, {} of {}: the sites below have no \
                  verdict yet. Review them as the walk's instructions say: one verdict per site \
                  under `sites/`, numbered on from the last verdict file you wrote, with evidence \
@@ -4123,7 +4166,7 @@ impl FollowUps {
                 k + 1,
                 total,
                 sites_section(chunk, 0)
-            ));
+            )));
         }
     }
 
@@ -4179,7 +4222,8 @@ impl FollowUps {
         }
         let undriven = undriven_findings(&self.staging);
         if !again.is_empty() || !undriven.is_empty() {
-            self.queue.push_back(recheck_prompt(&again, &undriven));
+            self.queue
+                .push_back((false, recheck_prompt(&again, &undriven)));
         }
         // The sites left without a verdict are sent again by
         // [`FollowUps::resend_round`].
@@ -5687,15 +5731,9 @@ static void req_free(struct req *x) { release(x); }
         while let Some(t) = f.next_turn() {
             turns.push(t);
         }
-        // One round of three turns (8, 8, 4); nothing answered, so no
-        // second; then each of the 20 alone.
-        assert_eq!(turns.len(), 23, "{turns:#?}");
-        for t in &turns[..3] {
-            assert!(t.matches("- line ").count() <= RESEND_SITES);
-        }
-        for t in &turns[3..] {
-            assert_eq!(t.matches("- line ").count(), 1);
-        }
+        // One round of three turns; nothing answered, so no more.
+        let asked: Vec<usize> = turns.iter().map(|t| t.matches("- line ").count()).collect();
+        assert_eq!(asked, [RESEND_SITES, RESEND_SITES, 4], "{turns:#?}");
         assert!(turns[0].contains("1 of 3"));
     }
 
@@ -5827,6 +5865,59 @@ static void req_free(struct req *x) { release(x); }
         let again = f.next_turn().unwrap();
         assert!(again.contains(&format!("`m.c:{}`", site.line)), "{again}");
         assert!(again.contains("your verdict says it holds"), "{again}");
+    }
+
+    /// Turns of unanswered sites end after three in a row that decide none,
+    /// an undecided answer counted as none; one that decides a site starts
+    /// the count again.
+    #[test]
+    fn follow_ups_end_after_three_turns_that_decide_no_site() {
+        let (tmp, site) = guarded();
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let sites: Vec<Site> = (0..40)
+            .map(|k| Site {
+                line: site.line + k,
+                paths: Vec::new(),
+                ..site.clone()
+            })
+            .collect();
+        let group = Group {
+            file: "m.c".into(),
+            function: site.function.clone(),
+            first_line: site.line,
+            code: vec![String::new()],
+            sites,
+        };
+        let answer = |k: usize, guarantee: &str| {
+            std::fs::write(
+                staging.join(VERDICTS_DIR).join(format!("site-{k:03}.json")),
+                serde_json::json!({"file": "m.c", "line": site.line + k, "holds": false,
+                                   "guarantee": guarantee, "why": "w"})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let turns = |answers: &[&str]| {
+            let mut f = FollowUps::new(
+                tmp.path(),
+                &staging,
+                vec![vec![group.clone()]],
+                HashMap::new(),
+            );
+            let mut n = 0;
+            while f.next_turn().is_some() {
+                if let Some(g) = answers.get(n).filter(|g| !g.is_empty()) {
+                    answer(n, g);
+                }
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(turns(&[]), IDLE_TURNS);
+        assert_eq!(turns(&["undecided"]), IDLE_TURNS);
+        std::fs::remove_file(staging.join(VERDICTS_DIR).join("site-000.json")).unwrap();
+        assert_eq!(turns(&["", "", "none"]), 3 + IDLE_TURNS);
     }
 
     /// A header the target owns, taken from the system include path, is

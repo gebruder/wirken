@@ -21,6 +21,8 @@ tagged.
   about the two.
 - Lyrik: the lifetime review lists a whole-struct assignment into a field as a
   shared copy when the struct has a pointer member.
+- Lyrik: the lifetime review stops sending unanswered sites again after three
+  turns in a row that decide none.
 
 ## [3.6.11] - 2026-12-29
 

@@ -335,10 +335,9 @@ fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
     };
     let mut replies = vec![call("probe_ping", serde_json::json!({"marker": "ok"}))];
     // Sink-walk's turn; the review's first, its second batch, and its
-    // 26 unanswered sites sent again eight a turn (8, 8, 8, 2). The round
-    // answers none, so no second round follows; each site then goes out
-    // alone.
-    for _ in 0..33 {
+    // 26 unanswered sites sent again eight a turn. Three such turns decide
+    // no site, so no more follow.
+    for _ in 0..6 {
         replies.extend(turn());
     }
     let ran = run_with("batches", &source, serde_json::json!(["src/ev.c"]), replies);
@@ -346,7 +345,7 @@ fn sites_past_one_batch_are_sent_in_a_later_turn_and_none_is_dropped() {
     assert_eq!(review["sites_found"], 26, "{review}");
     assert_eq!(
         review["batches"],
-        serde_json::json!({"groups_per_batch": 24, "total": 2, "sent": 2, "follow_up_turns": 30}),
+        serde_json::json!({"groups_per_batch": 24, "total": 2, "sent": 2, "follow_up_turns": 3}),
         "{review}"
     );
     assert_eq!(review["sites_given"].as_array().unwrap().len(), 26);
