@@ -398,9 +398,11 @@ call: a link through it that does not hold fails the check.
 
 Every site the walk was sent ends in one of three states. It is **cleared** when
 its evidence or guard checks. It is a **finding** when the walk's own verdict
-says it does not hold; the walk stages that finding. A finding the review staged
-on a site's line also makes the site a finding, in place of a clearance, and the
-site's `detail` says so. It is **unreviewed** when no
+says it does not hold; the walk stages that finding. A finding of the
+site's own kind that the review staged on its line also makes the site a
+finding, in place of a clearance, and the site's `detail` says so: a lifetime
+class (a use after free, a double free, a dangling reference, a leak) at a
+lifetime site, any other class at a value site, `memory_safety` at either. It is **unreviewed** when no
 check settles it, with the reason: `no_verdict`, `not_sent` (its batch was never
 sent), `cannot_follow_call` (a cited link that does not hold goes through a call
 through a pointer, or through a name one of the target's macros builds by token
@@ -413,8 +415,8 @@ Before a site is settled, the walk is asked again. After its batches, the runner
 checks every verdict and sends one more turn that shows each check that did not
 pass (a quote not on its line, evidence outside the site's function, a listed
 path no guard stops, an unreadable verdict), each site found not to hold with
-no finding staged in its function, each site cleared with a finding staged on
-its line, and each memory-safety finding it staged
+no finding staged in its function, each site cleared with a finding of its
+own kind staged on its line, and each memory-safety finding it staged
 with no driver. Like every walk's, each finding of the review has a driver for
 the [executed reproduction](#executed-reproductions-for-c-memory-safety-findings). The walk's second answer decides between
 cleared and finding; one that still does not check leaves the site unreviewed. A

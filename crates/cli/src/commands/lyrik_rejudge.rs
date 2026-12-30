@@ -331,9 +331,10 @@ fn report_dropped_claims(run_dir: &Path) {
 }
 
 /// The state of each lifetime site the review staged a finding on: the
-/// state the run recorded, a clearance replaced by the finding.
+/// state the run recorded, a clearance replaced by a finding of the site's
+/// own kind.
 fn report_found_sites(run_dir: &Path, body: &Value) {
-    let staged: std::collections::HashSet<(String, u64)> = staged_index(run_dir)
+    let staged: Vec<(String, u64, String)> = staged_index(run_dir)
         .iter()
         .filter(|e| {
             e.get("walk").and_then(Value::as_str) == Some(super::lyrik_lifetime::LIFETIME_WALK)
@@ -343,6 +344,7 @@ fn report_found_sites(run_dir: &Path, body: &Value) {
             Some((
                 e.get("file")?.as_str()?.to_string(),
                 e.get("line")?.as_u64()?,
+                e.get("id")?.as_str()?.split("::").next()?.to_string(),
             ))
         })
         .collect();
@@ -357,11 +359,19 @@ fn report_found_sites(run_dir: &Path, body: &Value) {
         ) else {
             continue;
         };
-        if staged.contains(&(file.to_string(), at)) {
+        let here: Vec<&str> = staged
+            .iter()
+            .filter(|(f, l, _)| f == file && *l == at)
+            .map(|(_, _, class)| class.as_str())
+            .collect();
+        let kind = c.get("kind").cloned().unwrap_or_default();
+        let own = serde_json::from_value::<super::lyrik_lifetime::SiteKind>(kind)
+            .is_ok_and(|k| here.iter().any(|class| k.answered_by(class)));
+        if !here.is_empty() {
             line(
                 &super::lyrik_cexec::site_id(file, at as usize),
                 "lifetime_site",
-                if state == "cleared" {
+                if state == "cleared" && own {
                     "finding, clearance replaced"
                 } else {
                     state

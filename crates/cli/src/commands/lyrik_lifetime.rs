@@ -43,7 +43,9 @@ pub const MAX_BATCHES: usize = 8;
 const EXCERPT_LINES: usize = 80;
 
 /// What is at stake at a site, in the order a group is prioritised.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteKind {
     /// A call through a function pointer.
@@ -72,6 +74,41 @@ pub enum SiteKind {
 }
 
 impl SiteKind {
+    /// Whether the site is about an object's lifetime, not a value's
+    /// meaning.
+    fn lifetime(self) -> bool {
+        match self {
+            SiteKind::HeldAcrossCall
+            | SiteKind::LongLivedInsert
+            | SiteKind::SharedCopy
+            | SiteKind::StoredReference
+            | SiteKind::Release => true,
+            SiteKind::NegativeTruthTest
+            | SiteKind::Narrowing
+            | SiteKind::CStringOnLength
+            | SiteKind::CodeMapping => false,
+        }
+    }
+
+    /// Whether a finding of `class` answers the site's own question: a
+    /// lifetime class at a lifetime site, any other at a value site.
+    /// `memory_safety` names neither and answers both.
+    pub fn answered_by(self, class: &str) -> bool {
+        class == "memory_safety"
+            || self.lifetime()
+                == [
+                    "free",
+                    "dangling",
+                    "expired",
+                    "lifetime",
+                    "leak",
+                    "reentran",
+                    "ownership",
+                ]
+                .iter()
+                .any(|w| class.contains(w))
+    }
+
     fn words(self) -> &'static str {
         match self {
             SiteKind::HeldAcrossCall => "call through a function pointer",
@@ -3887,9 +3924,9 @@ pub fn settle_with(
             detail,
         });
     }
-    let staged = staged_locations(staging);
+    let staged = staged_findings(staging);
     for c in &mut settled.checks {
-        if c.state == SiteState::Cleared && staged.contains(&(c.file.clone(), c.line)) {
+        if c.state == SiteState::Cleared && found_at(&staged, &c.file, c.line, c.kind) {
             settled.cleared -= 1;
             settled.findings += 1;
             c.state = SiteState::Finding;
@@ -3901,8 +3938,8 @@ pub fn settle_with(
 }
 
 /// What a site's record says when the review cleared it and also staged a
-/// finding on its line: the finding is what the run reports, so it decides
-/// the state.
+/// finding of the site's own kind on its line: the finding is what the run
+/// reports, so it decides the state.
 pub const CLEARED_WITH_A_FINDING: &str = "the review's verdict cleared the site and the review staged a finding on its line; the \
      finding stands";
 
@@ -3920,7 +3957,8 @@ pub const SINGLE_SITES: usize = 40;
 /// The turns the lifetime walk is sent after its first: the further
 /// batches; then, once, a turn showing each check that did not pass
 /// (and each site found not to hold with no finding staged, or cleared
-/// with a finding staged on its line), for the walk to answer again; then the sites still unanswered, at most
+/// with a finding of its own kind staged on its line), for the walk to
+/// answer again; then the sites still unanswered, at most
 /// [`RESEND_SITES`] a turn, again in each round (up to
 /// [`RESEND_ROUNDS`]) while the round before answered at least one. A site
 /// still without a verdict after that is unreviewed. What the walk
@@ -4099,7 +4137,7 @@ impl FollowUps {
             .collect();
         let read = read_verdicts(&self.staging, &sites);
         let evals = evaluate_all(&self.target, &sites, &read, &self.generated);
-        let staged = staged_locations(&self.staging);
+        let found = staged_findings(&self.staging);
         let mut sources = Sources::new(&self.target);
         let mut again = Vec::new();
         for (site, eval) in sites.iter().zip(&evals) {
@@ -4107,7 +4145,7 @@ impl FollowUps {
                 Eval::Failed(_, why) => again.push((site, why.clone())),
                 Eval::Finding => {
                     let func = sources.function_of(&site_cite(site));
-                    let has = staged.iter().any(|(f, l)| {
+                    let has = found.iter().any(|((f, l), _)| {
                         *f == site.file
                             && (*l == site.line
                                 || func
@@ -4125,7 +4163,7 @@ impl FollowUps {
                         ));
                     }
                 }
-                Eval::Cleared(_) if staged.contains(&(site.file.clone(), site.line)) => {
+                Eval::Cleared(_) if found_at(&found, &site.file, site.line, site.kind) => {
                     again.push((
                         site,
                         vec![
@@ -4175,8 +4213,16 @@ fn undriven_findings(staging: &Path) -> Vec<String> {
     out
 }
 
-/// The locations of the findings staged in a walk's staging directory.
-fn staged_locations(staging: &Path) -> Vec<Line> {
+/// Whether a finding of a site's own kind is staged on its line.
+fn found_at(staged: &[(Line, String)], file: &str, line: usize, kind: SiteKind) -> bool {
+    staged
+        .iter()
+        .any(|((f, l), class)| f == file && *l == line && kind.answered_by(class))
+}
+
+/// The location and class of each finding staged in a walk's staging
+/// directory.
+fn staged_findings(staging: &Path) -> Vec<(Line, String)> {
     std::fs::read_dir(staging.join("findings"))
         .map(|d| {
             d.flatten()
@@ -4187,6 +4233,11 @@ fn staged_locations(staging: &Path) -> Vec<Line> {
                         v.pointer("/location/file")?.as_str()?.to_string(),
                         usize::try_from(v.pointer("/location/line_start")?.as_u64()?).ok()?,
                     ))
+                    .map(|at| {
+                        let id = v.get("stable_id").and_then(serde_json::Value::as_str);
+                        let class = id.and_then(|i| i.split("::").next()).unwrap_or_default();
+                        (at, class.to_string())
+                    })
                 })
                 .collect()
         })
@@ -5713,8 +5764,9 @@ static void req_free(struct req *x) { release(x); }
         assert!(again.contains("no finding is staged"), "{again}");
     }
 
-    /// A site the review clears and also stages a finding on is a finding,
-    /// whichever it wrote first, and the review is asked about it.
+    /// A site the review clears and also stages a finding of its own kind
+    /// on is a finding, whichever it wrote first, and the review is asked
+    /// about it. A finding of another kind leaves the clearance.
     #[test]
     fn a_finding_on_a_cleared_site_replaces_the_clearance() {
         let (tmp, site) = guarded();
@@ -5733,23 +5785,29 @@ static void req_free(struct req *x) { release(x); }
         )
         .unwrap();
         let one = std::slice::from_ref(&site);
-        let stage = |line: usize| {
+        let stage = |class: &str, line: usize| {
             std::fs::write(
                 staging.join("findings/finding-001.json"),
                 serde_json::json!({
-                    "stable_id": format!("use_after_free::m.c:{line}"),
+                    "stable_id": format!("{class}::m.c:{line}"),
                     "location": {"file": "m.c", "line_start": line},
                 })
                 .to_string(),
             )
             .unwrap();
         };
-        // Another line of the function leaves the clearance.
-        stage(site.line + 1);
-        let s = settle(tmp.path(), &staging, one, &[]);
-        assert_eq!((s.checks[0].state, s.cleared), (SiteState::Cleared, 1));
+        for (class, line) in [
+            ("use_after_free", site.line + 1),
+            ("logic_error", site.line),
+        ] {
+            stage(class, line);
+            let s = settle(tmp.path(), &staging, one, &[]);
+            assert_eq!((s.checks[0].state, s.cleared), (SiteState::Cleared, 1));
+        }
+        assert!(SiteKind::Narrowing.answered_by("integer_truncation"));
+        assert!(!SiteKind::Narrowing.answered_by("double_free"));
 
-        stage(site.line);
+        stage("use_after_free", site.line);
         let s = settle(tmp.path(), &staging, one, &[]);
         assert_eq!(
             (s.checks[0].state, s.checks[0].basis),

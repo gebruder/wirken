@@ -16,8 +16,9 @@ tagged.
   reason. A walk is asked once about the claims it left open, and
   `findings.json` lists the ones it dropped under `claims_dropped`
   ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
-- Lyrik: a finding the lifetime review stages on a site's line decides the
-  site's state in place of a clearance, and the review is asked about the two.
+- Lyrik: a finding of a site's own kind that the lifetime review stages on its
+  line decides the site's state in place of a clearance, and the review is asked
+  about the two.
 - Lyrik: the lifetime review lists a whole-struct assignment into a field as a
   shared copy when the struct has a pointer member.
 
