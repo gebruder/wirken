@@ -51,7 +51,8 @@ pub enum SiteKind {
     /// An insert into a structure that outlives the call.
     LongLivedInsert,
     /// A copy of another object's container stored into a holder, which
-    /// may share that container's elements.
+    /// may share that container's elements, or of a whole struct, which
+    /// shares what its pointer members point to.
     SharedCopy,
     /// A pointer, or a shallow copy of a container of pointers, stored
     /// into a holder from storage the holder does not own.
@@ -75,7 +76,9 @@ impl SiteKind {
         match self {
             SiteKind::HeldAcrossCall => "call through a function pointer",
             SiteKind::LongLivedInsert => "insert into a longer-lived structure",
-            SiteKind::SharedCopy => "copy of another object's container stored into a holder",
+            SiteKind::SharedCopy => {
+                "copy of another object's container or struct stored into a holder"
+            }
             SiteKind::StoredReference => {
                 "pointer stored into a holder from storage it does not own"
             }
@@ -106,9 +109,12 @@ pub struct Site {
     /// For a store: the objects the stored value comes from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
-    /// For a copy of a container: the container copied.
+    /// For a copy of a container or of a struct: what is copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares: Option<String>,
+    /// For a struct assigned whole: its type, which holds pointers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub struct_type: Option<String>,
     /// For a call through a function pointer: the call paths the runner
     /// found from the target's entry points, which the called code can
     /// call, to a release in the site's file.
@@ -544,6 +550,71 @@ pub struct Decls {
     others: HashSet<String>,
     /// For a pointer: the types it is declared to point to.
     types: HashMap<String, HashSet<String>>,
+    /// The declared types of each name, each with whether the name is a
+    /// pointer to it. A type is written `struct <tag>` or as its typedef.
+    typed: HashMap<String, HashSet<(bool, String)>>,
+    structs: Structs,
+    /// The same over every header of the target.
+    wide: Option<std::sync::Arc<Wide>>,
+}
+
+/// The struct definitions of some code.
+#[derive(Debug, Clone, Default)]
+struct Structs {
+    /// Per type: whether its definition has a member that points to data
+    /// (every definition of it, where a build option picks one), and the types of its members that are structs or scalars.
+    defs: HashMap<String, (bool, HashSet<String>)>,
+    /// A typedef of a tagged struct, and that struct.
+    aliases: HashMap<String, String>,
+}
+
+impl Structs {
+    fn define(&mut self, t: &str, points: bool, inner: impl IntoIterator<Item = String>) {
+        let e = self
+            .defs
+            .entry(t.to_string())
+            .or_insert_with(|| (points, HashSet::new()));
+        e.0 &= points;
+        e.1.extend(inner);
+    }
+
+    fn extend(&mut self, other: &Structs) {
+        for (k, (points, inner)) in &other.defs {
+            self.define(k, *points, inner.iter().cloned());
+        }
+        for (k, v) in &other.aliases {
+            self.aliases.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// The struct a type names, through a typedef of one.
+fn real_type<'a>(scopes: &[&'a Structs], t: &'a str) -> &'a str {
+    scopes
+        .iter()
+        .find_map(|s| s.aliases.get(t))
+        .map_or(t, String::as_str)
+}
+
+/// Whether a struct of type `t` has a member that points to data, its own
+/// or one of a struct it holds.
+fn holds_pointers(scopes: &[&Structs], t: &str, seen: &mut HashSet<String>) -> bool {
+    let t = real_type(scopes, t);
+    seen.insert(t.to_string())
+        && scopes
+            .iter()
+            .find_map(|s| s.defs.get(t))
+            .is_some_and(|(points, inner)| {
+                *points || inner.iter().any(|i| holds_pointers(scopes, i, seen))
+            })
+}
+
+/// What every header of a target declares, for a struct copy whose types
+/// the file's own includes do not show.
+#[derive(Debug, Default)]
+struct Wide {
+    typed: HashMap<String, HashSet<(bool, String)>>,
+    structs: Structs,
 }
 
 impl Decls {
@@ -557,6 +628,49 @@ impl Decls {
                 .or_default()
                 .extend(v.iter().cloned());
         }
+        for (k, v) in &other.typed {
+            self.typed
+                .entry(k.clone())
+                .or_default()
+                .extend(v.iter().cloned());
+        }
+        self.structs.extend(&other.structs);
+        if self.wide.is_none() {
+            self.wide = other.wide.clone();
+        }
+    }
+
+    /// The struct type copied whole when the object `rhs` names is assigned
+    /// to a field `leaf` that is not a pointer: a type both are declared
+    /// with, that holds pointers. `own` is what the function declares: a
+    /// name of its own has the type it gives, and only then are the headers
+    /// the file does not include read for the field's.
+    fn struct_copy(&self, own: &Decls, leaf: &str, rhs: &str) -> Option<String> {
+        let p = path_of(strip_casts(rhs))?;
+        let local = own.typed.get(&p.leaf).filter(|_| p.members == 0);
+        let from = match local {
+            Some(t) => t,
+            None => self.typed.get(&p.leaf)?,
+        };
+        let wide = self.wide.as_deref().filter(|_| local.is_some());
+        let scopes: Vec<&Structs> = std::iter::once(&self.structs)
+            .chain(wide.map(|w| &w.structs))
+            .collect();
+        let from: HashSet<&str> = from
+            .iter()
+            .filter(|(pointer, _)| *pointer == p.deref)
+            .map(|(_, t)| real_type(&scopes, t))
+            .collect();
+        self.typed
+            .get(leaf)
+            .into_iter()
+            .chain(wide.and_then(|w| w.typed.get(leaf)))
+            .flatten()
+            .filter(|(pointer, _)| !pointer)
+            .map(|(_, t)| real_type(&scopes, t))
+            .filter(|t| from.contains(t) && holds_pointers(&scopes, t, &mut HashSet::new()))
+            .min()
+            .map(str::to_string)
     }
 
     /// Whether `a` and `b` are declared to point to a common type that
@@ -737,6 +851,8 @@ fn declare(text: &str, d: &mut Decls) {
             _ => None,
         })
     };
+    let first_toks = decl_tokens(first);
+    let tagged = first_toks.contains(&Tok::Ident("struct".to_string()));
     let one = |toks: &[Tok], base: Option<&String>, d: &mut Decls| {
         let Some(at) = toks.iter().rposition(|t| matches!(t, Tok::Ident(_))) else {
             return;
@@ -746,6 +862,14 @@ fn declare(text: &str, d: &mut Decls) {
         };
         let star = toks[..at].contains(&Tok::Star);
         let array = toks[at + 1..].contains(&Tok::Index);
+        if let (Some(b), false) = (base, array) {
+            let t = if tagged {
+                format!("struct {b}")
+            } else {
+                b.clone()
+            };
+            d.typed.entry(name.clone()).or_default().insert((star, t));
+        }
         if array {
             d.arrays.insert(name.clone());
         }
@@ -758,7 +882,6 @@ fn declare(text: &str, d: &mut Decls) {
             d.others.insert(name.clone());
         }
     };
-    let first_toks = decl_tokens(first);
     let base = base_of(&first_toks);
     one(&first_toks, base.as_ref(), d);
     for p in parts.iter().skip(1) {
@@ -812,9 +935,98 @@ fn pieces(text: &str, first_line: usize) -> Vec<(String, Vec<usize>)> {
     out
 }
 
+/// The struct definitions in `code`, masked and with no preprocessor line,
+/// under their tag, or the name a `typedef` gives one with no tag.
+fn struct_definitions(code: &str) -> Structs {
+    let mut out = Structs::default();
+    let b = code.as_bytes();
+    let word = |i: usize| {
+        b.get(i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    for (at, _) in code.match_indices("struct") {
+        if (at > 0 && word(at - 1)) || word(at + 6) {
+            continue;
+        }
+        let rest = code.get(at + 6..).unwrap_or_default();
+        let Some(open) = rest.find(['{', ';', '(', ')', '=', ',', '*']) else {
+            continue;
+        };
+        let typedef = code
+            .get(..at)
+            .unwrap_or_default()
+            .trim_end()
+            .ends_with("typedef");
+        let head: Vec<String> = decl_tokens(rest.get(..open).unwrap_or_default())
+            .into_iter()
+            .filter_map(|t| match t {
+                Tok::Ident(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        if rest.as_bytes()[open] != b'{' {
+            // `typedef struct tag name;`
+            if let (true, b';', [tag, name]) = (typedef, rest.as_bytes()[open], head.as_slice()) {
+                out.aliases.insert(name.clone(), format!("struct {tag}"));
+            }
+            continue;
+        }
+        let mut depth = 0i32;
+        let Some(close) = rest.bytes().enumerate().skip(open).find_map(|(i, c)| {
+            depth += match c {
+                b'{' => 1,
+                b'}' => -1,
+                _ => 0,
+            };
+            (depth == 0).then_some(i)
+        }) else {
+            continue;
+        };
+        let mut members = Decls::default();
+        let mut points = false;
+        for (piece, _) in pieces(rest.get(open + 1..close).unwrap_or_default(), 1) {
+            // A function pointer names code, not data that can be freed.
+            if !piece.contains('(') {
+                points |= piece.contains('*');
+                declare(&piece, &mut members);
+            }
+        }
+        let tag = head.last().map(|t| format!("struct {t}"));
+        let mut names = Vec::new();
+        if typedef {
+            let tail = rest.get(close + 1..).unwrap_or_default();
+            let tail = tail.get(..tail.find(';').unwrap_or(0)).unwrap_or_default();
+            for part in split_top(tail, ',') {
+                if let [Tok::Ident(n)] = decl_tokens(part).as_slice() {
+                    names.push(n.clone());
+                }
+            }
+        }
+        if let Some(tag) = &tag {
+            for n in &names {
+                out.aliases.insert(n.clone(), tag.clone());
+            }
+        }
+        for n in tag.map_or(names, |t| vec![t]) {
+            out.define(
+                &n,
+                points,
+                members
+                    .typed
+                    .values()
+                    .flatten()
+                    .filter(|(ptr, _)| !ptr)
+                    .map(|(_, t)| t.clone()),
+            );
+        }
+    }
+    out
+}
+
 /// Every declaration in masked text, function parameters included.
 fn declarations(masked: &str) -> Decls {
     let mut d = Decls::default();
+    d.structs = struct_definitions(&blank_preprocessor(masked));
     for (piece, _) in pieces(&blank_preprocessor(masked), 1) {
         if piece.contains('(') && !piece.contains("(*") {
             // A function header or prototype: its parameters.
@@ -1173,6 +1385,8 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
     let mut all = known.clone();
     all.extend(&params);
     all.extend(&local);
+    let mut own = params;
+    own.extend(&local);
     let mut out = Vec::new();
     for (piece, lines) in &body {
         let Some(eq) = assignment_at(piece) else {
@@ -1194,7 +1408,11 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
         }
         let leaf_pointer = holder.members > 0 && all.pointers.contains(&holder.leaf);
         let leaf_scalar = holder.members > 0 && !leaf_pointer && all.others.contains(&holder.leaf);
-        if leaf_scalar {
+        // A struct assigned whole takes the source's pointers with it.
+        let struct_type = leaf_scalar
+            .then(|| all.struct_copy(&own, &holder.leaf, rhs))
+            .flatten();
+        if leaf_scalar && struct_type.is_none() {
             continue;
         }
         let Some(Stored {
@@ -1220,7 +1438,12 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
             })
             .flatten();
         let stack_source = sources.iter().any(|s| local.arrays.contains(s));
-        if !(leaf_pointer || pointer || stack_source || rhs.trim_start().starts_with('&')) {
+        if !(leaf_pointer
+            || pointer
+            || stack_source
+            || struct_type.is_some()
+            || rhs.trim_start().starts_with('&'))
+        {
             continue;
         }
         let mut sources: Vec<String> = sources
@@ -1233,6 +1456,7 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
         }
         let line = lines.get(eq).copied().unwrap_or(f.body);
         let shown: String = rhs.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shares = shares.or_else(|| struct_type.is_some().then(|| shown.clone()));
         out.push(Site {
             file: path.to_string(),
             line,
@@ -1246,6 +1470,7 @@ fn stores_in(path: &str, f: &Function, code: &str, header: &str, known: &Decls) 
             holder: Some(holder_text),
             sources,
             shares,
+            struct_type,
             paths: Vec::new(),
             reentry_paths: Vec::new(),
             reentry_paths_unlisted: 0,
@@ -1320,6 +1545,7 @@ pub fn sites_with(path: &str, text: &str, headers: &Decls) -> Vec<Site> {
                     holder: None,
                     sources: Vec::new(),
                     shares: None,
+                    struct_type: None,
                     paths: Vec::new(),
                     reentry_paths: Vec::new(),
                     reentry_paths_unlisted: 0,
@@ -1361,9 +1587,26 @@ fn header_index(target: &Path) -> HashMap<String, Vec<std::path::PathBuf>> {
                 if !name.starts_with('.') {
                     stack.push(e.path());
                 }
-            } else if kind.is_file() && name.ends_with(".h") {
+            } else if kind.is_file() && (name.ends_with(".h") || name.ends_with(".h.in")) {
                 out.entry(name).or_default().push(e.path());
             }
+        }
+    }
+    out
+}
+
+/// What the headers of an index, templates included, declare together.
+fn wide_decls(index: &HashMap<String, Vec<std::path::PathBuf>>) -> Wide {
+    let mut out = Wide::default();
+    for h in index.values().flatten() {
+        if std::fs::metadata(h).is_ok_and(|m| m.len() <= HEADER_BYTES)
+            && let Ok(t) = std::fs::read_to_string(h)
+        {
+            let d = declarations(&mask(&t));
+            for (k, v) in d.typed {
+                out.typed.entry(k).or_default().extend(v);
+            }
+            out.structs.extend(&d.structs);
         }
     }
     out
@@ -1445,6 +1688,7 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     let mut groups: Vec<Group> = Vec::new();
     let mut all = Vec::new();
     let mut index = None;
+    let mut wide = None;
     let mut shape_facts: Option<super::lyrik_shapes::Facts> = None;
     for f in files.iter().filter(|f| is_c(&f.path)) {
         let Ok(text) = std::fs::read_to_string(target.join(&f.path)) else {
@@ -1452,7 +1696,15 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
         };
         let source: Vec<&str> = text.lines().collect();
         let funcs = functions(&mask(&text));
-        let headers = header_decls(target, &f.path, &text, &mut index);
+        let mut headers = header_decls(target, &f.path, &text, &mut index);
+        headers.wide = Some(
+            wide.get_or_insert_with(|| {
+                std::sync::Arc::new(wide_decls(
+                    index.get_or_insert_with(|| header_index(target)),
+                ))
+            })
+            .clone(),
+        );
         let mut sites = sites_with(&f.path, &text, &headers);
         // The value sites, at lines the lifetime sites leave free: a verdict
         // names its site by file and line.
@@ -1902,7 +2154,9 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              the pointers, not what they point to; in the Apache Portable Runtime an array or \
              table copied from another shares the elements the source's pool allocated unless \
              each element is copied. A holder that outlives the elements points at released \
-             memory. CWE-416, CWE-825, CWE-672; CERT C DCL30-C (declare objects with appropriate \
+             memory. A struct assigned whole copies its pointer members the same way: both \
+             structs then point at the same storage, and code that frees, moves or relinks it \
+             through one leaves the other as it was. CWE-416, CWE-825, CWE-672; CERT C DCL30-C (declare objects with appropriate \
              storage durations), MEM30-C."
         }
         SiteKind::StoredReference => {
@@ -2098,6 +2352,11 @@ fn sites_section(groups: &[Group], first: usize) -> String {
         ));
         for s in &g.sites {
             let what = match (&s.holder, &s.shares) {
+                (Some(h), Some(c)) if s.struct_type.is_some() => format!(
+                    "`{h}` assigned the whole `{}` `{c}`; answer for what its pointer \
+                     members point to",
+                    s.struct_type.as_deref().unwrap_or_default()
+                ),
                 (Some(h), Some(c)) => format!(
                     "`{h}` copied from `{c}`, `{}`; answer for the elements the copy shares",
                     s.callee
@@ -4673,14 +4932,68 @@ static void update(struct mod *m, struct entry *e)
         let text = skill_text(std::slice::from_ref(&groups));
         assert!(
             text.contains(
-                "- line 4: copy of another object's container stored into a holder \
-                 (`l->certs` copied from `dc->certs`, `copy_header_only`; answer for the \
+                "- line 4: copy of another object's container or struct stored into a \
+                 holder (`l->certs` copied from `dc->certs`, `copy_header_only`; answer for the \
                  elements the copy shares)"
             ),
             "{text}"
         );
         assert!(
             text.contains("the question at such a site is the elements' lifetime"),
+            "{text}"
+        );
+    }
+
+    /// A struct assigned whole into a field is a shared copy when it holds a
+    /// pointer, whether its definition is in the file's includes or in another
+    /// header; a scalar, an enum of the same name and a struct with no pointer
+    /// are not.
+    #[test]
+    fn a_struct_assigned_whole_is_a_shared_copy_when_it_holds_pointers() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("tree.h"),
+            "struct prio { struct node *parent; int weight; };\n\
+             struct size { int w, h; };\n\
+             struct mode { char *name; };\ntypedef enum { ON, OFF } mode;\n\
+             struct node { struct prio prio; struct size size; mode mode; int state; };\n\
+             struct box { FAR far; };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("far.h"),
+            "typedef struct far_st { void *data; } FAR;\n",
+        )
+        .unwrap();
+        let src = "#include \"tree.h\"\n\
+                   void set(struct node *n, const struct prio *p, struct size s, mode m, int state)\n\
+                   {\n  n->prio = *p;\n  n->size = s;\n  n->mode = m;\n  n->state = state;\n}\n\
+                   void put(struct box *b, FAR *f)\n{\n  b->far = *f;\n}\n";
+        std::fs::write(tmp.path().join("a.c"), src).unwrap();
+        let (groups, all) = review(
+            tmp.path(),
+            &[ScopedFile {
+                path: "a.c".into(),
+                lines: src.lines().count(),
+            }],
+        );
+        let got: Vec<(usize, SiteKind, Option<&str>)> = all
+            .iter()
+            .map(|s| (s.line, s.kind, s.struct_type.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (4, SiteKind::SharedCopy, Some("struct prio")),
+                (11, SiteKind::SharedCopy, Some("struct far_st")),
+            ]
+        );
+        let text = skill_text(std::slice::from_ref(&groups));
+        assert!(
+            text.contains(
+                "`n->prio` assigned the whole `struct prio` `*p`; answer for what its pointer \
+                 members point to"
+            ),
             "{text}"
         );
     }
@@ -4920,6 +5233,7 @@ static void later(struct child *child, struct parent *parent)
                 holder: None,
                 sources: Vec::new(),
                 shares: None,
+                struct_type: None,
                 paths: Vec::new(),
                 reentry_paths: Vec::new(),
                 reentry_paths_unlisted: 0,
@@ -5277,6 +5591,7 @@ static void req_free(struct req *x) { release(x); }
             holder: None,
             sources: Vec::new(),
             shares: None,
+            struct_type: None,
             paths: Vec::new(),
             reentry_paths: Vec::new(),
             reentry_paths_unlisted: 0,

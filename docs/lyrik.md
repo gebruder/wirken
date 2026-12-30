@@ -303,7 +303,12 @@ than the holder's root. A field the declarations make a scalar is not a site. A
 store whose value is a call made from another object's field of the holder's own
 declared type, a struct or container rather than a string, is a copy of that
 container. Its expectation asks about the elements the copy shares, not about
-where the container is allocated.
+where the container is allocated. A whole struct assigned into a field
+(`a->f = *p`, `a->f = b->f`) is such a copy when the struct has a member that
+points to data, its own or one of a struct it holds; the question there is what
+those members point to. Its type is read from the file, the headers it includes
+and, where the value is one of the function's own names, any header of the
+target.
 
 It also lists sites where the meaning of a value is at stake, from the code's
 own shape, at lines no lifetime site holds:
@@ -2926,7 +2931,8 @@ change them:
 - `lifetime_review`, a top-level object present when the run's scoped C files
   have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
-  store `holder` and `sources`, for a container copy `shares`, and for a
+  store `holder` and `sources`, for a container or struct copy `shares`, for a
+  struct copy `struct_type`, and for a
   callback `reentry_paths`, the entry point of each listed path, and
   `reentry_paths_unlisted`), `batches` (`groups_per_batch`, `total`, `sent`,
   `follow_up_turns`), `sites_not_given`, `states` (`cleared`,

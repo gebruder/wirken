@@ -300,6 +300,7 @@ fn site(
         holder,
         sources: Vec::new(),
         shares: None,
+        struct_type: None,
         paths: Vec::new(),
         reentry_paths: Vec::new(),
         reentry_paths_unlisted: 0,
