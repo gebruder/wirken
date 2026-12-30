@@ -1025,9 +1025,12 @@ fn struct_definitions(code: &str) -> Structs {
 
 /// Every declaration in masked text, function parameters included.
 fn declarations(masked: &str) -> Decls {
-    let mut d = Decls::default();
-    d.structs = struct_definitions(&blank_preprocessor(masked));
-    for (piece, _) in pieces(&blank_preprocessor(masked), 1) {
+    let code = blank_preprocessor(masked);
+    let mut d = Decls {
+        structs: struct_definitions(&code),
+        ..Decls::default()
+    };
+    for (piece, _) in pieces(&code, 1) {
         if piece.contains('(') && !piece.contains("(*") {
             // A function header or prototype: its parameters.
             if let Some(open) = piece.find('(')
