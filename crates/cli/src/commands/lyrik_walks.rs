@@ -984,7 +984,13 @@ fn staging_section(walk_name: &str) -> String {
          differs>\"`; that is accepted and recorded. A finding staged at a refused \
          place without that is refused again when the run's results are put together.\n\
          - End every claim you register. {} The runner asks about a claim left \
-         open.\n{}",
+         open.\n\
+         - A defect you name is yours to file. If you find one that suits another walk \
+         better, or that this walk's text says belongs to another, register a claim for it \
+         and stage the finding yourself, with the class that fits. No walk is told what \
+         another left to it, and the runner merges a defect two walks file. Do not leave \
+         a defect to another walk in your final reply or an open question. One that a \
+         staged record of another walk already holds needs nothing from you.\n{}",
         super::lyrik_ledger::CLAIM_ENDINGS,
         super::lyrik_cexec::driver_section(walk_name)
     )

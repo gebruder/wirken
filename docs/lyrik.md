@@ -1044,6 +1044,10 @@ had scanned:
 Each answer is a `lyrik.claim.registered` or `lyrik.claim.refused` row, and
 `findings.json` lists the refusals under `claims_refused`.
 
+A walk that names a defect files it itself, whichever walk the defect suits
+better: walks run side by side, and none is told what another left to it. The
+same defect filed by two walks is merged.
+
 Every registered claim ends one of three ways. A finding answers a claim in the
 same file within two lines; one further away answers the nearest claim of its
 class in that file. A walk drops a claim by writing

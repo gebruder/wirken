@@ -33,6 +33,8 @@ tagged.
   once about the claims it left open, and `findings.json` lists the ones it
   dropped under `claims_dropped`
   ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
+- Lyrik: a walk files each defect it names itself, instead of leaving it to
+  another walk.
 - Lyrik: a finding of a site's own kind that the lifetime review stages on its
   line decides the site's state in place of a clearance, and the review is asked
   about the two.
