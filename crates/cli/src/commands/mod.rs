@@ -50,6 +50,7 @@ pub mod lyrik_siblings;
 pub mod lyrik_steps;
 pub mod lyrik_target_tests;
 pub mod lyrik_trace;
+pub mod lyrik_usage;
 pub mod lyrik_validate;
 pub mod lyrik_walks;
 pub mod mcp;

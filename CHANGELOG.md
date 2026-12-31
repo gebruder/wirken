@@ -20,6 +20,10 @@ tagged.
   branches beside each finding in a PHP or JavaScript file and adds the ones with
   the same flaw as findings with `variant_of`. `siblings.run` in the run config
   turns it off ([lyrik.md](docs/lyrik.md#the-sibling-step)).
+- Lyrik: the lifetime review lists four more kinds of site in C: an optional
+  parsed field used with no NULL test, a comparison function passed to a sort or
+  search, a value written with no encoder for its place, and a setting no reuse
+  decision reads.
 
 ### Changed
 

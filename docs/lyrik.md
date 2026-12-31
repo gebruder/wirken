@@ -327,13 +327,38 @@ own shape, at lines no lifetime site holds:
   (CWE-697, CWE-1023).
 
 Which callees return a negative value and which fields carry a length are read
-from the target's C sources and headers, not from a list. These sites get the
-same three states as the others; a finding at one is staged as
-`improper_error_handling`, `integer_truncation`, `input_validation`, `auth` or
-`logic_error`.
+from the target's C sources and headers, not from a list.
 
-It groups the sites by enclosing function, callbacks first, then inserts,
-container copies, stores, releases and the value sites, and splits the groups into batches of 24,
+At lines none of those hold, it lists where a value is used in a way the target's
+own code can show to be wrong:
+
+- a field declared only as a pointer that a parser's result is stored in and that some code tests
+  against NULL, passed on or read through in a function that does not test it
+  (CWE-476, CWE-754);
+- a function passed to a sort or a search, at the line that names it (CWE-697,
+  CWE-758);
+- a value a format or a joined string puts into HTML text, an HTML attribute, a
+  URL, a header or a query, with no encoder for that place (CWE-79, CWE-89,
+  CWE-93, CWE-113, CWE-116);
+- a setting that takes part in making a connection, session or cached object and
+  that no function deciding on reuse reads (CWE-287, CWE-295, CWE-488, CWE-1023).
+  A setting is a member of a struct named for configuration that an option
+  handler assigns, directly or through a table indexed by a constant. The site is
+  its declaration, and each deciding function in a file that sets something up
+  with one.
+
+Code under a directory named `test`, `tests` or `fuzz` is not read for these. A
+clearance of a setting's declaration starts its evidence in a function that reads
+the setting.
+
+The value and usage sites get the same three states as the others; a finding at
+one is staged as `improper_error_handling`, `integer_truncation`,
+`input_validation`, `null_dereference`, `undefined_behavior`, `injection`, `xss`,
+`auth` or `logic_error`.
+
+It groups the sites by enclosing function, or by the struct a declaration is in,
+callbacks first, then inserts, container copies, stores, releases, the value sites
+and the usage sites, and splits the groups into batches of 24,
 at most 8 batches. The run gets one more walk, `lifetime-review`, whose text the
 runner writes, in place of an installed walk. The text carries the first batch;
 each further batch is sent in a later turn of the walk, with the walk's full

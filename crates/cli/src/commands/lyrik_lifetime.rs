@@ -71,6 +71,16 @@ pub enum SiteKind {
     /// A switch mapping one set of constants to another, with a default or
     /// a shared arm.
     CodeMapping,
+    /// A field a parser may leave unset, used with no test of it.
+    OptionalField,
+    /// A comparison function passed to a sort or a search.
+    Comparator,
+    /// A value written into markup, a URL, a header or a query with no
+    /// encoder for that place.
+    OutputEncoding,
+    /// A setting used in making a connection, session or cached object that
+    /// no function deciding on reuse reads.
+    UncomparedSetting,
 }
 
 impl SiteKind {
@@ -86,8 +96,18 @@ impl SiteKind {
             SiteKind::NegativeTruthTest
             | SiteKind::Narrowing
             | SiteKind::CStringOnLength
-            | SiteKind::CodeMapping => false,
+            | SiteKind::CodeMapping
+            | SiteKind::OptionalField
+            | SiteKind::Comparator
+            | SiteKind::OutputEncoding
+            | SiteKind::UncomparedSetting => false,
         }
+    }
+
+    /// Whether the site is a function or a declaration as a whole, its line
+    /// only the one that names it.
+    fn whole(self) -> bool {
+        matches!(self, SiteKind::Comparator | SiteKind::UncomparedSetting)
     }
 
     /// Whether a finding of `class` answers the site's own question: a
@@ -126,6 +146,12 @@ impl SiteKind {
             SiteKind::Narrowing => "length or size narrowed to a smaller or signed type",
             SiteKind::CStringOnLength => "C-string function on data kept with a length",
             SiteKind::CodeMapping => "mapping from one set of codes to another",
+            SiteKind::OptionalField => "field a parser may leave unset, used with no test of it",
+            SiteKind::Comparator => "comparison function passed to a sort or a search",
+            SiteKind::OutputEncoding => "value written with no encoder for the place it goes to",
+            SiteKind::UncomparedSetting => {
+                "setting used in making an object that the decision to reuse one does not read"
+            }
         }
     }
 }
@@ -1730,6 +1756,7 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     let mut index = None;
     let mut wide = None;
     let mut shape_facts: Option<super::lyrik_shapes::Facts> = None;
+    let mut usage_facts: Option<super::lyrik_usage::Facts> = None;
     for f in files.iter().filter(|f| is_c(&f.path)) {
         let Ok(text) = std::fs::read_to_string(target.join(&f.path)) else {
             continue;
@@ -1755,8 +1782,39 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
                 .into_iter()
                 .filter(|s| !taken.contains(&s.line)),
         );
+        // The usage sites, at lines both leave free.
+        let usage = usage_facts.get_or_insert_with(|| usage_of(target));
+        let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
+        let mut of_line = std::collections::HashSet::new();
+        sites.extend(
+            super::lyrik_usage::sites(&f.path, &text, usage)
+                .into_iter()
+                .filter(|s| !taken.contains(&s.line) && of_line.insert(s.line)),
+        );
         sites.sort_by_key(|s| (s.line, s.kind));
         all.extend(sites.iter().cloned());
+        // Declarations, grouped by the struct they are in.
+        let mut structs: std::collections::BTreeMap<(usize, usize), Vec<Site>> = Default::default();
+        for s in sites.iter().filter(|s| s.function.is_none()) {
+            let span = super::lyrik_usage::struct_around(&text, s.line).unwrap_or((s.line, s.line));
+            structs.entry(span).or_default().push(s.clone());
+        }
+        for ((start, end), mine) in structs {
+            let last = mine.iter().map(|s| s.line).max().unwrap_or(end);
+            let hi = end.min((start + 2 * EXCERPT_LINES).max(last));
+            groups.push(Group {
+                file: f.path.clone(),
+                function: None,
+                sites: mine,
+                first_line: start,
+                code: source
+                    .get(start.saturating_sub(1)..hi.min(source.len()))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            });
+        }
         for Function {
             name, start, end, ..
         } in &funcs
@@ -1821,6 +1879,24 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
         }
     }
     (groups, all)
+}
+
+/// What the target's C sources and headers say about how values are used.
+fn usage_of(target: &Path) -> super::lyrik_usage::Facts {
+    let mut facts = super::lyrik_usage::Facts::default();
+    for p in [".c", ".h", ".c.in", ".h.in"]
+        .iter()
+        .flat_map(|e| files_named(target, e, GRAPH_FILES))
+    {
+        if let Ok(rel) = p.strip_prefix(target)
+            && std::fs::metadata(&p).is_ok_and(|m| m.len() <= GRAPH_FILE_BYTES)
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
+            facts.learn(&rel.to_string_lossy(), &text);
+        }
+    }
+    facts.settle();
+    facts
 }
 
 /// The most C files of a target read for the call graph.
@@ -2253,6 +2329,52 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              comparison), CWE-1023 (incomplete comparison with missing factors), CWE-394 \
              (unexpected status code or return value)."
         }
+        SiteKind::OptionalField => {
+            "A field filled in from parsed input is NULL when the input leaves that part out, and \
+             stays NULL where the parser accepts the input without it. Code that passes the \
+             field on or reads through it either tests it first, or runs only after code that \
+             refuses input without it. The presence of one optional field says nothing about \
+             another. The code shows such a test on every path to the use, or shows that what \
+             the field is passed to accepts NULL. CWE-476 (NULL pointer dereference), CWE-754 \
+             (improper check for unusual or exceptional conditions); CERT C EXP34-C."
+        }
+        SiteKind::Comparator => {
+            "A comparison function passed to a sort or a search returns zero for two elements \
+             that are equal, a negative value for one order and a positive one for the other, and \
+             gives the opposite sign when its arguments are swapped. One that never returns zero, \
+             that returns the same sign for (a, b) and (b, a), or whose subtraction can overflow \
+             has undefined behavior in the C library's sort: elements out of order, lost or \
+             read outside the array. Say what it returns for two equal elements, whether the \
+             elements can be equal (from a peer, a file, a duplicate), and what the caller does \
+             with the order. CWE-697 (incorrect comparison), CWE-758 (reliance on undefined \
+             behavior); C standard, qsort and bsearch."
+        }
+        SiteKind::OutputEncoding => {
+            "A value put into HTML text, an HTML attribute, a URL, a header or a query goes \
+             through the encoder for that place, the last one applied. An encoder for one place \
+             does not serve another: URL escaping leaves characters that end an attribute or \
+             start a tag, and HTML escaping leaves those that end a header line. The code shows \
+             the value encoded for the place before it gets there, or shows it cannot hold a \
+             character that is special there (a number, a fixed set of words). Where neither \
+             holds, say who supplies the value. CWE-79 (cross-site scripting), CWE-89 (SQL \
+             injection), CWE-93 and CWE-113 (CRLF injection), CWE-116 (improper encoding or \
+             escaping of output)."
+        }
+        SiteKind::UncomparedSetting => {
+            "An object made with a caller's settings (a connection, a session, a cached context) \
+             is given to a later caller only when every setting that changed how it was made, or \
+             what it was checked against, is the same for both. A setting that takes part in the \
+             setup and is read by no function that decides on reuse lets a caller get an object \
+             made under another's: other credentials, a weaker check, another trust store. That \
+             holds too for a setting kept in a struct beside or around the one the decision is \
+             given. The code shows the decision reads it, or that a different value cannot reach \
+             it, or that the setting changes nothing about the object. At a setting's own line, \
+             the finding is that setting; at a deciding function, it is what the function leaves \
+             out. Start the evidence in the function that decides, and name the setting. CWE-287 \
+             (improper authentication), CWE-295 (improper certificate validation), CWE-488 \
+             (exposure of data element to wrong session), CWE-1023 (incomplete comparison with \
+             missing factors)."
+        }
         SiteKind::Release => {
             "After a free or release, no copy of the pointer is used or released again: the holder \
              is cleared or goes out of scope, and every other path that releases the same object, \
@@ -2312,7 +2434,8 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          4. A site where nothing in the code guarantees the expectation, and a path exists that \
          breaks it, is a finding. Stage it with the class that fits (`use_after_free`, \
          `double_free`, `dangling_reference`, `memory_safety`; for the value sites \
-         `improper_error_handling`, `integer_truncation`, `input_validation`, `auth` or \
+         `improper_error_handling`, `integer_truncation`, `input_validation`, \
+         `null_dereference`, `undefined_behavior`, `injection`, `xss`, `auth` or \
          `logic_error`), the site's file and line, and a \
          threat model whose harm path follows that path. For each finding, also write its \
          driver, as the staging section says: `drivers/driver-NNN.json` under this walk's \
@@ -2383,12 +2506,14 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
 fn sites_section(groups: &[Group], first: usize) -> String {
     let mut out = String::new();
     for (i, g) in groups.iter().enumerate() {
-        let func = g.function.as_deref().unwrap_or("(file scope)");
+        let func = match &g.function {
+            Some(f) => format!("`{f}()`"),
+            None => format!("lines {}-{}", g.first_line, g.first_line + g.code.len() - 1),
+        };
         out.push_str(&format!(
-            "\n### {}. `{}`, `{}()`\n\n",
+            "\n### {}. `{}`, {func}\n\n",
             first + i + 1,
             g.file,
-            func
         ));
         for s in &g.sites {
             let what = match (&s.holder, &s.shares) {
@@ -3378,8 +3503,13 @@ fn evidence_unplaced(sources: &mut Sources, site: &Site, evidence: &[Vec<Cite>])
     let many = evidence.len() > 1;
     for (k, chain) in evidence.iter().enumerate() {
         let first = &chain[0];
-        let starts =
-            first.file == site.file && site_fn.is_some() && sources.function_of(first) == site_fn;
+        // A declaration is in no function: its evidence starts in one that
+        // uses it.
+        let starts = if site.kind.whole() && site.function.is_none() {
+            sources.function_of(first).is_some()
+        } else {
+            first.file == site.file && site_fn.is_some() && sources.function_of(first) == site_fn
+        };
         let label = |w: String| {
             if many {
                 format!("evidence {}: {w}", k + 1)
@@ -3398,6 +3528,10 @@ fn evidence_unplaced(sources: &mut Sources, site: &Site, evidence: &[Vec<Cite>])
                 .into_iter()
                 .map(label),
         );
+    }
+    // A site that is a whole function is answered by any line of it.
+    if site.kind.whole() && site.function.is_some() {
+        return why;
     }
     let site_names = names_in(&sources.masked_line(&site_cite(site)));
     let shared = evidence
@@ -4683,6 +4817,84 @@ static void f(struct a *x, struct b *y, struct r *r)
         }
     }
 
+    /// A comparator and a setting's declaration are sites as a whole: a
+    /// clearance cites the function, or one that reads the setting.
+    #[test]
+    fn a_comparator_and_a_declared_setting_get_the_same_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |f: &str, t: &str| std::fs::write(tmp.path().join(f), t).unwrap();
+        write(
+            "c.h",
+            "struct tls_config {\n  char *ca;\n  char *key;\n};\n",
+        );
+        write(
+            "tls.c",
+            "int set_option(struct tls_config *c, char *v)\n{\n  c->ca = v;\n  c->key = v;\n}\nint tls_setup(struct tls_config *c)\n{\n  use(c->ca);\n  use(c->key);\n}\nint same_tls(struct tls_config *a, struct tls_config *b)\n{\n  return cmp(a->ca, b->ca);\n}\nint order(const void *a, const void *b)\n{\n  return 1;\n}\nvoid all(void)\n{\n  qsort(v, n, 4, order);\n}\n",
+        );
+        let scoped: Vec<ScopedFile> = ["c.h", "tls.c"]
+            .iter()
+            .map(|p| ScopedFile {
+                path: p.to_string(),
+                lines: 1,
+            })
+            .collect();
+        let (groups, mut all) = review(tmp.path(), &scoped);
+        all.retain(|s| s.kind != SiteKind::StoredReference);
+        let at: Vec<(&str, usize, SiteKind)> = all
+            .iter()
+            .map(|s| (s.file.as_str(), s.line, s.kind))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("c.h", 3, SiteKind::UncomparedSetting),
+                ("tls.c", 11, SiteKind::UncomparedSetting),
+                ("tls.c", 15, SiteKind::Comparator),
+            ]
+        );
+        let text = sites_section(&groups, 0);
+        assert!(text.contains("`c.h`, lines 1-4\n"), "{text}");
+        assert!(text.contains("    3    char *key;"), "{text}");
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let verdict = |n: usize, v: serde_json::Value| {
+            std::fs::write(
+                staging.join(VERDICTS_DIR).join(format!("site-{n}.json")),
+                v.to_string(),
+            )
+            .unwrap()
+        };
+        let cite = |line: usize, quote: &str| serde_json::json!([{"file": "tls.c", "line": line, "quote": quote}]);
+        verdict(
+            1,
+            serde_json::json!({"file": "c.h", "line": 3, "holds": true, "guarantee": "checked", "why": "used once", "evidence": cite(9, "use(c->key);")}),
+        );
+        verdict(
+            2,
+            serde_json::json!({"file": "tls.c", "line": 11, "holds": false, "guarantee": "none", "why": "leaves out key"}),
+        );
+        verdict(
+            3,
+            serde_json::json!({"file": "tls.c", "line": 15, "holds": true, "guarantee": "checked", "why": "never equal", "evidence": cite(17, "return 1;")}),
+        );
+        let states: Vec<SiteState> = settle(tmp.path(), &staging, &all, &[])
+            .checks
+            .iter()
+            .map(|c| c.state)
+            .collect();
+        assert_eq!(
+            states,
+            [SiteState::Cleared, SiteState::Finding, SiteState::Cleared]
+        );
+        // A line that does not name the setting shows nothing about it.
+        verdict(
+            1,
+            serde_json::json!({"file": "c.h", "line": 3, "holds": true, "guarantee": "checked", "why": "used once", "evidence": cite(8, "use(c->ca);")}),
+        );
+        let s = settle(tmp.path(), &staging, &all, &[]);
+        assert_eq!(s.checks[0].state, SiteState::Unreviewed);
+    }
+
     /// The expectations are class knowledge: no CVE identifier and no
     /// line reference.
     #[test]
@@ -4693,6 +4905,10 @@ static void f(struct a *x, struct b *y, struct r *r)
             SiteKind::SharedCopy,
             SiteKind::StoredReference,
             SiteKind::Release,
+            SiteKind::OptionalField,
+            SiteKind::Comparator,
+            SiteKind::OutputEncoding,
+            SiteKind::UncomparedSetting,
         ] {
             let e = expectation(k);
             assert!(!e.contains("CVE"), "{e}");
