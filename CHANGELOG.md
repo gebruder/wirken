@@ -16,6 +16,10 @@ tagged.
   one's defect does and adds a stronger effect to its impact, recorded in
   `impact_trace`. `impact.run` in the run config turns it off
   ([lyrik.md](docs/lyrik.md#the-impact-step)).
+- Lyrik: before that, the runner lists the other routes, methods, handlers and
+  branches beside each finding in a PHP or JavaScript file and adds the ones with
+  the same flaw as findings with `variant_of`. `siblings.run` in the run config
+  turns it off ([lyrik.md](docs/lyrik.md#the-sibling-step)).
 
 ### Changed
 

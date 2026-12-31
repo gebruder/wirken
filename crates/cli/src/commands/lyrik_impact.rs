@@ -21,9 +21,6 @@ pub const INSTRUCTIONS: &str = r#"You check whether a code defect does more than
 Reply with one JSON object and nothing else:
 {"trace":[{"file":str,"line":int,"what":str}],"stronger":bool,"effects":["memory_read"|"memory_write"|"data_disclosed"|"remote_trigger"],"added":str}"#;
 
-/// How many times a finding is sent when the reply cannot be read.
-pub const TRIES: usize = 3;
-
 /// The effects that make a trace stronger than what a finding states.
 const EFFECTS: [&str; 4] = [
     "memory_read",

@@ -138,6 +138,9 @@ struct Finding {
     /// What the runner added to the impact, and the trace behind it.
     #[serde(default)]
     impact_trace: Option<serde_json::Value>,
+    /// The finding the runner found this one beside.
+    #[serde(default)]
+    variant_of: Option<String>,
     #[serde(default)]
     rung: Option<RungInput>,
     #[serde(default)]
@@ -583,6 +586,9 @@ fn build_result(f: &Finding, run_id: &str) -> SarifResult {
     }
     if let Some(trace) = &f.impact_trace {
         lyrik_props["impact_trace"] = trace.clone();
+    }
+    if let Some(parent) = &f.variant_of {
+        lyrik_props["variant_of"] = serde_json::json!(parent);
     }
     let mut top_props = serde_json::Map::new();
     if let Some(cvss) = &f.cvss_v4 {

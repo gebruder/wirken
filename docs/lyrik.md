@@ -1170,9 +1170,37 @@ The ledger is read and written only in per-walk runs. A `--bench` run and a
 fixture replay neither read nor write it. Delete the inputs directory's
 `ledger/` to start over.
 
+## The sibling step
+
+After a per-walk run's findings are merged, the runner lists the siblings of
+each finding's place in a PHP or JavaScript file, without a model:
+
+- in a route registered on a router, the other routes of that router in the file;
+- in an entry of a table of routes or methods, the other entries;
+- in a method, the other methods of the class or object;
+- in any other function, the routes and table entries the file registers;
+- in code of the script itself, its other branches at each level the place is in
+  and what it registers.
+
+A sibling that holds a finding of the same class already is left out. The run's
+model gets the finding, the functions it cites and the siblings' code, with no
+tools, and says for each sibling whether the same flaw applies, with one quoted
+line. Each yes whose quote is on a line of that sibling is added to `findings`
+at that line, with the class and `tier` of the finding it came from and its
+`stable_id` in `variant_of`. No walk checked a variant and none has a
+reproduction, so the fix step writes no fix for one. `funnel` counts what the
+walks filed and the ledger records it; neither has the variants.
+
+A question is sent up to three times when the reply cannot be read. Each finding
+with siblings has a `lyrik.siblings.completed` row. The calls count toward the
+run's cost under the step `siblings`. In SARIF `variant_of` is in the result's
+`lyrik` properties.
+
+`"siblings": { "run": false }` in the run config turns the step off.
+
 ## The impact step
 
-After a per-walk run's findings are merged, and before the fix step, the runner
+After the sibling step, and before the fix step, the runner
 sends each finding to the run's model once more, with no tools: what the finding
 states and the functions it cites. The model traces what happens after the
 defect fires. Where the trace shows an effect the finding does not state (memory
@@ -3028,6 +3056,8 @@ change them:
 - `threat_model` on a finding, an object with the strings
   `attacker_capability` and `harm_path`. Walk runs and the bundled `lyrik`
   skill are told to emit it. A finding without both is a rule 1 rejection.
+- `variant_of` on a finding the sibling step added: the `stable_id` of the
+  finding it was found beside. See [The sibling step](#the-sibling-step).
 - `impact_trace` on a finding, when the impact step added to its `harm_path`:
   `added`, `effects` and `trace`, the steps with their file and line. See
   [The impact step](#the-impact-step).
