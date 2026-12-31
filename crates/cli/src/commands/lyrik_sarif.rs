@@ -129,6 +129,12 @@ struct Finding {
     tier: Option<String>,
     #[serde(default)]
     grade: Option<f64>,
+    /// `low` on a finding marked `unproven`.
+    #[serde(default)]
+    confidence: Option<String>,
+    /// What the walk did not show of a finding it could not rule out.
+    #[serde(default)]
+    unproven: Option<String>,
     #[serde(default)]
     rung: Option<RungInput>,
     #[serde(default)]
@@ -568,6 +574,10 @@ fn build_result(f: &Finding, run_id: &str) -> SarifResult {
             "validates_property": p.validates_property,
         })),
     });
+    if let Some(why) = &f.unproven {
+        lyrik_props["confidence"] = serde_json::json!(f.confidence);
+        lyrik_props["unproven"] = serde_json::json!(why);
+    }
     let mut top_props = serde_json::Map::new();
     if let Some(cvss) = &f.cvss_v4 {
         if let Some(obj) = lyrik_props.as_object_mut()

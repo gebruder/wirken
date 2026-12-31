@@ -1019,14 +1019,38 @@ had scanned:
 Each answer is a `lyrik.claim.registered` or `lyrik.claim.refused` row, and
 `findings.json` lists the refusals under `claims_refused`.
 
-Every registered claim ends with a staged finding or a recorded reason. A walk
-that rules a claim out writes `claims/claim-NNN.dropped.json` with a `reason`.
-When a walk has nothing else left to do, the runner sends it one turn, of at
-most 20 tool rounds, that lists the claims with neither. A finding answers a
-claim in the same file within two lines; one further away answers the nearest
-claim of its class in that file. A claim with no finding is a
-`lyrik.claim.dropped` row and an entry in `claims_dropped`, with the walk's
-reason, or the runner's note that it gave none.
+Every registered claim ends one of three ways. A finding answers a claim in the
+same file within two lines; one further away answers the nearest claim of its
+class in that file. A walk drops a claim by writing
+`claims/claim-NNN.dropped.json`, either with the line of the repository that
+defeats it or with the staged finding it repeats:
+
+```json
+{ "reason": "the caller is checked first",
+  "defeated_by": { "file": "len.sh", "line": 2, "quote": "[ \"$n\" -le 64 ] || exit 1" } }
+```
+
+```json
+{ "reason": "registered on the wrong line", "same_as": "missing_bounds_check::len.sh:3" }
+```
+
+The runner looks for the quote on the cited line. It does not judge whether the
+line defeats the claim. Any other claim is kept as a finding marked `unproven`,
+with what may stop it, and `confidence` `low`: a check outside the repository,
+code the walk did not read, or no reason at all. A defect traced in the code is
+not `unproven` because nothing ran it. The walk stages that finding itself;
+when it has nothing else left to do, the runner sends it one turn, of at most
+20 tool rounds, that lists the claims still open, and stages a finding for each
+one it leaves open after that, with the walk's reason. Where another walk's
+finding at the same line is not `unproven`, the merged finding is not either,
+and a reproduction the runner observed takes the mark off. In SARIF both fields
+are in the result's `lyrik` properties.
+
+A dropped claim is a `lyrik.claim.dropped` row and an entry in
+`claims_dropped`, with the reason and `defeated_by` or `same_as`. One the runner
+staged is a `lyrik.claim.unproven` row. A claim of the lifetime review at a
+listed site has that site's state, and a claim on a line the repository does not
+have is dropped.
 
 A second check stands behind the first. When a run's results are put together,
 a staged finding that repeats a settled record is refused: it is moved to

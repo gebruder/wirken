@@ -3129,26 +3129,44 @@ async fn dispatch_via_agent_runtime(
     // whether its step records were written and valid.
     let chain_execs = executed_commands_from_lanes(&*session_log, &run_lanes)?;
     let scanned_rev = extras.get("target_sha").and_then(serde_json::Value::as_str);
-    // Each claim a walk registered and staged nothing for, with the walk's
-    // reason or that it gave none.
-    let claims_dropped: Vec<super::lyrik_ledger::DroppedClaim> = walk_outcomes
-        .iter()
-        .flatten()
-        .flat_map(|o| {
-            super::lyrik_ledger::dropped_claims(
-                &staging.join(&o.walk_name),
-                &o.walk_name,
-                None,
-                if matches!(o.status, WalkStatus::TurnEnded) {
-                    "the walk staged no finding for it and gave no reason"
-                } else {
-                    "the walk stopped before it staged a finding or gave a reason"
-                },
-            )
-        })
-        .collect();
+    // End each claim a walk registered and staged nothing for: dropped
+    // where a line of the target or a staged finding ends it, and staged
+    // as an unproven finding otherwise. A lifetime site's state decides a
+    // lifetime claim.
+    let mut claims_dropped: Vec<super::lyrik_ledger::DroppedClaim> = Vec::new();
+    let mut claims_unproven: Vec<super::lyrik_ledger::DroppedClaim> = Vec::new();
+    for o in walk_outcomes.iter().flatten() {
+        let settled = |file: &str, line: u64| {
+            o.walk_name == super::lyrik_lifetime::LIFETIME_WALK
+                && lifetime_settled
+                    .iter()
+                    .flat_map(|s| &s.checks)
+                    .any(|c| c.file == file && c.line as u64 == line)
+        };
+        let (dropped, unproven) = super::lyrik_ledger::end_open_claims(
+            target,
+            &staging.join(&o.walk_name),
+            &o.walk_name,
+            &settled,
+            if matches!(o.status, WalkStatus::TurnEnded) {
+                "the walk staged no finding for it and gave no reason"
+            } else {
+                "the walk stopped before it staged a finding or gave a reason"
+            },
+        )
+        .context("end the open claims")?;
+        claims_dropped.extend(dropped);
+        claims_unproven.extend(unproven);
+    }
     for d in &claims_dropped {
         audit.emit("lyrik.claim.dropped", serde_json::to_value(d)?)?;
+    }
+    for d in &claims_unproven {
+        audit.emit("lyrik.claim.unproven", serde_json::to_value(d)?)?;
+    }
+    if !claims_unproven.is_empty() {
+        super::lyrik_walks::write_staged_index(&run_dir, &format!(".lyrik/state/runs/{run_id}"))
+            .context("write the staged index")?;
     }
     let walk_summary: Vec<serde_json::Value> = walk_outcomes
         .iter()
@@ -3184,6 +3202,7 @@ async fn dispatch_via_agent_runtime(
                 "registered_as_distinct": claims("registered_distinct"),
                 "refused_at_registration": claims("refused"),
                 "claims_dropped": claims_dropped.iter().filter(|d| d.walk == o.walk_name).count(),
+                "claims_unproven": claims_unproven.iter().filter(|d| d.walk == o.walk_name).count(),
                 "refused_at_aggregation": at_aggregation,
                 "completed": matches!(o.status, WalkStatus::TurnEnded),
                 "step_records": step_status,
@@ -6457,6 +6476,12 @@ fn walk_summary_lines(summary: &[serde_json::Value]) -> Vec<String> {
                     n("claims_dropped")
                 ));
             }
+            if n("claims_unproven") > 0 {
+                line.push_str(&format!(
+                    ", {} claim(s) reported as unproven findings",
+                    n("claims_unproven")
+                ));
+            }
             if n("registered_as_distinct") > 0 {
                 line.push_str(&format!(
                     ", {} registered as distinct from a settled record",
@@ -7206,6 +7231,7 @@ async fn dispatch_walks_concurrent(
                 move || follow_ups_t.as_mut().and_then(|f| f.next_turn()),
                 || {
                     super::lyrik_ledger::open_claims_prompt(
+                        &target_t,
                         &run_dir_t.join("staging").join(&walk_name),
                         &walk_name,
                         &run_id_t,
@@ -7674,6 +7700,7 @@ fn aggregate_findings_multi(
                 }
             }
             annotate_detection_source(&mut parsed, seed_locations);
+            super::lyrik_ledger::stamp_unproven(&mut parsed);
             // Validate any CVSS v4.0 vector the walk emitted and compute
             // the base score here; a missing or invalid vector is
             // recorded as such and never guessed.
@@ -7988,6 +8015,11 @@ fn aggregate_findings_multi(
     for f in &mut findings {
         stamp_evidence(f, &reproductions);
         super::lyrik_cexec::stamp_executed(f, &executed_records);
+        if f.get("evidence").and_then(serde_json::Value::as_str)
+            == Some(super::lyrik_trace::OBSERVED)
+        {
+            super::lyrik_ledger::clear_unproven(f);
+        }
         stamp_step_records(f, &walk_step_status);
     }
     let funnel = Funnel {
@@ -8616,8 +8648,10 @@ pub(super) fn dedup_findings(
 /// filed under. The first finding's other fields (id,
 /// stable_id, summary, etc.) are kept as the canonical record so
 /// downstream consumers still have one stable identifier per
-/// finding.
-fn merge_finding_group(group: Vec<(Option<String>, serde_json::Value)>) -> serde_json::Value {
+/// finding. A finding not marked `unproven` comes before one that is, so
+/// the merged record is unproven only when every input is.
+fn merge_finding_group(mut group: Vec<(Option<String>, serde_json::Value)>) -> serde_json::Value {
+    group.sort_by_key(|(_, f)| f.get("unproven").is_some());
     let mut framings: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut sources: Vec<String> = Vec::new();
     let mut top_severity = 0u32;
@@ -10229,6 +10263,39 @@ mod tests {
             .collect();
         assert!(sources.contains(&"sink-walk"));
         assert!(sources.contains(&"graph-walk"));
+    }
+
+    /// A finding two walks file at one place is unproven only when both
+    /// say so, and the proven one is the record kept.
+    #[test]
+    fn dedup_keeps_the_unproven_mark_only_when_every_input_has_it() {
+        let finding = |id: &str, unproven: Option<&str>| {
+            let mut f = serde_json::json!({
+                "stable_id": id, "framing": ["injection"], "tier": "LOW",
+                "location": {"file": "a.php", "line_start": 7}
+            });
+            if let Some(why) = unproven {
+                f["unproven"] = serde_json::json!(why);
+                crate::commands::lyrik_ledger::stamp_unproven(&mut f);
+            }
+            f
+        };
+        let merge = |second: Option<&str>| {
+            let (merged, _) = super::dedup_findings(vec![
+                (
+                    Some("sink-walk".into()),
+                    finding("open::a.php:7", Some("outside check")),
+                ),
+                (Some("chain-walk".into()), finding("shown::a.php:7", second)),
+            ]);
+            merged[0].clone()
+        };
+        let shown = merge(None);
+        assert_eq!(shown["stable_id"], "shown::a.php:7");
+        assert!(shown.get("unproven").is_none() && shown.get("confidence").is_none());
+        let open = merge(Some("not run"));
+        assert_eq!(open["unproven"], "outside check");
+        assert_eq!(open["confidence"], "low");
     }
 
     #[test]

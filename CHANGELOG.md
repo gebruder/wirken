@@ -12,9 +12,11 @@ tagged.
 
 ### Changed
 
-- Lyrik: every claim a walk registers ends with a staged finding or a recorded
-  reason. A walk is asked once about the claims it left open, and
-  `findings.json` lists the ones it dropped under `claims_dropped`
+- Lyrik: a walk drops a claim it registered only by citing the line of the
+  repository that defeats it or the staged finding it repeats. Any other claim is
+  reported as a finding with `unproven` and `confidence` `low`. A walk is asked
+  once about the claims it left open, and `findings.json` lists the ones it
+  dropped under `claims_dropped`
   ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
 - Lyrik: a finding of a site's own kind that the lifetime review stages on its
   line decides the site's state in place of a clearance, and the review is asked

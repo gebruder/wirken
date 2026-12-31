@@ -983,10 +983,9 @@ fn staging_section(walk_name: &str) -> String {
          `\"differs_from\": \"<record id>\"` and `\"how\": \"<one sentence on how it \
          differs>\"`; that is accepted and recorded. A finding staged at a refused \
          place without that is refused again when the run's results are put together.\n\
-         - End every claim you register: with its finding, or, when the code rules it out, \
-         with `claims/claim-NNN.dropped.json` holding `{{\"reason\": \"<what in the code \
-         rules it out, with file and line>\"}}`. The runner asks about a claim left with \
-         neither.\n{}",
+         - End every claim you register. {} The runner asks about a claim left \
+         open.\n{}",
+        super::lyrik_ledger::CLAIM_ENDINGS,
         super::lyrik_cexec::driver_section(walk_name)
     )
 }

@@ -602,6 +602,12 @@ pub struct DroppedClaim {
     pub reason: String,
     /// `walk` when the reason is the walk's, `runner` when it gave none.
     pub by: &'static str,
+    /// The line of the target, `<file>:<line>`, the walk cited against it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defeated_by: Option<String>,
+    /// The staged finding it repeats, `<class>::<file>:<line>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<String>,
 }
 
 /// The claims under `<walk_dir>/claims/` the runner did not refuse, in
@@ -642,8 +648,12 @@ fn registered_claims(walk_dir: &Path) -> Vec<RegisteredClaim> {
 /// What `walk_dir` holds staged: its findings, its rejections, and the
 /// findings the ledger refused.
 fn staged_in(walk_dir: &Path) -> Vec<StagedAt> {
+    staged_from(walk_dir, &["findings", "rejections", "ledger-refused"])
+}
+
+fn staged_from(walk_dir: &Path, subs: &[&str]) -> Vec<StagedAt> {
     let mut out = Vec::new();
-    for sub in ["findings", "rejections", "ledger-refused"] {
+    for sub in subs {
         for e in std::fs::read_dir(walk_dir.join(sub))
             .into_iter()
             .flatten()
@@ -712,42 +722,148 @@ fn unanswered_claims(claims: Vec<RegisteredClaim>, staged: &[StagedAt]) -> Vec<R
     open
 }
 
-/// The walk's reason for dropping a claim, where it gave one.
-fn dropped_reason(walk_dir: &Path, stem: &str) -> Option<String> {
+/// The walk's record of dropping a claim, where it wrote one with a reason.
+fn drop_record(walk_dir: &Path, stem: &str) -> Option<(String, Value)> {
     let path = walk_dir.join(format!("claims/{stem}.dropped.json"));
-    super::lyrik_walks::read_staged_json(&path)
-        .ok()?
-        .get("reason")?
-        .as_str()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(str::to_string)
+    let v = super::lyrik_walks::read_staged_json(&path).ok()?;
+    let reason = v.get("reason")?.as_str()?.trim();
+    (!reason.is_empty()).then(|| (reason.to_string(), v.clone()))
+}
+
+/// The text of `line` of `file`, a path inside `target`.
+fn target_line(target: &Path, file: &str, line: u64) -> Option<String> {
+    let root = target.canonicalize().ok()?;
+    let path = root.join(file).canonicalize().ok()?;
+    if Path::new(file).is_absolute() || !path.starts_with(&root) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
+    let n = usize::try_from(line).ok()?.checked_sub(1)?;
+    text.lines().nth(n).map(str::to_string)
+}
+
+/// The line `defeated_by` cites, `<file>:<line>`, or why the runner cannot
+/// place it. The quote has to be on that line of the target.
+fn cited_against(target: &Path, drop: &Value) -> Result<String, String> {
+    let Some(cite) = drop.get("defeated_by") else {
+        return Err("it cites no line in `defeated_by`".to_string());
+    };
+    let file = cite.get("file").and_then(Value::as_str).unwrap_or_default();
+    let line = cite.get("line").and_then(Value::as_u64).unwrap_or(0);
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let quote = squash(
+        cite.get("quote")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    match target_line(target, file, line) {
+        None => Err(format!(
+            "`defeated_by` {file}:{line} is no line of the repository"
+        )),
+        Some(text) if quote.is_empty() || !squash(&text).contains(&quote) => Err(format!(
+            "the quote in `defeated_by` is not on {file}:{line}"
+        )),
+        Some(_) => Ok(format!("{file}:{line}")),
+    }
+}
+
+/// The findings every walk of the run staged, by the run's staging
+/// directory.
+fn staged_by_all(staging: &Path) -> Vec<StagedAt> {
+    let mut walks: Vec<std::path::PathBuf> = std::fs::read_dir(staging)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    walks.sort();
+    walks
+        .iter()
+        .flat_map(|w| staged_from(w, &["findings", "ledger-refused"]))
+        .collect()
+}
+
+/// How an unanswered claim ends.
+#[derive(Debug, Clone, PartialEq)]
+enum Ending {
+    /// Ruled out by this line of the target.
+    Defeated(String, String),
+    /// Repeats this staged finding.
+    Repeats(String, String),
+    /// Neither: the walk's reason, where it gave one, and what it lacks.
+    Unproven(Option<String>, String),
+}
+
+fn ending(target: &Path, walk_dir: &Path, c: &RegisteredClaim, all: &[StagedAt]) -> Ending {
+    let near = |file: &str, line: u64| {
+        all.iter()
+            .find(|s| s.file == file && s.line.abs_diff(line) <= LINE_WINDOW)
+            .map(|s| format!("{}::{}:{}", s.class, s.file, s.line))
+    };
+    let drop = drop_record(walk_dir, &c.stem);
+    let reason = drop.as_ref().map(|(r, _)| r.clone());
+    let named = drop
+        .as_ref()
+        .and_then(|(_, v)| StagedAt::from_id(v.get("same_as")?.as_str()?))
+        .and_then(|at| near(&at.file, at.line));
+    let lacks = match &drop {
+        None => "no finding and no reason".to_string(),
+        Some((r, v)) => match cited_against(target, v) {
+            Ok(at) => return Ending::Defeated(r.clone(), at),
+            Err(why) => why,
+        },
+    };
+    match named.or_else(|| near(&c.file, c.line)) {
+        Some(id) => Ending::Repeats(
+            reason.unwrap_or_else(|| "a staged finding has its place".to_string()),
+            id,
+        ),
+        None => Ending::Unproven(reason, lacks),
+    }
 }
 
 /// The turn that asks a walk about each claim it registered and left with
-/// no finding and no reason. `None` when there is none.
-pub fn open_claims_prompt(walk_dir: &Path, walk: &str, run_id: &str) -> Option<String> {
-    let open: Vec<RegisteredClaim> =
-        unanswered_claims(registered_claims(walk_dir), &staged_in(walk_dir))
-            .into_iter()
-            .filter(|c| dropped_reason(walk_dir, &c.stem).is_none())
-            .collect();
-    if open.is_empty() {
+/// no finding, no line cited against it and no staged finding it repeats.
+/// `None` when there is none.
+pub fn open_claims_prompt(
+    target: &Path,
+    walk_dir: &Path,
+    walk: &str,
+    run_id: &str,
+) -> Option<String> {
+    let all = walk_dir.parent().map(staged_by_all).unwrap_or_default();
+    let list: String = unanswered_claims(registered_claims(walk_dir), &staged_in(walk_dir))
+        .into_iter()
+        .filter_map(|c| match ending(target, walk_dir, &c, &all) {
+            Ending::Unproven(_, lacks) => Some(format!(
+                "- `{}`: `{}` at `{}:{}`: {lacks}\n",
+                c.stem, c.class, c.file, c.line
+            )),
+            _ => None,
+        })
+        .collect();
+    if list.is_empty() {
         return None;
     }
-    let list: String = open
-        .iter()
-        .map(|c| format!("- `{}`: `{}` at `{}:{}`\n", c.stem, c.class, c.file, c.line))
-        .collect();
     Some(format!(
-        "You registered the claims below in {walk} and staged no finding for them. End each one \
-         now. If the defect stands, stage its finding under \
-         `.lyrik/state/runs/{run_id}/staging/{walk}/findings/`. If the code rules it out, write \
-         `.lyrik/state/runs/{run_id}/staging/{walk}/claims/<claim>.dropped.json` with \
-         `{{\"reason\": \"<what in the code rules it out, with file and line>\"}}`. If you staged it \
-         under another line, say which in the reason. Do not start new work.\n\n{list}"
+        "You registered the claims below in {walk} and they are still open. End each one now, \
+         under `.lyrik/state/runs/{run_id}/staging/{walk}/`. {CLAIM_ENDINGS} A claim you leave \
+         open is reported as an unproven finding. Do not start new work.\n\n{list}"
     ))
 }
+
+/// The ways a claim ends, as a walk is told them.
+pub const CLAIM_ENDINGS: &str = "If the defect stands, stage its finding. If a line of this \
+     repository defeats it, write `claims/<claim>.dropped.json` with `{\"reason\": \"<how that \
+     line defeats it>\", \"defeated_by\": {\"file\", \"line\", \"quote\"}}`, the quote copied from \
+     that line. If it repeats a finding already staged, or you registered it on the wrong line, \
+     write `{\"reason\": \"<why>\", \"same_as\": \"<class>::<file>:<line>\"}` naming that finding. \
+     If you would drop it because something you cannot see may stop it, a check outside the \
+     repository or code you did not read, that does not rule it out: stage its finding, complete, \
+     with one more field, `\"unproven\": \"<what may stop it>\"`. A defect you traced in the code \
+     is not unproven because nothing ran it or because you do not know how it is deployed: stage \
+     it without the field.";
 
 /// Every claim of `walk` that ended with no staged record, with the walk's
 /// reason, or `otherwise` where it gave none. `staged` is what the walk
@@ -769,18 +885,123 @@ pub fn dropped_claims(
     unanswered_claims(registered_claims(walk_dir), staged)
         .into_iter()
         .map(|c| {
-            let given = dropped_reason(walk_dir, &c.stem);
-            DroppedClaim {
-                walk: walk.to_string(),
-                claim: format!("{}.json", c.stem),
-                class: c.class,
-                file: c.file,
-                line: c.line,
-                by: if given.is_some() { "walk" } else { "runner" },
-                reason: given.unwrap_or_else(|| otherwise.to_string()),
-            }
+            let given = drop_record(walk_dir, &c.stem).map(|(r, _)| r);
+            dropped(walk, c, given, otherwise)
         })
         .collect()
+}
+
+fn dropped(walk: &str, c: RegisteredClaim, given: Option<String>, otherwise: &str) -> DroppedClaim {
+    DroppedClaim {
+        walk: walk.to_string(),
+        claim: format!("{}.json", c.stem),
+        class: c.class,
+        file: c.file,
+        line: c.line,
+        by: if given.is_some() { "walk" } else { "runner" },
+        reason: given.unwrap_or_else(|| otherwise.to_string()),
+        defeated_by: None,
+        same_as: None,
+    }
+}
+
+/// End every open claim of `walk`: dropped where a line of the target or a
+/// staged finding ends it, and otherwise staged as a finding marked
+/// `unproven` with the walk's reason. Returns the dropped claims and the
+/// ones staged. A claim `settled` names, or at a place that is no line of
+/// the target, is dropped.
+pub fn end_open_claims(
+    target: &Path,
+    walk_dir: &Path,
+    walk: &str,
+    settled: &dyn Fn(&str, u64) -> bool,
+    otherwise: &str,
+) -> std::io::Result<(Vec<DroppedClaim>, Vec<DroppedClaim>)> {
+    let all = walk_dir.parent().map(staged_by_all).unwrap_or_default();
+    let (mut out, mut unproven) = (Vec::new(), Vec::new());
+    for c in unanswered_claims(registered_claims(walk_dir), &staged_in(walk_dir)) {
+        let quote = target_line(target, &c.file, c.line);
+        match ending(target, walk_dir, &c, &all) {
+            Ending::Defeated(reason, at) => out.push(DroppedClaim {
+                defeated_by: Some(at),
+                ..dropped(walk, c, Some(reason), otherwise)
+            }),
+            Ending::Repeats(reason, id) => {
+                let given = drop_record(walk_dir, &c.stem).map(|(r, _)| r);
+                out.push(DroppedClaim {
+                    same_as: Some(id),
+                    ..dropped(walk, c, given, &reason)
+                });
+            }
+            Ending::Unproven(given, _) if settled(&c.file, c.line) => {
+                out.push(dropped(walk, c, given, "the site's state decides it"));
+            }
+            Ending::Unproven(given, _) => {
+                let Some(quote) = quote else {
+                    out.push(dropped(
+                        walk,
+                        c,
+                        given,
+                        "it names no line of the repository",
+                    ));
+                    continue;
+                };
+                let stem = c.stem.clone();
+                let d = dropped(walk, c, given, otherwise);
+                let dir = walk_dir.join("findings");
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(
+                    dir.join(format!("finding-unproven-{stem}.json")),
+                    serde_json::to_string_pretty(&unproven_finding(&d, quote.trim()))?,
+                )?;
+                unproven.push(d);
+            }
+        }
+    }
+    Ok((out, unproven))
+}
+
+/// The finding the runner stages for a claim left unproven.
+fn unproven_finding(d: &DroppedClaim, quote: &str) -> Value {
+    let id = format!("{}::{}:{}", d.class, d.file, d.line);
+    serde_json::json!({
+        "id": id,
+        "stable_id": id,
+        "framing": [d.class],
+        "location": {"file": d.file, "line_start": d.line, "quote": quote},
+        "title": format!("Unproven {} at {}:{}", d.class.replace('_', " "), d.file, d.line),
+        "summary": format!(
+            "{} registered this claim and neither staged a finding for it nor cited a line of \
+             the repository that defeats it. {}: {}",
+            d.walk,
+            if d.by == "walk" { "Its reason" } else { "The runner's note" },
+            d.reason
+        ),
+        "tier": "LOW",
+        "unproven": d.reason,
+    })
+}
+
+/// Give a finding marked `unproven` low confidence. A mark that is not a
+/// reason in words is taken off.
+pub fn stamp_unproven(f: &mut Value) {
+    let Some(obj) = f.as_object_mut() else { return };
+    let Some(mark) = obj.remove("unproven") else {
+        return;
+    };
+    if let Some(why) = mark.as_str().map(str::trim).filter(|w| !w.is_empty()) {
+        obj.insert("unproven".to_string(), serde_json::json!(why));
+        obj.insert("confidence".to_string(), serde_json::json!("low"));
+    }
+}
+
+/// Take the `unproven` mark off a finding.
+pub fn clear_unproven(f: &mut Value) {
+    if let Some(obj) = f.as_object_mut()
+        && obj.remove("unproven").is_some()
+    {
+        obj.remove("confidence");
+    }
 }
 
 /// The class, file and line a claim names, in either of its shapes.
@@ -1861,16 +2082,100 @@ mod tests {
                 ("claim-004.json", "runner", "none given"),
             ]
         );
-        let ask = open_claims_prompt(&dir, "sink-walk", "r1").unwrap();
-        assert!(ask.contains("`claim-004`: `xss` at `a.js:200`"), "{ask}");
-        assert!(!ask.contains("claim-002"), "{ask}");
         // The record of a drop is not itself a claim to answer.
         let answered = answer_claims(&dir, "sink-walk", &[], "ledger").unwrap();
         assert_eq!(answered.len(), 4);
-        write(
-            "claims/claim-004.dropped.json",
-            json!({"reason": "a.js:199 escapes it"}),
+    }
+
+    /// A claim is dropped only by a line of the target that carries the
+    /// quote, or by the staged finding it repeats. Any other is asked about
+    /// once and then staged as an unproven finding with the walk's reason.
+    #[test]
+    fn a_claim_no_line_defeats_ends_as_an_unproven_finding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("t");
+        std::fs::create_dir_all(&target).unwrap();
+        let src: Vec<String> = (1..=100).map(|n| format!("  call_{n}(x);")).collect();
+        std::fs::write(target.join("a.js"), src.join("\n")).unwrap();
+        std::fs::write(tmp.path().join("outside.js"), "guard();").unwrap();
+        let staging = tmp.path().join("staging");
+        let dir = staging.join("sink-walk");
+        for d in [dir.join("claims"), staging.join("chain-walk/findings")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        let drop = |n: u64, v: Value| write(&format!("claims/claim-00{n}.dropped.json"), v);
+        for (n, line) in [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+            (4, 40),
+            (5, 50),
+            (6, 60),
+            (7, 900),
+            (8, 80),
+        ] {
+            write(
+                &format!("claims/claim-00{n}.json"),
+                json!({"class": "sql_injection", "file": "a.js", "line": line}),
+            );
+        }
+        let cite = |file: &str, line: u64, quote: &str| json!({"file": file, "line": line, "quote": quote});
+        drop(
+            1,
+            json!({"reason": "escaped", "defeated_by": cite("a.js", 9, "call_9(x);")}),
         );
-        assert_eq!(open_claims_prompt(&dir, "sink-walk", "r1"), None);
+        drop(2, json!({"reason": "the validator is an outside library"}));
+        drop(
+            3,
+            json!({"reason": "guarded", "defeated_by": cite("a.js", 9, "call_8(x);")}),
+        );
+        drop(
+            4,
+            json!({"reason": "wrong line", "same_as": "auth::a.js:70"}),
+        );
+        drop(
+            5,
+            json!({"reason": "guarded", "defeated_by": cite("../outside.js", 1, "guard();")}),
+        );
+        std::fs::write(
+            staging.join("chain-walk/findings/finding-001.json"),
+            json!({"stable_id": "auth::a.js:70", "framing": ["auth"],
+                   "location": {"file": "a.js", "line_start": 70}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let ask = open_claims_prompt(&target, &dir, "sink-walk", "r1").unwrap();
+        for open in ["002", "003", "005", "006", "007", "008"] {
+            assert!(ask.contains(&format!("`claim-{open}`")), "{open}: {ask}");
+        }
+        for ended in ["`claim-001`", "`claim-004`"] {
+            assert!(!ask.contains(ended), "{ended}: {ask}");
+        }
+
+        let settled = |_: &str, line: u64| line == 80;
+        let (dropped, unproven) =
+            end_open_claims(&target, &dir, "sink-walk", &settled, "none given").unwrap();
+        let lines = |ds: &[DroppedClaim]| ds.iter().map(|d| d.line).collect::<Vec<_>>();
+        assert_eq!(lines(&dropped), [10, 40, 900, 80]);
+        assert_eq!(dropped[0].defeated_by.as_deref(), Some("a.js:9"));
+        assert_eq!(dropped[1].same_as.as_deref(), Some("auth::a.js:70"));
+        assert_eq!(lines(&unproven), [20, 30, 50, 60]);
+        let mut f = super::super::lyrik_walks::read_staged_json(
+            &dir.join("findings/finding-unproven-claim-002.json"),
+        )
+        .unwrap();
+        assert_eq!(f["stable_id"], "sql_injection::a.js:20");
+        assert_eq!(f["location"]["quote"], "call_20(x);");
+        stamp_unproven(&mut f);
+        assert_eq!(f["confidence"], "low");
+        assert_eq!(f["unproven"], "the validator is an outside library");
+        clear_unproven(&mut f);
+        assert!(f.get("confidence").is_none() && f.get("unproven").is_none());
+        assert_eq!(
+            open_claims_prompt(&target, &dir, "sink-walk", "r1").map(|a| a.contains("claim-002")),
+            Some(false)
+        );
     }
 }
