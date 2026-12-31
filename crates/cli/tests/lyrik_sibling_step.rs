@@ -1,4 +1,4 @@
-//! After a per-walk run's findings are merged, the runner lists the other
+//! With `siblings.run` on, after a per-walk run's findings are merged, the runner lists the other
 //! routes, methods and branches beside each finding in a PHP or JavaScript
 //! file and asks a model with no tools which have the same flaw. Each one
 //! is added to the report as a variant of the finding.
@@ -135,7 +135,7 @@ fn a_sibling_with_the_same_flaw_is_added_as_a_variant() {
     ]});
     let (findings, received, report, (code, text)) = run(
         "siblings",
-        serde_json::json!({}),
+        serde_json::json!({"siblings": {"run": true}}),
         vec![say("I cannot tell."), say(answer)],
     );
     assert_eq!(findings.len(), 2, "{report}");
@@ -167,18 +167,28 @@ fn a_sibling_with_the_same_flaw_is_added_as_a_variant() {
 }
 
 #[test]
-fn the_step_can_be_turned_off_and_a_lost_model_adds_nothing() {
+fn the_step_is_off_by_default_and_a_lost_model_adds_nothing() {
     for (id, config, says) in [
         (
             "off",
             serde_json::json!({"siblings": {"run": false}}),
             false,
         ),
-        ("gone", serde_json::json!({}), true),
+        ("default", serde_json::json!({}), false),
+        ("gone", serde_json::json!({"siblings": {"run": true}}), true),
     ] {
         let (findings, received, report, _) = run(id, config, vec![]);
         assert_eq!(findings.len(), 1, "{id}: {report}");
         assert_eq!(received.len(), 3, "{id}: {report}");
-        assert_eq!(report.contains("sibling step:"), says, "{id}: {report}");
+        assert_eq!(
+            report.contains("sibling step: off (siblings.run is not true in the run config)"),
+            !says,
+            "{id}: {report}"
+        );
+        assert_eq!(
+            report.contains("0 variant(s) added"),
+            says,
+            "{id}: {report}"
+        );
     }
 }

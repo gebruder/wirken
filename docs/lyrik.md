@@ -1201,6 +1201,9 @@ fixture replay neither read nor write it. Delete the inputs directory's
 
 ## The sibling step
 
+The step is off by default. `"siblings": { "run": true }` in the run config turns
+it on, and the run's output says when it is off.
+
 After a per-walk run's findings are merged, the runner lists the siblings of
 each finding's place in a PHP or JavaScript file, without a model:
 
@@ -1225,11 +1228,10 @@ with siblings has a `lyrik.siblings.completed` row. The calls count toward the
 run's cost under the step `siblings`. In SARIF `variant_of` is in the result's
 `lyrik` properties.
 
-`"siblings": { "run": false }` in the run config turns the step off.
-
 ## The impact step
 
-After the sibling step, and before the fix step, the runner
+After a per-walk run's findings are merged, and any variants of the sibling step
+added, the runner, before the fix step,
 sends each finding to the run's model once more, with no tools: what the finding
 states and the functions it cites. The model traces what happens after the
 defect fires. Where the trace shows an effect the finding does not state (memory

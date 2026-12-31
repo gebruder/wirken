@@ -1,4 +1,5 @@
-//! The sibling step: after the findings are merged, the runner lists the
+//! The sibling step, off unless the run config turns it on: after the
+//! findings are merged, the runner lists the
 //! siblings of each finding's place in a PHP or JavaScript file, with no
 //! model involved, and one model call per finding, with no tools, says
 //! which of them have the same flaw. Each is added as a finding at the
@@ -516,9 +517,9 @@ fn holds(s: &Sibling, file: &str, of: &str, f: &Value) -> bool {
 }
 
 /// `siblings.run` from `.lyrik/config.json`: whether the step runs. Only a
-/// literal `false` turns it off.
+/// literal `true` turns it on.
 pub fn step_on(config: &Value) -> bool {
-    config.pointer("/siblings/run").and_then(Value::as_bool) != Some(false)
+    config.pointer("/siblings/run").and_then(Value::as_bool) == Some(true)
 }
 
 /// Read the model's reply: its entries for the siblings it says have the
@@ -707,9 +708,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_literal_false_turns_the_step_off() {
-        assert!(step_on(&json!({})));
-        assert!(step_on(&json!({"siblings": {"run": "no"}})));
+    fn only_a_literal_true_turns_the_step_on() {
+        assert!(!step_on(&json!({})));
+        assert!(!step_on(&json!({"siblings": {"run": "yes"}})));
         assert!(!step_on(&json!({"siblings": {"run": false}})));
+        assert!(step_on(&json!({"siblings": {"run": true}})));
     }
 }

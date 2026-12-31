@@ -3498,6 +3498,11 @@ async fn dispatch_via_agent_runtime(
         let lanes = &mut run_verify_meta.lanes;
         if super::lyrik_siblings::step_on(config) {
             dispatch_siblings(&asking, expected_findings, lanes, audit).await?;
+        } else {
+            println!(
+                "sibling step: off (siblings.run is not true in the run config); no variants are \
+                 added"
+            );
         }
         if super::lyrik_impact::step_on(config) {
             dispatch_impact(&asking, expected_findings, lanes, audit).await?;
