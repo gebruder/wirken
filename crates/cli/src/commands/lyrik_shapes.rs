@@ -65,17 +65,17 @@ pub fn facts(target: &Path) -> Facts {
 }
 
 /// `s` from byte `i`, empty where `i` is past the end or inside a character.
-fn from(s: &str, i: usize) -> &str {
+pub(super) fn from(s: &str, i: usize) -> &str {
     s.get(i..).unwrap_or_default()
 }
 
 /// `s` up to byte `i`.
-fn upto(s: &str, i: usize) -> &str {
+pub(super) fn upto(s: &str, i: usize) -> &str {
     s.get(..i).unwrap_or_default()
 }
 
 /// `s` from byte `a` up to byte `b`.
-fn span(s: &str, a: usize, b: usize) -> &str {
+pub(super) fn span(s: &str, a: usize, b: usize) -> &str {
     s.get(a..b).unwrap_or_default()
 }
 

@@ -13,6 +13,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::lyrik_shapes::{from, span, upto};
+
 /// The system prompt of the step's agents.
 pub const INSTRUCTIONS: &str = r#"You check whether a reported security flaw also exists in the siblings of the place it was reported at. You are given the finding, the code it is reported in, and its siblings: the other routes, methods, handlers or branches registered or declared beside it in the same file. Take the reported flaw as given.
 
@@ -92,7 +94,7 @@ fn tokens(text: &str, lang: Lang) -> Vec<Tok<'_>> {
     };
     if lang == Lang::Php {
         i = code_after(0);
-        line += text[..i].matches('\n').count();
+        line += upto(text, i).matches('\n').count();
     }
     while let Some(c) = at(i).chars().next() {
         let rest = at(i);
@@ -125,12 +127,12 @@ fn tokens(text: &str, lang: Lang) -> Vec<Tok<'_>> {
                 i + op.map_or(len, |o| o.len())
             };
             out.push(Tok {
-                s: &text[i..end],
+                s: span(text, i, end),
                 line,
             });
             end
         };
-        line += text[i..end].matches('\n').count();
+        line += span(text, i, end).matches('\n').count();
         i = end;
     }
     out
@@ -139,7 +141,7 @@ fn tokens(text: &str, lang: Lang) -> Vec<Tok<'_>> {
 /// The end of the string that opens at `i` with `q`.
 fn closing(text: &str, i: usize, q: char) -> usize {
     let mut escaped = false;
-    for (k, c) in text[i + 1..].char_indices() {
+    for (k, c) in from(text, i + 1).char_indices() {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
@@ -153,7 +155,7 @@ fn closing(text: &str, i: usize, q: char) -> usize {
 /// The end of the regular expression that opens at `i`, or of its line.
 fn closing_regex(text: &str, i: usize) -> usize {
     let (mut escaped, mut class) = (false, false);
-    for (k, c) in text[i + 1..].char_indices() {
+    for (k, c) in from(text, i + 1).char_indices() {
         match c {
             '\n' => return i + 1 + k,
             _ if escaped => escaped = false,

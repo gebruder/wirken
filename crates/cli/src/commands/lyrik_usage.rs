@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::lyrik_lifetime::{Function, Site, SiteKind, functions, mask};
+use super::lyrik_shapes::{from, span, upto};
 
 /// A word, a string or an operator of a C source, with its line.
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +65,7 @@ fn tokens(text: &str) -> Vec<Tok<'_>> {
         } else if c == '#' && starts {
             // The directive, with the lines it goes on over.
             let mut end = find(i, "\n");
-            while end < text.len() && text[..end].trim_end_matches('\r').ends_with('\\') {
+            while end < text.len() && upto(text, end).trim_end_matches('\r').ends_with('\\') {
                 end = find(end + 1, "\n");
             }
             end
@@ -91,12 +92,12 @@ fn tokens(text: &str) -> Vec<Tok<'_>> {
                     .map_or(len, |o| o.len())
             };
             out.push(Tok {
-                s: &text[i..end],
+                s: span(text, i, end),
                 line,
             });
             end
         };
-        line += text[i..end].matches('\n').count();
+        line += span(text, i, end).matches('\n').count();
         i = end;
     }
     out
@@ -533,8 +534,8 @@ impl Place {
 fn place(before: &str, all: &str) -> Option<Place> {
     let low = before.to_ascii_lowercase();
     // The tag the text before is still inside, and its open attribute.
-    if let Some(tag) = low.rfind('<').map(|i| &low[i..])
-        && tag[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+    if let Some(tag) = low.rfind('<').map(|i| from(&low, i))
+        && from(tag, 1).starts_with(|c: char| c.is_ascii_alphabetic())
         && !tag.contains('>')
         && let Some((head, value)) = tag.rsplit_once('=')
         && let Some(quote) = value
@@ -554,7 +555,7 @@ fn place(before: &str, all: &str) -> Option<Place> {
         });
     }
     let tag = all.match_indices('<').any(|(i, _)| {
-        let t = &all[i + 1..];
+        let t = from(all, i + 1);
         t.trim_start_matches('/')
             .starts_with(|c: char| c.is_ascii_alphabetic())
             && t.contains('>')
@@ -580,7 +581,7 @@ fn place(before: &str, all: &str) -> Option<Place> {
     ["http://", "https://", "ftp://"]
         .iter()
         .filter_map(|s| before.rfind(s))
-        .any(|i| !before[i..].contains(char::is_whitespace))
+        .any(|i| !from(before, i).contains(char::is_whitespace))
         .then_some(Place::Url)
 }
 
@@ -612,25 +613,25 @@ fn written<'t, 'a>(callee: &str, args: &[&'t [Tok<'a>]]) -> Vec<(Place, &'t [Tok
             return out;
         };
         let mut arg = k;
-        let mut from = 0;
+        let mut next = 0;
         while let Some(i) = format
-            .get(from..)
+            .get(next..)
             .and_then(|f| f.find('%'))
-            .map(|i| from + i)
+            .map(|i| next + i)
         {
-            let spec = &format[i + 1..];
+            let spec = from(&format, i + 1);
             let len = spec
                 .find(|c: char| c == '%' || (c.is_ascii_alphabetic() && !"lhzjt".contains(c)))
                 .unwrap_or(spec.len());
-            let kind = spec[len.min(spec.len())..].chars().next();
-            from = i + 1 + len + kind.map_or(0, char::len_utf8);
+            let kind = from(spec, len.min(spec.len())).chars().next();
+            next = i + 1 + len + kind.map_or(0, char::len_utf8);
             if kind == Some('%') {
                 continue;
             }
-            arg += 1 + spec[..len].matches('*').count();
+            arg += 1 + upto(spec, len).matches('*').count();
             if kind == Some('s')
                 && let Some(value) = args.get(arg)
-                && let Some(p) = place(&format[..i], &format)
+                && let Some(p) = place(upto(&format, i), &format)
             {
                 out.push((p, *value));
             }
