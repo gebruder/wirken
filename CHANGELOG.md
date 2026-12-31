@@ -33,6 +33,11 @@ tagged.
   once about the claims it left open, and `findings.json` lists the ones it
   dropped under `claims_dropped`
   ([lyrik.md](docs/lyrik.md#a-claim-is-registered-before-the-work)).
+- Lyrik: findings at one line are merged only when they name the same kind of
+  defect, and a merged finding keeps each member's location, text and evidence
+  in `merged_from`. A lifetime review site whose defect is filed in another
+  function has its own finding, and the two name each other in `related`
+  ([lyrik.md](docs/lyrik.md#carried-outside-the-schema)).
 - Lyrik: a walk files each defect it names itself, instead of leaving it to
   another walk.
 - Lyrik: a finding of a site's own kind that the lifetime review stages on its

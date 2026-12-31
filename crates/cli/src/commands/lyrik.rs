@@ -3152,6 +3152,7 @@ async fn dispatch_via_agent_runtime(
     // lifetime claim.
     let mut claims_dropped: Vec<super::lyrik_ledger::DroppedClaim> = Vec::new();
     let mut claims_unproven: Vec<super::lyrik_ledger::DroppedClaim> = Vec::new();
+    let mut claims_apart: Vec<super::lyrik_ledger::DroppedClaim> = Vec::new();
     for o in walk_outcomes.iter().flatten() {
         let settled = |file: &str, line: u64| {
             o.walk_name == super::lyrik_lifetime::LIFETIME_WALK
@@ -3172,16 +3173,33 @@ async fn dispatch_via_agent_runtime(
             },
         )
         .context("end the open claims")?;
+        // A listed site the review found the defect at keeps a finding of
+        // its own where the finding it repeats is outside its function.
+        let found = |file: &str, line: u64| {
+            o.walk_name == super::lyrik_lifetime::LIFETIME_WALK
+                && lifetime_settled.iter().flat_map(|s| &s.checks).any(|c| {
+                    c.file == file
+                        && c.line as u64 == line
+                        && c.state == super::lyrik_lifetime::SiteState::Finding
+                })
+        };
+        let (dropped, apart) =
+            super::lyrik_ledger::keep_places(target, &staging, &o.walk_name, dropped, &found)
+                .context("keep the places of repeated findings")?;
+        claims_apart.extend(apart);
         claims_dropped.extend(dropped);
         claims_unproven.extend(unproven);
     }
     for d in &claims_dropped {
         audit.emit("lyrik.claim.dropped", serde_json::to_value(d)?)?;
     }
+    for d in &claims_apart {
+        audit.emit("lyrik.claim.related", serde_json::to_value(d)?)?;
+    }
     for d in &claims_unproven {
         audit.emit("lyrik.claim.unproven", serde_json::to_value(d)?)?;
     }
-    if !claims_unproven.is_empty() {
+    if !claims_unproven.is_empty() || !claims_apart.is_empty() {
         super::lyrik_walks::write_staged_index(&run_dir, &format!(".lyrik/state/runs/{run_id}"))
             .context("write the staged index")?;
     }
@@ -7681,8 +7699,8 @@ async fn dispatch_walks_concurrent(
 /// staging subdirs.
 ///
 /// When `dedup_active` is true (per-walk path), findings sharing a
-/// `(location.file, location.line_start)` key collapse to one
-/// merged record: framings union, tier rises to the highest of the
+/// `(location.file, location.line_start)` key and the kind of defect
+/// ([`super::lyrik_classes`]) collapse to one merged record: framings union, tier rises to the highest of the
 /// inputs, `dedup_disagreement: true` when input tiers differ,
 /// `dedup_sources: [walk_name, ...]` lists every walk that
 /// contributed. When false (one-call path), every staged finding
@@ -7708,6 +7726,9 @@ fn finding_site(f: &serde_json::Value) -> Option<(String, usize)> {
         usize::try_from(loc.get("line_start")?.as_u64()?).ok()?,
     ))
 }
+
+/// A finding's site and the kind of defect it names.
+type FindingAt = ((String, usize), String);
 
 /// For each site, the walks that staged a finding there.
 fn walks_by_site(
@@ -7833,7 +7854,7 @@ fn aggregate_findings_multi(
     let filers = walks_by_site(sources);
     // Each finding kept over an objection, by site: what to record on the
     // finding the merge keeps there.
-    let mut overruled: Vec<((String, usize), serde_json::Value, bool, String)> = Vec::new();
+    let mut overruled: Vec<(FindingAt, serde_json::Value, bool, String)> = Vec::new();
     for (walk_name, source) in sources {
         let counts = walks
             .entry(walk_name.as_deref().unwrap_or(SINGLE_CALL_KEY).to_string())
@@ -8189,7 +8210,8 @@ fn aggregate_findings_multi(
                                 "kept_because": why,
                             }),
                         )?;
-                        overruled.push((site, objections, walks >= 2, why));
+                        let kind = super::lyrik_classes::finding_kind(&parsed).to_string();
+                        overruled.push(((site, kind), objections, walks >= 2, why));
                     }
                     lyrik_brocards::Mode::Pentest => {
                         let rules = lyrik_brocards::distinct_rules(&applied);
@@ -8337,8 +8359,11 @@ fn aggregate_findings_multi(
         let Some(site) = finding_site(f) else {
             continue;
         };
-        let here: Vec<&((String, usize), serde_json::Value, bool, String)> =
-            overruled.iter().filter(|(s, ..)| *s == site).collect();
+        let kind = super::lyrik_classes::finding_kind(f);
+        let here: Vec<&(FindingAt, serde_json::Value, bool, String)> = overruled
+            .iter()
+            .filter(|((s, k), ..)| *s == site && k == kind)
+            .collect();
         if here.is_empty() {
             continue;
         }
@@ -8362,6 +8387,7 @@ fn aggregate_findings_multi(
         }
         stamp_step_records(f, &walk_step_status);
     }
+    link_related(&mut findings);
     let funnel = Funnel {
         merged: MergedFunnel {
             emitted: walks.values().map(|w| w.emitted).sum(),
@@ -8466,6 +8492,49 @@ fn aggregate_findings_multi(
     Ok(funnel)
 }
 
+/// Point `related` at the findings that carry the ids it names, from both
+/// sides. An id no finding carries is taken off.
+fn link_related(findings: &mut [serde_json::Value]) {
+    use serde_json::Value;
+    let id = |f: &Value| f.get("stable_id").and_then(Value::as_str).map(String::from);
+    let mut links: Vec<(usize, usize)> = Vec::new();
+    for (i, f) in findings.iter().enumerate() {
+        for named in f
+            .get("related")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let carries = |g: &Value| {
+                let members = g.get("merged_from").and_then(Value::as_array);
+                g.get("stable_id") == Some(named)
+                    || members
+                        .into_iter()
+                        .flatten()
+                        .any(|m| m.get("stable_id") == Some(named))
+            };
+            if let Some(j) = findings.iter().position(carries).filter(|j| *j != i) {
+                links.extend([(i, j), (j, i)]);
+            }
+        }
+    }
+    let ids: Vec<Option<String>> = findings.iter().map(id).collect();
+    for (i, f) in findings.iter_mut().enumerate() {
+        let to: std::collections::BTreeSet<&String> = links
+            .iter()
+            .filter(|(a, _)| *a == i)
+            .filter_map(|(_, b)| ids.get(*b)?.as_ref())
+            .collect();
+        let Some(obj) = f.as_object_mut() else {
+            continue;
+        };
+        obj.remove("related");
+        if !to.is_empty() {
+            obj.insert("related".to_string(), serde_json::json!(to));
+        }
+    }
+}
+
 /// Stamp merged findings with the combined step-record state of every
 /// contributing walk (`merged_from`). Single-walk findings already
 /// carry their walk's `step_records` object from staging.
@@ -8566,9 +8635,21 @@ fn stamp_evidence(finding: &mut serde_json::Value, reproductions: &[lyrik_replay
             .unwrap_or_default(),
     };
     let (evidence, source) = finding_evidence(&members, reproductions);
+    let each: Vec<&'static str> = members
+        .iter()
+        .map(|m| finding_evidence(std::slice::from_ref(m), reproductions).0)
+        .collect();
     let Some(obj) = finding.as_object_mut() else {
         return;
     };
+    if let Some(merged) = obj
+        .get_mut("merged_from")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (m, evidence) in merged.iter_mut().zip(each) {
+            m["evidence"] = serde_json::json!(evidence);
+        }
+    }
     obj.insert("evidence".to_string(), serde_json::json!(evidence));
     if let Some(r) = source {
         obj.insert(
@@ -8926,8 +9007,9 @@ fn tier_severity(tier: &str) -> u32 {
     }
 }
 
-/// Collapse findings sharing a `(location.file, location.line_start)`
-/// key into one merged record per the dedup contract documented on
+/// Collapse findings that share a `(location.file, location.line_start)`
+/// key and name the same kind of defect into one merged record per the
+/// dedup contract documented on
 /// [`aggregate_findings_multi`]. Also returns how many findings were
 /// folded into another, from the group sizes. Findings without a usable location
 /// key (missing file or line_start) pass through unchanged so a
@@ -8943,7 +9025,10 @@ pub(super) fn dedup_findings(
     let mut passthrough: Vec<serde_json::Value> = Vec::new();
 
     for (walk_name, finding) in tagged {
-        let key = location_key(&finding);
+        let key = location_key(&finding).map(|at| {
+            let kind = super::lyrik_classes::finding_kind(&finding);
+            format!("{kind}::{at}")
+        });
         match key {
             Some(k) => {
                 if !groups.contains_key(&k) {
@@ -8979,13 +9064,13 @@ pub(super) fn dedup_findings(
     (out, collapsed)
 }
 
-/// Merge two or more findings sharing the same location. Framings
+/// Merge two or more findings of one kind at the same location. Framings
 /// collapse to a sorted unique union. Tier rises to the highest of
 /// the inputs; `dedup_disagreement: true` when inputs disagreed.
 /// `dedup_sources` lists each contributing walk name in
-/// first-seen order, and `merged_from` each member's walk and the id
+/// first-seen order, and `merged_from` each member's walk, the id
 /// it gave the finding, which is what that walk's reproductions are
-/// filed under. The first finding's other fields (id,
+/// filed under, and its own location, title, summary and tier. The first finding's other fields (id,
 /// stable_id, summary, etc.) are kept as the canonical record so
 /// downstream consumers still have one stable identifier per
 /// finding. A finding not marked `unproven` comes before one that is, so
@@ -9005,10 +9090,16 @@ fn merge_finding_group(mut group: Vec<(Option<String>, serde_json::Value)>) -> s
     let merged_from: Vec<serde_json::Value> = group
         .iter()
         .filter_map(|(walk, f)| {
-            Some(serde_json::json!({
+            let mut member = serde_json::json!({
                 "walk": walk,
                 "stable_id": f.get("stable_id")?.as_str()?,
-            }))
+            });
+            for k in ["location", "title", "summary", "tier"] {
+                if let Some(v) = f.get(k) {
+                    member[k] = v.clone();
+                }
+            }
+            Some(member)
         })
         .collect();
 
@@ -10574,7 +10665,7 @@ mod tests {
             ),
             (
                 Some("graph-walk".into()),
-                finding("src/a.rs", 10, "injection", "HIGH"),
+                finding("src/a.rs", 10, "idor", "HIGH"),
             ),
         ];
         let merged = dedup_findings(tagged).0;
@@ -10588,7 +10679,7 @@ mod tests {
             .filter_map(|x| x.as_str())
             .collect();
         assert!(framings.contains(&"auth"));
-        assert!(framings.contains(&"injection"));
+        assert!(framings.contains(&"idor"));
         assert_eq!(m.get("tier").and_then(|v| v.as_str()), Some("HIGH"));
         assert_eq!(
             m.get("dedup_disagreement").and_then(|v| v.as_bool()),
@@ -10647,7 +10738,7 @@ mod tests {
             ),
             (
                 Some("graph-walk".into()),
-                finding("src/a.rs", 10, "injection", "HIGH"),
+                finding("src/a.rs", 10, "idor", "HIGH"),
             ),
         ];
         let merged = dedup_findings(tagged).0;
@@ -10658,6 +10749,42 @@ mod tests {
                 .and_then(|v| v.as_bool()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn dedup_keeps_two_kinds_of_defect_at_one_line_apart() {
+        let at = |walk: &str, class: &str| {
+            (
+                Some(walk.to_string()),
+                finding("src/a.c", 10, class, "HIGH"),
+            )
+        };
+        let (merged, collapsed) = dedup_findings(vec![
+            at("doc-walk", "null_dereference"),
+            at("sink-walk", "auth"),
+            at("graph-walk", "null_pointer_dereference"),
+        ]);
+        assert_eq!((merged.len(), collapsed), (2, 1));
+        assert_eq!(merged[0]["stable_id"], "null_dereference::src/a.c:10");
+        assert_eq!(merged[0]["merged_from"][1]["location"]["line_start"], 10);
+        assert_eq!(merged[1]["stable_id"], "auth::src/a.c:10");
+        assert!(merged[1].get("merged_from").is_none());
+    }
+
+    #[test]
+    fn related_findings_name_each_other_and_an_unknown_id_is_taken_off() {
+        let mut fs = vec![
+            finding("a.c", 9, "auth", "LOW"),
+            finding("a.h", 3, "auth", "LOW"),
+            finding("b.c", 1, "auth", "LOW"),
+        ];
+        fs[0]["merged_from"] = serde_json::json!([{"walk": "w", "stable_id": "idor::a.c:9"}]);
+        fs[1]["related"] = serde_json::json!(["idor::a.c:9"]);
+        fs[2]["related"] = serde_json::json!(["auth::gone.c:1"]);
+        super::link_related(&mut fs);
+        assert_eq!(fs[0]["related"], serde_json::json!(["auth::a.h:3"]));
+        assert_eq!(fs[1]["related"], serde_json::json!(["auth::a.c:9"]));
+        assert!(fs[2].get("related").is_none());
     }
 
     #[test]
@@ -10720,27 +10847,17 @@ mod tests {
                 }),
             };
         let reproductions = vec![
-            repro(
-                "sink-walk",
-                "provenance_collapse::agent.py:43",
-                "static_confirmed",
-                vec![],
-            ),
-            repro(
-                "chain-walk",
-                "injection::agent.py:43",
-                "observed",
-                vec![39, 43],
-            ),
+            repro("sink-walk", "auth::agent.py:43", "static_confirmed", vec![]),
+            repro("chain-walk", "idor::agent.py:43", "observed", vec![39, 43]),
         ];
         let tagged = vec![
             (
                 Some("sink-walk".to_string()),
-                finding("agent.py", 43, "provenance_collapse", "HIGH"),
+                finding("agent.py", 43, "auth", "HIGH"),
             ),
             (
                 Some("chain-walk".to_string()),
-                finding("agent.py", 43, "injection", "HIGH"),
+                finding("agent.py", 43, "idor", "HIGH"),
             ),
         ];
         let mut merged = dedup_findings(tagged).0;
@@ -10749,18 +10866,24 @@ mod tests {
         assert_eq!(
             f["merged_from"],
             serde_json::json!([
-                {"walk": "sink-walk", "stable_id": "provenance_collapse::agent.py:43"},
-                {"walk": "chain-walk", "stable_id": "injection::agent.py:43"},
+                {"walk": "sink-walk", "stable_id": "auth::agent.py:43",
+                 "location": {"file": "agent.py", "line_start": 43},
+                 "title": "stub", "summary": "stub", "tier": "HIGH"},
+                {"walk": "chain-walk", "stable_id": "idor::agent.py:43",
+                 "location": {"file": "agent.py", "line_start": 43},
+                 "title": "stub", "summary": "stub", "tier": "HIGH"},
             ])
         );
         super::stamp_evidence(&mut f, &reproductions);
-        assert_eq!(f["stable_id"], "provenance_collapse::agent.py:43");
+        assert_eq!(f["stable_id"], "auth::agent.py:43");
         assert_eq!(f["evidence"], "observed", "{f}");
+        assert_eq!(f["merged_from"][0]["evidence"], "static_confirmed");
+        assert_eq!(f["merged_from"][1]["evidence"], "observed");
         assert_eq!(
             f["evidence_source"],
             serde_json::json!({
                 "walk": "chain-walk",
-                "stable_id": "injection::agent.py:43",
+                "stable_id": "idor::agent.py:43",
                 "reproduction": "repro-001.json",
                 "execution": {
                     "cited_file": "agent.py", "cited_line": 43,
@@ -10774,7 +10897,7 @@ mod tests {
         // Only the weaker source: static_confirmed, and said to be its.
         let mut weaker = dedup_findings(vec![(
             Some("sink-walk".to_string()),
-            finding("agent.py", 43, "provenance_collapse", "HIGH"),
+            finding("agent.py", 43, "auth", "HIGH"),
         )])
         .0
         .remove(0);
@@ -11924,7 +12047,7 @@ mod tests {
         write_finding(
             &graph_dir,
             "finding-001.json",
-            &finding("src/a.rs", 10, "injection", "HIGH"),
+            &finding("src/a.rs", 10, "idor", "HIGH"),
         );
 
         let dest = tmp.path().join("findings.json");
@@ -11970,7 +12093,7 @@ mod tests {
             .filter_map(|x| x.as_str())
             .collect();
         assert!(framings.contains(&"auth"));
-        assert!(framings.contains(&"injection"));
+        assert!(framings.contains(&"idor"));
         let sources_arr: Vec<&str> = merged
             .get("dedup_sources")
             .and_then(|v| v.as_array())
@@ -12081,7 +12204,7 @@ mod tests {
             "detection_source".to_string(),
             serde_json::json!("static_prescreen"),
         );
-        let mut b = finding("src/a.rs", 10, "injection", "HIGH");
+        let mut b = finding("src/a.rs", 10, "idor", "HIGH");
         b.as_object_mut().unwrap().insert(
             "detection_source".to_string(),
             serde_json::json!("model_reasoning"),
@@ -12110,7 +12233,7 @@ mod tests {
     fn dedup_keeps_the_surviving_records_threat_model() {
         let a = with_threat_model(finding("src/a.rs", 10, "auth", "MEDIUM"), "local user");
         let b = with_threat_model(
-            finding("src/a.rs", 10, "injection", "HIGH"),
+            finding("src/a.rs", 10, "idor", "HIGH"),
             "unauthenticated peer",
         );
         let (merged, collapsed) = dedup_findings(vec![
@@ -12135,9 +12258,9 @@ mod tests {
         // The surviving record has none. The first member that has one
         // supplies it, skipping any member without one.
         let a = finding("src/a.rs", 10, "auth", "MEDIUM");
-        let b = finding("src/a.rs", 10, "injection", "HIGH");
+        let b = finding("src/a.rs", 10, "idor", "HIGH");
         let c = with_threat_model(finding("src/a.rs", 10, "auth", "LOW"), "local user");
-        let d = with_threat_model(finding("src/a.rs", 10, "injection", "LOW"), "remote peer");
+        let d = with_threat_model(finding("src/a.rs", 10, "idor", "LOW"), "remote peer");
         let merged = dedup_findings(vec![
             (Some("sink-walk".into()), a),
             (Some("graph-walk".into()), b),
@@ -12171,7 +12294,7 @@ mod tests {
             "detection_source".to_string(),
             serde_json::json!("static_prescreen"),
         );
-        let mut b = finding("src/a.rs", 10, "injection", "HIGH");
+        let mut b = finding("src/a.rs", 10, "idor", "HIGH");
         b.as_object_mut().unwrap().insert(
             "detection_source".to_string(),
             serde_json::json!("static_prescreen"),
@@ -13095,7 +13218,7 @@ mod tests {
         write_finding(
             &graph,
             "finding-001.json",
-            &finding("src/a.rs", 10, "injection", "MEDIUM"),
+            &finding("src/a.rs", 10, "idor", "MEDIUM"),
         );
         write_finding(
             &graph,

@@ -141,6 +141,9 @@ struct Finding {
     /// The finding the runner found this one beside.
     #[serde(default)]
     variant_of: Option<String>,
+    /// The findings of the same defect at other places.
+    #[serde(default)]
+    related: Vec<String>,
     #[serde(default)]
     rung: Option<RungInput>,
     #[serde(default)]
@@ -589,6 +592,9 @@ fn build_result(f: &Finding, run_id: &str) -> SarifResult {
     }
     if let Some(parent) = &f.variant_of {
         lyrik_props["variant_of"] = serde_json::json!(parent);
+    }
+    if !f.related.is_empty() {
+        lyrik_props["related"] = serde_json::json!(f.related);
     }
     let mut top_props = serde_json::Map::new();
     if let Some(cvss) = &f.cvss_v4 {

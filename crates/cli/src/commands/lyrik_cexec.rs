@@ -3769,6 +3769,22 @@ pub fn stamp_executed(finding: &mut serde_json::Value, executed: &[Executed]) {
     let Some(obj) = finding.as_object_mut() else {
         return;
     };
+    if let Some(merged) = obj.get_mut("merged_from").and_then(|m| m.as_array_mut()) {
+        for m in merged {
+            let own = executed.iter().any(|e| {
+                e.reproduced()
+                    && m.get("stable_id").and_then(|v| v.as_str()) == Some(e.stable_id.as_str())
+                    && m.get("walk")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|w| w == e.walk)
+            });
+            m["evidence"] = serde_json::json!(if own {
+                super::lyrik_trace::OBSERVED
+            } else {
+                super::lyrik_trace::REASONED
+            });
+        }
+    }
     if record.reproduced() {
         obj.insert(
             "evidence".into(),

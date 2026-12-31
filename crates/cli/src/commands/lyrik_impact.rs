@@ -188,7 +188,7 @@ enum Lang {
 
 /// The first and last line of each function in `text`. Empty for a
 /// language the runner does not read.
-fn functions(file: &str, text: &str) -> Vec<(usize, usize)> {
+pub(super) fn functions(file: &str, text: &str) -> Vec<(usize, usize)> {
     if lyrik_lifetime::is_c(file) {
         return lyrik_lifetime::functions(&lyrik_lifetime::mask(text))
             .into_iter()

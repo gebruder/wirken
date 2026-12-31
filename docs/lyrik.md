@@ -798,11 +798,17 @@ summary's `exec` line, each staged walk and the run's output say so and why
 `lyrik_exec_sandbox_only.rs`).
 
 Dedup on the merged output: findings sharing `(location.file,
-location.line_start)` collapse to one; `framing` becomes the sorted unique
+location.line_start)` and naming the same kind of defect collapse to one. The
+kind is the first name in `framing`, with the names walks use for one defect
+read as one (`null_dereference` and `null_pointer_dereference`, `authorization`
+and `idor`; `crates/cli/src/commands/lyrik_classes.rs`). A name the runner does
+not know is a kind of its own, and two kinds at one line stay two findings.
+`framing` becomes the sorted unique
 union; `tier` rises to the highest; `dedup_disagreement: true` when input
 tiers differ; `dedup_sources` lists every contributing walk in first-seen
-order, and `merged_from` each member's walk and the `stable_id` it gave the
-finding. The first finding's `summary`, `id` and `stable_id` survive as
+order, and `merged_from` each member's walk, the `stable_id` it gave the
+finding, its `location`, `title`, `summary` and `tier`, and the `evidence` its
+own reproductions earned. The first finding's `summary`, `id` and `stable_id` survive as
 canonical. Its `evidence` is the strongest any member's reproductions earned,
 looked up under each member's own id, and `evidence_source` names the walk, the
 id and the reproduction that earned it, with the runner's trace (`execution`). Findings without a file and line pass through unchanged, so a
@@ -1046,7 +1052,7 @@ Each answer is a `lyrik.claim.registered` or `lyrik.claim.refused` row, and
 
 A walk that names a defect files it itself, whichever walk the defect suits
 better: walks run side by side, and none is told what another left to it. The
-same defect filed by two walks is merged.
+same defect filed by two walks at one line is merged.
 
 Every registered claim ends one of three ways. A finding answers a claim in the
 same file within two lines; one further away answers the nearest claim of its
@@ -1076,7 +1082,11 @@ and a reproduction the runner observed takes the mark off. In SARIF both fields
 are in the result's `lyrik` properties.
 
 A dropped claim is a `lyrik.claim.dropped` row and an entry in
-`claims_dropped`, with the reason and `defeated_by` or `same_as`. One the runner
+`claims_dropped`, with the reason and `defeated_by` or `same_as`. A listed site
+the lifetime review found the defect at is not dropped as a repeat of a finding
+outside its function: the runner stages a finding at the site with the named
+finding's text, and writes a `lyrik.claim.related` row. The two name each other
+in `related`. One the runner
 staged is a `lyrik.claim.unproven` row. A claim of the lifetime review at a
 listed site has that site's state, and a claim on a line the repository does not
 have is dropped.
@@ -3089,6 +3099,8 @@ change them:
   skill are told to emit it. A finding without both is a rule 1 rejection.
 - `variant_of` on a finding the sibling step added: the `stable_id` of the
   finding it was found beside. See [The sibling step](#the-sibling-step).
+- `related` on a finding: the `stable_id` of each finding of the same defect at
+  another place.
 - `impact_trace` on a finding, when the impact step added to its `harm_path`:
   `added`, `effects` and `trace`, the steps with their file and line. See
   [The impact step](#the-impact-step).

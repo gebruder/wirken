@@ -961,6 +961,78 @@ pub fn end_open_claims(
     Ok((out, unproven))
 }
 
+/// Of the claims dropped as repeats, those at a place `found` says has the
+/// defect and outside the function of the finding they name: each is staged
+/// as a finding at its own place, with the named finding's text and
+/// `related` naming it. Returns the claims still dropped and these.
+pub fn keep_places(
+    target: &Path,
+    staging: &Path,
+    walk: &str,
+    dropped: Vec<DroppedClaim>,
+    found: &dyn Fn(&str, u64) -> bool,
+) -> std::io::Result<(Vec<DroppedClaim>, Vec<DroppedClaim>)> {
+    let (mut out, mut apart) = (Vec::new(), Vec::new());
+    for d in dropped {
+        let named = d
+            .same_as
+            .as_deref()
+            .filter(|_| found(&d.file, d.line))
+            .and_then(StagedAt::from_id)
+            .filter(|at| {
+                !super::lyrik_classes::same_function(target, (&d.file, d.line), (&at.file, at.line))
+            })
+            .and_then(|at| staged_finding(staging, &at));
+        let (Some(named), Some(quote)) = (named, target_line(target, &d.file, d.line)) else {
+            out.push(d);
+            continue;
+        };
+        let dir = staging.join(walk).join("findings");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join(format!("finding-place-{}", d.claim)),
+            serde_json::to_string_pretty(&finding_at(&d, &named, quote.trim()))?,
+        )?;
+        apart.push(d);
+    }
+    Ok((out, apart))
+}
+
+/// The finding a walk staged at `at`, first by the walk's name.
+fn staged_finding(staging: &Path, at: &StagedAt) -> Option<Value> {
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(staging)
+        .ok()?
+        .flatten()
+        .filter_map(|w| std::fs::read_dir(w.path().join("findings")).ok())
+        .flat_map(|d| d.flatten().map(|e| e.path()))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .filter_map(|p| super::lyrik_walks::read_staged_json(p).ok())
+        .find(|v| {
+            v.pointer("/location/file").and_then(Value::as_str) == Some(&at.file)
+                && v.pointer("/location/line_start").and_then(Value::as_u64) == Some(at.line)
+                && v.pointer("/framing/0")
+                    .and_then(Value::as_str)
+                    .is_none_or(|c| c == at.class)
+        })
+}
+
+/// `named`, the finding claim `d` repeats, at the claim's own place.
+fn finding_at(d: &DroppedClaim, named: &Value, quote: &str) -> Value {
+    let id = format!("{}::{}:{}", d.class, d.file, d.line);
+    let mut f = named.clone();
+    let said = |k: &str| named.get(k).and_then(Value::as_str).unwrap_or_default();
+    f["id"] = serde_json::json!(id);
+    f["stable_id"] = serde_json::json!(id);
+    f["framing"] = serde_json::json!([d.class]);
+    f["location"] = serde_json::json!({"file": d.file, "line_start": d.line, "quote": quote});
+    f["summary"] = serde_json::json!(format!("{} {}", d.reason, said("summary")));
+    f["related"] = serde_json::json!([said("stable_id")]);
+    f
+}
+
 /// The finding the runner stages for a claim left unproven.
 fn unproven_finding(d: &DroppedClaim, quote: &str) -> Value {
     let id = format!("{}::{}:{}", d.class, d.file, d.line);
@@ -2085,6 +2157,51 @@ mod tests {
         // The record of a drop is not itself a claim to answer.
         let answered = answer_claims(&dir, "sink-walk", &[], "ledger").unwrap();
         assert_eq!(answered.len(), 4);
+    }
+
+    /// A listed site found to have a defect filed elsewhere keeps its own
+    /// place; one in the same function, or no site, stays a repeat.
+    #[test]
+    fn a_repeat_at_a_site_outside_the_named_function_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, staging) = (dir.path().join("t"), dir.path().join("staging"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(staging.join("review/findings")).unwrap();
+        std::fs::write(target.join("a.h"), "struct s {\n\tchar *key;\n};\n").unwrap();
+        std::fs::write(
+            target.join("a.c"),
+            "int same(void)\n{\n\tint a;\n\treturn 1;\n}\n",
+        )
+        .unwrap();
+        let named = json!({"id": "auth::a.c:4", "stable_id": "auth::a.c:4", "framing": ["auth"],
+            "location": {"file": "a.c", "line_start": 4}, "title": "reuse", "summary": "Not compared."});
+        std::fs::write(
+            staging.join("review/findings/finding-001.json"),
+            named.to_string(),
+        )
+        .unwrap();
+        let claim = |n: u32, file: &str, line: u64| DroppedClaim {
+            walk: "review".to_string(),
+            claim: format!("claim-{n:03}.json"),
+            class: "auth".to_string(),
+            file: file.to_string(),
+            line,
+            reason: "The key is one such field.".to_string(),
+            by: "walk",
+            defeated_by: None,
+            same_as: Some("auth::a.c:4".to_string()),
+        };
+        let all = vec![claim(1, "a.h", 2), claim(2, "a.c", 3), claim(3, "a.h", 1)];
+        let site = |_: &str, line: u64| line != 1;
+        let (dropped, apart) = keep_places(&target, &staging, "review", all, &site).unwrap();
+        assert_eq!(dropped.iter().map(|d| d.line).collect::<Vec<_>>(), [3, 1]);
+        assert_eq!(apart.len(), 1);
+        let path = staging.join("review/findings/finding-place-claim-001.json");
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(f["stable_id"], "auth::a.h:2");
+        assert_eq!(f["location"]["quote"], "char *key;");
+        assert_eq!(f["summary"], "The key is one such field. Not compared.");
+        assert_eq!(f["related"], json!(["auth::a.c:4"]));
     }
 
     /// A claim is dropped only by a line of the target that carries the

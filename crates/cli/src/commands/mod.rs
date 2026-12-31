@@ -28,6 +28,7 @@ pub mod lyrik_agent_config;
 pub mod lyrik_brocards;
 pub mod lyrik_cexec;
 pub mod lyrik_citation;
+pub mod lyrik_classes;
 pub mod lyrik_cost;
 pub mod lyrik_coverage;
 pub mod lyrik_cvss;
