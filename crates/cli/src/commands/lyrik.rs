@@ -347,6 +347,17 @@ pub(crate) struct LyrikLaneMeta {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
+    /// Whether the lane's agent was offered tools. Written when it was not.
+    #[serde(default = "offered", skip_serializing_if = "is_offered")]
+    pub tools: bool,
+}
+
+fn offered() -> bool {
+    true
+}
+
+fn is_offered(tools: &bool) -> bool {
+    *tools
 }
 
 /// Metadata recorded for each `wirken lyrik run` under
@@ -376,6 +387,10 @@ fn walk_session_id(agent_id: &str, walk: &str) -> String {
 fn replay_session_id(agent_id: &str, walk: &str, file: &str) -> String {
     let stem = file.strip_suffix(".json").unwrap_or(file);
     format!("{agent_id}/replay/{walk}-{stem}")
+}
+
+fn impact_session_id(agent_id: &str, finding: usize, attempt: usize) -> String {
+    format!("{agent_id}/impact/{finding}-{attempt}")
 }
 
 fn fix_session_id(agent_id: &str, asker: &str, seq: usize) -> String {
@@ -2645,6 +2660,7 @@ async fn dispatch_via_agent_runtime(
                         session_id: walk_session_id(&agent_id, w),
                         model: wcfg.map(|c| c.model.clone()),
                         context_window: wcfg.map(|c| c.context_window),
+                        tools: true,
                     }
                 })
                 .collect()
@@ -3453,6 +3469,34 @@ async fn dispatch_via_agent_runtime(
             funnel.merged.unparseable,
             by_walk.join(", ")
         );
+    }
+    // What each finding does once its defect fires, before the fix step
+    // and the report read its impact.
+    if aggregated.is_ok()
+        && super::lyrik_impact::step_on(config)
+        && !ceiling_hit.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(wc) = walks_cfg.as_ref()
+    {
+        dispatch_impact(
+            wc.max_concurrent_walks,
+            &agent_id,
+            target,
+            &llm_config,
+            api_key.clone(),
+            api_key_credential.clone(),
+            &plan_source,
+            session_log.clone(),
+            &run_lanes,
+            &sandbox_config(&cfg.data_dir)?,
+            perms_arc.clone(),
+            leak_matcher.clone(),
+            read_refusal.as_ref(),
+            expected_findings,
+            &ceiling_hit,
+            &mut run_verify_meta.lanes,
+            audit,
+        )
+        .await?;
     }
     // Defender mode: a fix per confirmed finding, before the chain
     // closes so the fix agents' rows land on it. Writes only under
@@ -4389,6 +4433,7 @@ async fn fix_agent_turn(ctx: &FixAgentCtx, asker: &str, prompt: String) -> FixTu
             session_id: lane_sid.clone(),
             model: Some(ctx.llm_config.model.clone()),
             context_window: Some(ctx.llm_config.context_window),
+            tools: true,
         });
     let mut agent = match fix_agent(ctx, asker, lane_sid) {
         Ok(a) => a,
@@ -6060,6 +6105,154 @@ async fn origin_ran(
     .contains(&line)
 }
 
+/// The impact step: one agent per finding in `findings`, with no tools and
+/// no skills, on its own lane. Each reads the finding and the functions it
+/// cites; a stronger effect it traces is added to the finding's impact. A
+/// finding whose trace fails stays as it is, and so do the ones not started
+/// when a run ceiling is reached.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_impact(
+    max_concurrent: u32,
+    agent_id: &str,
+    target: &Path,
+    llm_config: &LlmConfig,
+    api_key: Option<String>,
+    api_key_credential: Option<String>,
+    plan_source: &PlanSource,
+    session_log: Arc<dyn wirken_audit::SessionLog>,
+    run_lanes: &RunLanes,
+    sandbox: &wirken_agent::sandbox::SandboxConfig,
+    permissions: Arc<Mutex<PermissionStore>>,
+    leak_matcher: Arc<wirken_gateway::leak::LeakMatcher>,
+    read_refusal: Option<&wirken_agent::file_scope::ReadRefusal>,
+    findings: &Path,
+    ceiling_hit: &std::sync::atomic::AtomicBool,
+    recorded_lanes: &mut Vec<LyrikLaneMeta>,
+    audit: &mut AuditLogger,
+) -> Result<()> {
+    use super::lyrik_impact;
+    use futures_util::StreamExt;
+    let mut body: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(findings)
+            .with_context(|| format!("read {}", findings.display()))?,
+    )?;
+    let Some(list) = body
+        .get_mut("findings")
+        .and_then(serde_json::Value::as_array_mut)
+        .filter(|l| !l.is_empty())
+    else {
+        return Ok(());
+    };
+    let readable = |p: &Path| read_refusal.is_none_or(|r| !r.refuses(p));
+    let mut llm = llm_config.clone();
+    llm.tools_enabled = false;
+    let lanes = Mutex::new(Vec::new());
+    let trace = async |n: usize, message: Option<String>| {
+        let Some(message) = message else {
+            return Err("no cited line is in a readable file of the target".to_string());
+        };
+        let mut why = String::new();
+        for attempt in 1..=lyrik_impact::TRIES {
+            if ceiling_hit.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("the run reached a ceiling".to_string());
+            }
+            let lane = impact_session_id(agent_id, n, attempt);
+            run_lanes.register(&*session_log, lane.clone());
+            lanes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(LyrikLaneMeta {
+                    name: format!("impact:{n}-{attempt}"),
+                    session_id: lane.clone(),
+                    model: Some(llm.model.clone()),
+                    context_window: Some(llm.context_window),
+                    tools: false,
+                });
+            let mut agent = Agent::new_with_sandbox(
+                lane,
+                target.to_path_buf(),
+                llm.clone(),
+                api_key.clone(),
+                api_key_credential.clone(),
+                session_log.clone(),
+                sandbox.clone(),
+                permissions.clone(),
+            )
+            .map_err(|e| format!("agent_construct: {e}"))?;
+            attach_plan(&mut agent, plan_source);
+            agent.set_agent_id(agent_id.to_string());
+            agent.set_call_step(IMPACT_STEP);
+            agent.set_leak_matcher(leak_matcher.clone());
+            agent.set_unmediated_denial_reason(NO_TERMINAL_FOR_APPROVAL);
+            agent.set_max_tool_rounds(1);
+            agent.set_system_prompt(lyrik_impact::INSTRUCTIONS);
+            let inbound = format!("lyrik-impact-{}", uuid::Uuid::new_v4());
+            let reply = agent
+                .process_message(&message, inbound)
+                .await
+                .map_err(|e| format!("turn: {e}"))?;
+            match lyrik_impact::read_reply(&reply.response) {
+                Ok(traced) => return Ok(traced),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
+    };
+    let mut traces: Vec<(usize, std::result::Result<lyrik_impact::Traced, String>)> =
+        futures_util::stream::iter(
+            list.iter()
+                .map(|f| lyrik_impact::message(target, f, &readable))
+                .enumerate()
+                .collect::<Vec<_>>(),
+        )
+        .map(|(i, message)| {
+            let turn = trace(i + 1, message);
+            async move { (i, turn.await) }
+        })
+        .buffer_unordered(max_concurrent.max(1) as usize)
+        .collect()
+        .await;
+    recorded_lanes.append(&mut lanes.into_inner().unwrap_or_else(|e| e.into_inner()));
+    traces.sort_by_key(|(i, _)| *i);
+    let (mut added, mut failed) = (0, 0);
+    let total = traces.len();
+    for (i, result) in traces {
+        let f = &mut list[i];
+        let (status, effects, reason) = match result {
+            Ok(t) if lyrik_impact::apply(f, &t) => {
+                added += 1;
+                ("added", t.effects, None)
+            }
+            Ok(_) => ("not_stronger", Vec::new(), None),
+            Err(e) => {
+                failed += 1;
+                ("not_traced", Vec::new(), Some(e))
+            }
+        };
+        audit.emit(
+            "lyrik.impact.completed",
+            serde_json::json!({
+                "finding": i + 1,
+                "stable_id": f.get("stable_id"),
+                "status": status,
+                "effects": effects,
+                "reason": reason,
+            }),
+        )?;
+    }
+    if added > 0 {
+        super::lyrik_disk::write_record(findings, serde_json::to_string_pretty(&body)?)
+            .with_context(|| format!("write {}", findings.display()))?;
+    }
+    let not_traced = if failed > 0 {
+        format!(", {failed} not traced")
+    } else {
+        String::new()
+    };
+    println!("impact step: {total} finding(s), a stronger effect added to {added}{not_traced}");
+    Ok(())
+}
+
 /// Run a fresh-context replay for each reproduction record the walks
 /// wrote. The replay skill is staged beside the walks and signed;
 /// each record gets its own Agent, built like a walk's, whose prompt is
@@ -6153,6 +6346,7 @@ async fn dispatch_replays(
             session_id: replay_sid.clone(),
             model: Some(llm_config.model.clone()),
             context_window: Some(llm_config.context_window),
+            tools: true,
         });
         let target_t = target.clone();
         let run_id_t = run_id.clone();
@@ -6876,6 +7070,7 @@ async fn runtime_in_words(mode: wirken_agent::sandbox::SandboxMode) -> String {
 }
 /// `step` on the `LlmRequest` and `LlmResponse` rows of a replay.
 const REPLAY_STEP: &str = "replay";
+const IMPACT_STEP: &str = "impact";
 
 impl super::lyrik_walks::WalkSession for AgentWalkSession<'_> {
     async fn send(
@@ -7700,6 +7895,10 @@ fn aggregate_findings_multi(
                 }
             }
             annotate_detection_source(&mut parsed, seed_locations);
+            // The runner's to write, not the walk's.
+            if let Some(f) = parsed.as_object_mut() {
+                f.remove("impact_trace");
+            }
             super::lyrik_ledger::stamp_unproven(&mut parsed);
             // Validate any CVSS v4.0 vector the walk emitted and compute
             // the base score here; a missing or invalid vector is

@@ -10,6 +10,13 @@ tagged.
 
 ## [Unreleased]
 
+### Added
+
+- Lyrik: after a per-walk run's findings are merged, the runner traces what each
+  one's defect does and adds a stronger effect to its impact, recorded in
+  `impact_trace`. `impact.run` in the run config turns it off
+  ([lyrik.md](docs/lyrik.md#the-impact-step)).
+
 ### Changed
 
 - Lyrik: a walk drops a claim it registered only by citing the line of the

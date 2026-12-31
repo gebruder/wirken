@@ -1170,6 +1170,26 @@ The ledger is read and written only in per-walk runs. A `--bench` run and a
 fixture replay neither read nor write it. Delete the inputs directory's
 `ledger/` to start over.
 
+## The impact step
+
+After a per-walk run's findings are merged, and before the fix step, the runner
+sends each finding to the run's model once more, with no tools: what the finding
+states and the functions it cites. The model traces what happens after the
+defect fires. Where the trace shows an effect the finding does not state (memory
+read or written, data disclosed, or a remote trigger), the runner adds it to the
+end of `threat_model.harm_path`, after `Traced in the code: `, and records it in
+`impact_trace`. The step changes no other text of the finding. The trace is the
+model's reading; nothing is run.
+
+A finding is sent up to three times when the reply cannot be read. One that is
+not traced stays as it was, and so does each one not yet sent when the run
+reaches a ceiling. Each finding has a `lyrik.impact.completed` row with `status`
+`added`, `not_stronger` or `not_traced`. The calls count toward the run's cost
+under the step `impact`. In SARIF `impact_trace` is in the result's `lyrik`
+properties.
+
+`"impact": { "run": false }` in the run config turns the step off.
+
 ## Cost guard
 
 A run has three ceilings, each set in the data directory's `lyrik.json` and
@@ -3008,6 +3028,9 @@ change them:
 - `threat_model` on a finding, an object with the strings
   `attacker_capability` and `harm_path`. Walk runs and the bundled `lyrik`
   skill are told to emit it. A finding without both is a rule 1 rejection.
+- `impact_trace` on a finding, when the impact step added to its `harm_path`:
+  `added`, `effects` and `trace`, the steps with their file and line. See
+  [The impact step](#the-impact-step).
 - `step_records`, a top-level array, one entry per accepted step record a
   walk wrote (see "Step records" under `walks` above). Each entry carries
   `walk`, `file`, `step`, `claim`, `code_revision`, `check`, `evidence`,

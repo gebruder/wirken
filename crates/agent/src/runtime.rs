@@ -1481,6 +1481,14 @@ impl Agent {
         self.call_step = Some(step.into());
     }
 
+    /// Replace the system prompt, for an agent the runner starts for one
+    /// job. Attached skills are added after it. Each turn records the
+    /// prompt it ran under, so a session verifies without this call.
+    pub fn set_system_prompt(&mut self, prompt: impl Into<String>) {
+        self.system_prompt = prompt.into();
+        self.rebuild_system_prompt();
+    }
+
     /// How many model calls one turn may make. The default is
     /// [`MAX_TOOL_ROUNDS`]; zero is read as one.
     pub fn set_max_tool_rounds(&mut self, rounds: usize) {

@@ -1224,11 +1224,14 @@ impl Agent {
         let dir = ChildDir::create()?;
         let io = |what: &str, e: std::io::Error| AgentError::Tool(format!("{what}: {e}"));
         let system_prompt_file = dir.0.join("system-prompt.txt");
-        std::fs::write(
-            &system_prompt_file,
-            format!("{system_prompt}\n\n{WHERE_THE_FILES_ARE}\n"),
-        )
-        .map_err(|e| io("write the child's system prompt", e))?;
+        // An agent with no tools reads no file, so it is told of none.
+        let system_prompt = if tool_defs.is_empty() {
+            system_prompt
+        } else {
+            format!("{system_prompt}\n\n{WHERE_THE_FILES_ARE}\n")
+        };
+        std::fs::write(&system_prompt_file, system_prompt)
+            .map_err(|e| io("write the child's system prompt", e))?;
         let socket = dir.0.join("tools.sock");
         let listener = wirken_ipc::bind(&socket)
             .map_err(|e| AgentError::Tool(format!("open the tool server's socket: {e}")))?;

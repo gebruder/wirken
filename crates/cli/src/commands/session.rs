@@ -606,6 +606,7 @@ pub async fn verify(
             llm.context_window = lane_override
                 .and_then(|l| l.context_window)
                 .unwrap_or(meta.context_window);
+            llm.tools_enabled = lane_override.is_none_or(|l| l.tools);
             let run_dir = meta
                 .target
                 .join(".lyrik")
@@ -1059,6 +1060,7 @@ async fn verify_lyrik_multi_lane(
         let model = lane.model.as_deref().unwrap_or(&meta.model);
         let mut llm_config = LlmConfig::from_provider(&meta.provider, &meta.base_url, model);
         llm_config.context_window = lane.context_window.unwrap_or(meta.context_window);
+        llm_config.tools_enabled = lane.tools;
 
         let mut configs: HashMap<String, AgentStaticConfig> = HashMap::new();
         configs.insert(
