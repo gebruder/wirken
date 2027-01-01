@@ -24,6 +24,11 @@ tagged.
   parsed field used with no NULL test, a comparison function passed to a sort or
   search, a value written with no encoder for its place, and a setting no reuse
   decision reads.
+- Lyrik: the lifetime review reads PHP and JavaScript, and lists what code leaves
+  out that the code beside it has: a check, an identifier or an enumeration
+  member, an encoder, a test of an empty lookup result. In C it also lists the
+  branches of a reuse decision that compare less than the others, and the
+  functions that make a cache key ([lyrik.md](docs/lyrik.md#the-run-config-configjson)).
 
 ### Changed
 

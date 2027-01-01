@@ -1,5 +1,6 @@
 //! Lifetime review: the sites in a run's scoped C files where an
-//! object's lifetime is at stake, each put to the model with the
+//! object's lifetime is at stake, and in those and its PHP and JavaScript
+//! files where a value's meaning is, each put to the model with the
 //! documented expectation for that construct.
 //!
 //! The runner finds the sites itself, lexically, with no model involved:
@@ -81,6 +82,12 @@ pub enum SiteKind {
     /// A setting used in making a connection, session or cached object that
     /// no function deciding on reuse reads.
     UncomparedSetting,
+    /// A use, a handler or a test that leaves out what those beside it have:
+    /// a check, an identifier, a member of an enumeration.
+    MissingGuard,
+    /// The result of a lookup that can return nothing, used or passed on
+    /// without being refused.
+    EmptyResult,
 }
 
 impl SiteKind {
@@ -100,14 +107,19 @@ impl SiteKind {
             | SiteKind::OptionalField
             | SiteKind::Comparator
             | SiteKind::OutputEncoding
-            | SiteKind::UncomparedSetting => false,
+            | SiteKind::UncomparedSetting
+            | SiteKind::MissingGuard
+            | SiteKind::EmptyResult => false,
         }
     }
 
     /// Whether the site is a function or a declaration as a whole, its line
     /// only the one that names it.
     fn whole(self) -> bool {
-        matches!(self, SiteKind::Comparator | SiteKind::UncomparedSetting)
+        matches!(
+            self,
+            SiteKind::Comparator | SiteKind::UncomparedSetting | SiteKind::MissingGuard
+        )
     }
 
     /// Whether a finding of `class` answers the site's own question: a
@@ -150,8 +162,10 @@ impl SiteKind {
             SiteKind::Comparator => "comparison function passed to a sort or a search",
             SiteKind::OutputEncoding => "value written with no encoder for the place it goes to",
             SiteKind::UncomparedSetting => {
-                "setting used in making an object that the decision to reuse one does not read"
+                "what an object was made with that the decision to reuse one leaves out"
             }
+            SiteKind::MissingGuard => "check, identifier or case that the code beside it has",
+            SiteKind::EmptyResult => "lookup that can return nothing, its result not refused",
         }
     }
 }
@@ -191,6 +205,32 @@ pub struct Site {
     /// be cleared by a guard.
     #[serde(skip_serializing_if = "is_zero")]
     pub reentry_paths_unlisted: usize,
+}
+
+impl Site {
+    /// A site about a value: where, its kind, and what is at stake.
+    pub(super) fn at(
+        path: &str,
+        line: usize,
+        kind: SiteKind,
+        what: String,
+        function: Option<String>,
+    ) -> Site {
+        Site {
+            file: path.to_string(),
+            line,
+            kind,
+            callee: what,
+            function,
+            holder: None,
+            sources: Vec::new(),
+            shares: None,
+            struct_type: None,
+            paths: Vec::new(),
+            reentry_paths: Vec::new(),
+            reentry_paths_unlisted: 0,
+        }
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1746,7 +1786,30 @@ pub fn is_c(path: &str) -> bool {
         .any(|e| path.ends_with(e))
 }
 
-/// The sites of the scoped C files in `target`, grouped by function and
+/// Whether the review reads `path`: C, PHP or JavaScript source.
+pub fn reads(path: &str) -> bool {
+    is_c(path) || super::lyrik_siblings::lang(path).is_some()
+}
+
+/// The functions of a source file of any language the review reads. In PHP
+/// and JavaScript, those with a name.
+fn functions_in(path: &str, text: &str) -> Vec<Function> {
+    if is_c(path) {
+        functions(&mask(text))
+    } else {
+        super::lyrik_siblings::functions(path, text)
+    }
+}
+
+/// The function `line` is in: where one is inside another, the inner.
+fn function_around(funcs: &[Function], line: usize) -> Option<&Function> {
+    funcs
+        .iter()
+        .filter(|f| f.start <= line && line <= f.end)
+        .min_by_key(|f| f.end - f.start)
+}
+
+/// The sites of the scoped files in `target`, grouped by function and
 /// taken up to [`MAX_GROUPS`], groups with a call through a function
 /// pointer first, then inserts, then stores, then releases.
 /// The second value is every site found, kept or not.
@@ -1757,46 +1820,77 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     let mut wide = None;
     let mut shape_facts: Option<super::lyrik_shapes::Facts> = None;
     let mut usage_facts: Option<super::lyrik_usage::Facts> = None;
-    for f in files.iter().filter(|f| is_c(&f.path)) {
+    let mut gap_facts: [Option<super::lyrik_gaps::Facts>; 2] = [None, None];
+    for f in files.iter().filter(|f| reads(&f.path)) {
         let Ok(text) = std::fs::read_to_string(target.join(&f.path)) else {
             continue;
         };
         let source: Vec<&str> = text.lines().collect();
-        let funcs = functions(&mask(&text));
-        let mut headers = header_decls(target, &f.path, &text, &mut index);
-        headers.wide = Some(
-            wide.get_or_insert_with(|| {
-                std::sync::Arc::new(wide_decls(
-                    index.get_or_insert_with(|| header_index(target)),
-                ))
-            })
-            .clone(),
-        );
-        let mut sites = sites_with(&f.path, &text, &headers);
-        // The value sites, at lines the lifetime sites leave free: a verdict
-        // names its site by file and line.
-        let facts = shape_facts.get_or_insert_with(|| super::lyrik_shapes::facts(target));
-        let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
-        sites.extend(
-            super::lyrik_shapes::sites(&f.path, &text, facts)
-                .into_iter()
-                .filter(|s| !taken.contains(&s.line)),
-        );
-        // The usage sites, at lines both leave free.
-        let usage = usage_facts.get_or_insert_with(|| usage_of(target));
+        let funcs = functions_in(&f.path, &text);
+        let gaps = {
+            let c = is_c(&f.path);
+            let facts = gap_facts[usize::from(c)].get_or_insert_with(|| gaps_of(target, c));
+            super::lyrik_gaps::sites(&f.path, &text, facts)
+        };
+        let mut sites = if is_c(&f.path) {
+            let mut headers = header_decls(target, &f.path, &text, &mut index);
+            headers.wide = Some(
+                wide.get_or_insert_with(|| {
+                    std::sync::Arc::new(wide_decls(
+                        index.get_or_insert_with(|| header_index(target)),
+                    ))
+                })
+                .clone(),
+            );
+            let mut sites = sites_with(&f.path, &text, &headers);
+            // The value sites, at lines the lifetime sites leave free: a verdict
+            // names its site by file and line.
+            let facts = shape_facts.get_or_insert_with(|| super::lyrik_shapes::facts(target));
+            let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
+            sites.extend(
+                super::lyrik_shapes::sites(&f.path, &text, facts)
+                    .into_iter()
+                    .filter(|s| !taken.contains(&s.line)),
+            );
+            // The usage sites, at lines both leave free.
+            let usage = usage_facts.get_or_insert_with(|| usage_of(target));
+            let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
+            let mut of_line = std::collections::HashSet::new();
+            sites.extend(
+                super::lyrik_usage::sites(&f.path, &text, usage)
+                    .into_iter()
+                    .filter(|s| !taken.contains(&s.line) && of_line.insert(s.line)),
+            );
+            sites
+        } else {
+            Vec::new()
+        };
+        // What the code beside it has and a line leaves out, at lines the
+        // others leave free.
         let taken: std::collections::HashSet<usize> = sites.iter().map(|s| s.line).collect();
         let mut of_line = std::collections::HashSet::new();
         sites.extend(
-            super::lyrik_usage::sites(&f.path, &text, usage)
-                .into_iter()
+            gaps.into_iter()
                 .filter(|s| !taken.contains(&s.line) && of_line.insert(s.line)),
         );
+        if !is_c(&f.path) {
+            for s in &mut sites {
+                s.function = function_around(&funcs, s.line).map(|f| f.name.clone());
+            }
+        }
         sites.sort_by_key(|s| (s.line, s.kind));
         all.extend(sites.iter().cloned());
         // Declarations, grouped by the struct they are in.
         let mut structs: std::collections::BTreeMap<(usize, usize), Vec<Site>> = Default::default();
         for s in sites.iter().filter(|s| s.function.is_none()) {
-            let span = super::lyrik_usage::struct_around(&text, s.line).unwrap_or((s.line, s.line));
+            let span = if is_c(&f.path) {
+                super::lyrik_usage::struct_around(&text, s.line)
+                    .unwrap_or((s.line, s.line + EXCERPT_LINES / 8))
+            } else {
+                // Code of the script itself, by stretches of its lines.
+                let start = (s.line - 1) / EXCERPT_LINES * EXCERPT_LINES + 1;
+                (start, start + EXCERPT_LINES - 1)
+            };
             structs.entry(span).or_default().push(s.clone());
         }
         for ((start, end), mine) in structs {
@@ -1823,8 +1917,8 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
                 .iter()
                 .filter(|s| {
                     s.function.as_deref() == Some(name.as_str())
-                        && *start <= s.line
-                        && s.line <= *end
+                        && function_around(&funcs, s.line)
+                            .is_some_and(|f| f.start == *start && f.end == *end)
                 })
                 .cloned()
                 .collect();
@@ -1880,6 +1974,35 @@ pub fn review(target: &Path, files: &[ScopedFile]) -> (Vec<Group>, Vec<Site>) {
     }
     (groups, all)
 }
+
+/// What the target's sources, C or PHP and JavaScript, say about the checks,
+/// encoders and lookups its code uses.
+fn gaps_of(target: &Path, c: bool) -> super::lyrik_gaps::Facts {
+    let mut facts = super::lyrik_gaps::Facts::default();
+    let ends: &[&str] = if c {
+        &[".c", ".h", ".c.in", ".h.in"]
+    } else {
+        &SCRIPT_ENDINGS
+    };
+    for p in ends
+        .iter()
+        .flat_map(|e| files_named(target, e, GRAPH_FILES))
+    {
+        if let Ok(rel) = p.strip_prefix(target)
+            && std::fs::metadata(&p).is_ok_and(|m| m.len() <= GRAPH_FILE_BYTES)
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
+            facts.learn(&rel.to_string_lossy(), &text);
+        }
+    }
+    facts.settle();
+    facts
+}
+
+/// How the names of PHP and JavaScript sources end.
+const SCRIPT_ENDINGS: [&str; 9] = [
+    ".php", ".inc", ".phtml", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+];
 
 /// What the target's C sources and headers say about how values are used.
 fn usage_of(target: &Path) -> super::lyrik_usage::Facts {
@@ -2350,8 +2473,10 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              behavior); C standard, qsort and bsearch."
         }
         SiteKind::OutputEncoding => {
-            "A value put into HTML text, an HTML attribute, a URL, a header or a query goes \
-             through the encoder for that place, the last one applied. An encoder for one place \
+            "A value put into HTML text, an HTML attribute, a URL, a header, a query or a record \
+             of a line-based format goes through the encoder for that place, the last one \
+             applied. In a line-based format, a CR or LF in the value starts a record of its own. \
+             A translated or configured string is a value too. An encoder for one place \
              does not serve another: URL escaping leaves characters that end an attribute or \
              start a tag, and HTML escaping leaves those that end a header line. The code shows \
              the value encoded for the place before it gets there, or shows it cannot hold a \
@@ -2370,10 +2495,43 @@ pub fn expectation(kind: SiteKind) -> &'static str {
              given. The code shows the decision reads it, or that a different value cannot reach \
              it, or that the setting changes nothing about the object. At a setting's own line, \
              the finding is that setting; at a deciding function, it is what the function leaves \
-             out. Start the evidence in the function that decides, and name the setting. CWE-287 \
+             out. The same holds for the object's own state, such as who it is authenticated as \
+             or which step of a handshake it is in: take each input named at the site and look \
+             at the code that reads it when it makes or uses the object. Where the site is a \
+             branch, compare it with its siblings: an object the branch accepts, or passes \
+             without the comparisons the others make, has to match for every request that can \
+             take that branch, and a comparison made only under a condition leaves out the \
+             requests that do not meet it but still change the object later. Where the site is \
+             the function that makes the key an object is kept under, list what the object was \
+             made with and was checked against, and find each in the key. \
+             Start the evidence in the function that decides, and name the setting. CWE-287 \
              (improper authentication), CWE-295 (improper certificate validation), CWE-488 \
              (exposure of data element to wrong session), CWE-1023 (incomplete comparison with \
              missing factors)."
+        }
+        SiteKind::MissingGuard => {
+            "Code that handles the same operation, object or route as the code beside it makes \
+             the same checks, or shows why it need not. An operation that most of its uses make \
+             after a check is made after it here too, or after one as strong, on every path. A \
+             handler given several identifiers uses each: it checks that the object one names \
+             belongs to the one another names, and does not act on the last alone. A test that \
+             names some members of an enumeration decides safely for each member it leaves out, \
+             now and when its callers act on the answer: go through the members it does not name \
+             and say what the caller does with each. The code shows the check made earlier on \
+             the path, or that the case cannot occur. CWE-862 (missing authorization), CWE-639 \
+             (authorization bypass through user-controlled key), CWE-697 (incorrect comparison), \
+             CWE-1023 (incomplete comparison with missing factors)."
+        }
+        SiteKind::EmptyResult => {
+            "A lookup that finds nothing returns an empty value, and the code that asked refuses \
+             it before the result is read, stored or passed on. A test against one empty value \
+             (`undefined`, say) lets the others (`null`, `false`) through, and a check that only \
+             refuses on such a test passes a caller for whom nothing was found. The code shows \
+             every empty value the lookup can return refused on each path to the use, or shows \
+             that the lookup cannot come back empty there: an index within the bounds just \
+             tested, an object whose presence the code has established. CWE-476 (NULL pointer \
+             dereference), CWE-252 (unchecked return value), CWE-754 (improper check for unusual \
+             or exceptional conditions), CWE-863 (incorrect authorization)."
         }
         SiteKind::Release => {
             "After a free or release, no copy of the pointer is used or released again: the holder \
@@ -2415,11 +2573,28 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
     } else {
         String::new()
     };
+    // Only a finding in C has a driver the runner can build.
+    let all: Vec<&Group> = batches.iter().flatten().collect();
+    let c = all.iter().any(|g| is_c(&g.file));
+    let files = if all.iter().all(|g| is_c(&g.file)) {
+        "C files"
+    } else {
+        "files"
+    };
+    let driver = if c {
+        "For each finding, also write its \
+         driver, as the staging section says: `drivers/driver-NNN.json` under this walk's \
+         staging directory, its `finding` the finding's `stable_id`, with the input bytes and \
+         the call that drives the path to the release or the use. The runner builds and runs \
+         it; only a sanitizer report from it makes the finding observed. "
+    } else {
+        ""
+    };
     let mut out = format!(
-        "---\nname: {LIFETIME_WALK}\ndescription: Review each site in the scoped C files where an \
+        "---\nname: {LIFETIME_WALK}\ndescription: Review each site in the scoped {files} where an \
          object's lifetime or a value's meaning is at stake against the documented expectation for it\n---\n\n\
          # {LIFETIME_WALK}\n\n\
-         The runner found, in the C files this run is scoped to, the sites below where an object's \
+         The runner found, in the {files} this run is scoped to, the sites below where an object's \
          lifetime, or the meaning of a value, is at stake, and grouped them by function. For each \
          group:\n\n\
          1. Read the code given, and more of the file with `read_file` (passing `offset` and \
@@ -2437,11 +2612,7 @@ pub fn skill_text(batches: &[Vec<Group>]) -> String {
          `improper_error_handling`, `integer_truncation`, `input_validation`, \
          `null_dereference`, `undefined_behavior`, `injection`, `xss`, `auth` or \
          `logic_error`), the site's file and line, and a \
-         threat model whose harm path follows that path. For each finding, also write its \
-         driver, as the staging section says: `drivers/driver-NNN.json` under this walk's \
-         staging directory, its `finding` the finding's `stable_id`, with the input bytes and \
-         the call that drives the path to the release or the use. The runner builds and runs \
-         it; only a sanitizer report from it makes the finding observed. A site whose \
+         threat model whose harm path follows that path. {driver}A site whose \
          guarantee the code shows is not a finding: the step record says what guarantees \
          it.\n\n\
          Apply what is known about each class of defect site by site; do not stop at the first \
@@ -2556,7 +2727,11 @@ fn sites_section(groups: &[Group], first: usize) -> String {
                 ));
             }
         }
-        out.push_str("\n```c\n");
+        out.push_str(match super::lyrik_siblings::lang(&g.file) {
+            Some(super::lyrik_siblings::Lang::Php) => "\n```php\n",
+            Some(super::lyrik_siblings::Lang::Js) => "\n```js\n",
+            None => "\n```c\n",
+        });
         for (k, l) in g.code.iter().enumerate() {
             out.push_str(&format!("{:>5}  {}\n", g.first_line + k, l));
         }
@@ -2945,7 +3120,7 @@ struct Resolved {
     unresolved: Vec<String>,
 }
 
-/// One C file of the target, read for checking citations.
+/// One source file of the target, read for checking citations.
 struct Source {
     lines: Vec<String>,
     masked: Vec<String>,
@@ -3072,6 +3247,16 @@ impl<'a> Sources<'a> {
                 .then(|| std::fs::read_to_string(self.target.join(file)).ok())
                 .flatten()
                 .map(|text| {
+                    if !is_c(file) {
+                        return Source {
+                            funcs: functions_in(file, &text),
+                            masked: super::lyrik_impact::masked(file, &text)
+                                .lines()
+                                .map(str::to_string)
+                                .collect(),
+                            lines: text.lines().map(str::to_string).collect(),
+                        };
+                    }
                     let raw = mask(&text);
                     let masked = blank_preprocessor(&raw);
                     Source {
@@ -3087,11 +3272,7 @@ impl<'a> Sources<'a> {
 
     /// The function `c` lies in, by name and span.
     fn function_of(&mut self, c: &Cite) -> Option<Function> {
-        self.get(&c.file)?
-            .funcs
-            .iter()
-            .find(|f| f.start <= c.line && c.line <= f.end)
-            .cloned()
+        function_around(&self.get(&c.file)?.funcs, c.line).cloned()
     }
 
     fn masked_line(&mut self, c: &Cite) -> String {
@@ -3127,6 +3308,17 @@ impl<'a> Sources<'a> {
     /// macro they go through.
     fn link(&mut self, a: &Cite, b: &Cite) -> (bool, Resolved) {
         let fb = self.function_of(b);
+        if !is_c(&a.file) {
+            // Code of the script itself goes on through the file; a call is
+            // followed by its name, a method's too.
+            let fa = self.function_of(a);
+            let on = a.file == b.file && b.line > a.line && fa == fb;
+            let line = self.masked_line(a);
+            let called = fb
+                .as_ref()
+                .is_some_and(|f| calls(&line).iter().any(|(n, _, _)| names(&f.name, n)));
+            return (on || called, Resolved::default());
+        }
         if a.file == b.file && b.line > a.line {
             let same_fn = fb.is_some() && self.function_of(a) == fb;
             let same_macro =
@@ -3154,6 +3346,12 @@ impl<'a> Sources<'a> {
             .join("\n");
         Some((text, c.line))
     }
+}
+
+/// Whether the function named `of` is the one a call to `name` reaches: a
+/// route's or a table entry's last word is its name.
+fn names(of: &str, name: &str) -> bool {
+    of.rsplit([' ', '.']).next() == Some(name)
 }
 
 /// Whether `line` holds `name` as a whole identifier.
@@ -3505,7 +3703,9 @@ fn evidence_unplaced(sources: &mut Sources, site: &Site, evidence: &[Vec<Cite>])
         let first = &chain[0];
         // A declaration is in no function: its evidence starts in one that
         // uses it.
-        let starts = if site.kind.whole() && site.function.is_none() {
+        let starts = if !is_c(&site.file) && site_fn.is_none() {
+            first.file == site.file && sources.function_of(first).is_none()
+        } else if site.kind.whole() && site.function.is_none() {
             sources.function_of(first).is_some()
         } else {
             first.file == site.file && site_fn.is_some() && sources.function_of(first) == site_fn
@@ -4333,9 +4533,15 @@ impl FollowUps {
                         again.push((
                             site,
                             vec![
-                                "your verdict says it does not hold, but no finding is staged in \
-                                 its function: stage it with its driver, as step 4 says"
-                                    .to_string(),
+                                if is_c(&site.file) {
+                                    "your verdict says it does not hold, but no finding is \
+                                     staged in its function: stage it with its driver, as step 4 \
+                                     says"
+                                } else {
+                                    "your verdict says it does not hold, but no finding is \
+                                     staged in its function: stage it, as step 4 says"
+                                }
+                                .to_string(),
                             ],
                         ));
                     }
@@ -4429,6 +4635,7 @@ pub fn check_failed_sites(settled: &Settled) -> Vec<(String, usize)> {
         .checks
         .iter()
         .filter(|c| c.state == SiteState::Unreviewed && c.reason == Some(unreviewed::CHECK_FAILED))
+        .filter(|c| is_c(&c.file))
         .map(|c| (c.file.clone(), c.line))
         .collect()
 }
@@ -4507,22 +4714,33 @@ fn recheck_prompt(again: &[(&Site, Vec<String>)], undriven: &[String]) -> String
              wrote: either evidence (or a guard) that checks, citing each line with its quote, \
              or a verdict that the site does not hold, with its finding and its driver staged. \
              Your second answer decides the site: cleared if it checks, a finding if it does \
-             not hold. One that still does not check leaves the site unreviewed. For each site \
-             whose clearance you give again, also write a driver for it, as step 4 says, its \
-             `finding` the site's id below (`site::<file>:<line>`), with the call that drives \
-             the path to the release or the use your clearance says cannot happen. If the \
-             clearance still does not check, the runner runs it: a sanitizer report of a use \
-             after free or a double free on the site's path makes the site a finding with \
-             that evidence; with none, it stays unreviewed.\n\n",
+             not hold. One that still does not check leaves the site unreviewed.",
         );
+        if again.iter().any(|(s, _)| is_c(&s.file)) {
+            out.push_str(
+                " For each site in a C file \
+                 whose clearance you give again, also write a driver for it, as step 4 says, its \
+                 `finding` the site's id below (`site::<file>:<line>`), with the call that drives \
+                 the path to the release or the use your clearance says cannot happen. If the \
+                 clearance still does not check, the runner runs it: a sanitizer report of a use \
+                 after free or a double free on the site's path makes the site a finding with \
+                 that evidence; with none, it stays unreviewed.",
+            );
+        }
+        out.push_str("\n\n");
         for (site, why) in again {
             out.push_str(&format!(
-                "- `{}:{}` ({}, `{}()`, driver `{}`): {}\n",
+                "- `{}:{}` ({}, `{}()`{}): {}\n",
                 site.file,
                 site.line,
                 site.kind.words(),
                 site.function.as_deref().unwrap_or("file scope"),
-                super::lyrik_cexec::site_id(&site.file, site.line),
+                if is_c(&site.file) {
+                    let id = super::lyrik_cexec::site_id(&site.file, site.line);
+                    format!(", driver `{id}`")
+                } else {
+                    String::new()
+                },
                 why.join("; ")
             ));
         }
@@ -4895,6 +5113,82 @@ static void f(struct a *x, struct b *y, struct r *r)
         assert_eq!(s.checks[0].state, SiteState::Unreviewed);
     }
 
+    /// A site in PHP or JavaScript gets the same three states by the same
+    /// check: each quote on its line, each chain from the site's function
+    /// through what it calls. A script's own code is the place of a site
+    /// that is in no function, and no driver is asked for.
+    #[test]
+    fn php_and_javascript_sites_get_the_same_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |f: &str, t: &str| std::fs::write(tmp.path().join(f), t).unwrap();
+        write(
+            "page.php",
+            "<?php\n$title = clean($_GET['t']);\necho '<h1>' . $title . '</h1>';\nfunction clean($s)\n{\n    return preg_replace('/\\W/', '', $s);\n}\n",
+        );
+        write(
+            "api.js",
+            "function load(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction again(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction show(id) {\n  ensure(id);\n  const x = Cache.getThing(id);\n  return x.name;\n}\nfunction other(id) {\n  const y = Cache.getThing(id);\n  return y.name;\n}\nfunction ensure(id) {\n  if (!Cache.getThing(id)) throw new Error(id);\n}\n",
+        );
+        let scoped: Vec<ScopedFile> = ["api.js", "page.php"]
+            .iter()
+            .map(|p| ScopedFile {
+                path: p.to_string(),
+                lines: 1,
+            })
+            .collect();
+        let (groups, all) = review(tmp.path(), &scoped);
+        let at: Vec<(&str, usize, SiteKind, Option<&str>)> = all
+            .iter()
+            .map(|s| (s.file.as_str(), s.line, s.kind, s.function.as_deref()))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("api.js", 13, SiteKind::EmptyResult, Some("show")),
+                ("api.js", 17, SiteKind::EmptyResult, Some("other")),
+                ("page.php", 3, SiteKind::OutputEncoding, None),
+            ]
+        );
+        let text = skill_text(std::slice::from_ref(&groups));
+        assert!(text.contains("```js") && text.contains("```php"), "{text}");
+        assert!(!text.contains("drivers/driver-NNN.json"), "{text}");
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        let verdict = |n: usize, v: serde_json::Value| {
+            std::fs::write(
+                staging.join(VERDICTS_DIR).join(format!("site-{n}.json")),
+                v.to_string(),
+            )
+            .unwrap()
+        };
+        let cite = |f: &str, line: usize, quote: &str| serde_json::json!({"file": f, "line": line, "quote": quote});
+        verdict(
+            1,
+            serde_json::json!({"file": "api.js", "line": 13, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);"), cite("api.js", 21, "throw new Error(id)")]]}),
+        );
+        verdict(
+            2,
+            serde_json::json!({"file": "api.js", "line": 17, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);")]]}),
+        );
+        verdict(
+            3,
+            serde_json::json!({"file": "page.php", "line": 3, "holds": true, "guarantee": "checked", "why": "only word characters", "evidence": [[cite("page.php", 2, "$title = clean("), cite("page.php", 6, "preg_replace(")]]}),
+        );
+        let s = settle(tmp.path(), &staging, &all, &[]);
+        let states: Vec<SiteState> = s.checks.iter().map(|c| c.state).collect();
+        assert_eq!(
+            states,
+            [
+                SiteState::Cleared,
+                SiteState::Unreviewed,
+                SiteState::Cleared
+            ],
+            "{:?}",
+            s.checks
+        );
+        assert!(check_failed_sites(&s).is_empty());
+    }
+
     /// The expectations are class knowledge: no CVE identifier and no
     /// line reference.
     #[test]
@@ -4909,6 +5203,8 @@ static void f(struct a *x, struct b *y, struct r *r)
             SiteKind::Comparator,
             SiteKind::OutputEncoding,
             SiteKind::UncomparedSetting,
+            SiteKind::MissingGuard,
+            SiteKind::EmptyResult,
         ] {
             let e = expectation(k);
             assert!(!e.contains("CVE"), "{e}");

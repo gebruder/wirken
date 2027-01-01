@@ -279,6 +279,15 @@ fn is_function_header(header: &str) -> bool {
         .contains(&name)
 }
 
+/// [`mask`] for a PHP or JavaScript file.
+pub(super) fn masked(file: &str, text: &str) -> String {
+    let lang = match super::lyrik_siblings::lang(file) {
+        Some(super::lyrik_siblings::Lang::Js) => Lang::Js,
+        _ => Lang::Php,
+    };
+    mask(text, lang)
+}
+
 /// `text` with comments, strings and, in JavaScript, regular expressions
 /// blanked to spaces, newlines kept.
 fn mask(text: &str, lang: Lang) -> String {

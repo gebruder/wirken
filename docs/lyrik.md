@@ -279,8 +279,9 @@ line is also printed and written to the per-run log as `lyrik.scope.coverage`
 (`crates/cli/src/commands/lyrik_coverage.rs`, `lyrik_scope_coverage.rs`).
 
 **Lifetime review.** In a per-walk run whose scoped files include C source
-(`.c`, `.h`, or a template the build fills in, `.c.in`, `.h.in`), the runner finds, lexically and with no model involved, the sites
-where an object's lifetime is at stake. There are four kinds:
+(`.c`, `.h`, or a template the build fills in, `.c.in`, `.h.in`), PHP or JavaScript,
+the runner finds, lexically and with no model involved, the sites to review. In C it starts
+with those where an object's lifetime is at stake, of four kinds:
 
 - a call through a function pointer (a callback or hook), which can re-enter
   the caller while it still holds pointers;
@@ -344,12 +345,36 @@ own code can show to be wrong:
   that no function deciding on reuse reads (CWE-287, CWE-295, CWE-488, CWE-1023).
   A setting is a member of a struct named for configuration that an option
   handler assigns, directly or through a table indexed by a constant. The site is
-  its declaration, and each deciding function in a file that sets something up
-  with one.
+  its declaration, and each deciding function. A deciding function's site names
+  the settings its file sets something up with, and the settings and state of the
+  object that other code reads beside an input the function compares;
+- a branch of a deciding function that accepts, or goes on, without a comparison
+  its sibling branches make, and a comparison made only under a condition;
+- a function that makes the key a connection, session or cached object is kept
+  under.
 
-Code under a directory named `test`, `tests` or `fuzz` is not read for these. A
-clearance of a setting's declaration starts its evidence in a function that reads
-the setting.
+In C, PHP and JavaScript, at lines none of those hold, it lists what a line leaves
+out that the code beside it has:
+
+- an operation used without the check that at least three in four of the
+  functions using it make first; a route's handler that never reads one of the
+  identifiers its path names; and, in C, a macro or short function that tests for
+  some members of an enumeration (CWE-862, CWE-639, CWE-697, CWE-1023);
+- a value written with no encoder into a page, markup, a header or a query, in PHP
+  and JavaScript, one site per value and file, and in C a value written between a
+  label and a newline by the call that writes those (CWE-79, CWE-89, CWE-93,
+  CWE-116). A function that does little but call the language's own encoder is an
+  encoder too;
+- a lookup whose result the target's code mostly tests, used with no test, or
+  refused only on a comparison with `undefined` or `null`, and in C a lookup at an
+  index past the one its loop bounds (CWE-252, CWE-476, CWE-754, CWE-863).
+
+Code under a directory named `test`, `tests` or `fuzz` is not read for these, nor,
+for the last three, `vendor`, `node_modules`, `third_party`, `dist` and minified
+files. A clearance of a setting's declaration starts its evidence in a function
+that reads the setting. In PHP and JavaScript a chain follows a call by its name,
+a method's too, and a site outside every function starts its evidence in the
+script's own code. No driver is asked for there.
 
 The value and usage sites get the same three states as the others; a finding at
 one is staged as `improper_error_handling`, `integer_truncation`,
@@ -3044,8 +3069,8 @@ change them:
   `incomplete_at_tool_rounds` for a walk stopped at the tool round limit, and
   `stopped_at_cost_ceiling` with `ceiling_reached` for a walk stopped at any
   of the run's ceilings.
-- `lifetime_review`, a top-level object present when the run's scoped C files
-  have lifetime sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
+- `lifetime_review`, a top-level object present when the run's scoped files have
+  review sites: `walk`, `sites_found`, `by_kind`, `groups_given`,
   `sites_given` (`file`, `line`, `kind`, `callee`, `function`, and for a
   store `holder` and `sources`, for a container or struct copy `shares`, for a
   struct copy `struct_type`, and for a

@@ -249,7 +249,11 @@ async fn preprocess_for_lifetime(
 ) {
     let mut generated = std::collections::HashMap::new();
     let mut notes = Vec::new();
-    let mut files: Vec<&str> = sites.iter().map(|s| s.file.as_str()).collect();
+    let mut files: Vec<&str> = sites
+        .iter()
+        .map(|s| s.file.as_str())
+        .filter(|f| super::lyrik_lifetime::is_c(f))
+        .collect();
     files.sort();
     files.dedup();
     let out_dir = staging.join("preprocessed");
@@ -2002,7 +2006,7 @@ async fn dispatch_via_agent_runtime(
     let walks_source_dir = resolve_walks_dir(config, &super::config().data_dir)?;
     let mut walks_cfg =
         parse_walks_config(config, &walks_source_dir).context("parse walks config")?;
-    // The lifetime sites of the scoped C files, found by the runner. A
+    // The lifetime review's sites in the scoped files, found by the runner. A
     // per-walk run with any gets the walk the runner writes for them.
     let (lifetime_groups, lifetime_sites) = lifetime_review_of(target, config);
     // In batches: the first in the walk's text, each further one sent in
@@ -6934,7 +6938,7 @@ fn envelope_line(runtime: Option<&str>) -> String {
     }
 }
 
-/// The lifetime review of the run's scoped C files: the groups the
+/// The lifetime review of the run's scoped files: the groups the
 /// review walk is given and every site found.
 fn lifetime_review_of(
     target: &Path,

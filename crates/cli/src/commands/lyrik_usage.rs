@@ -12,16 +12,16 @@
 //! What a parser may leave unset, which functions are comparators and which
 //! fields are settings are read from the target, not from a list.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::lyrik_lifetime::{Function, Site, SiteKind, functions, mask};
 use super::lyrik_shapes::{from, span, upto};
 
 /// A word, a string or an operator of a C source, with its line.
 #[derive(Debug, Clone, Copy)]
-struct Tok<'a> {
-    s: &'a str,
-    line: usize,
+pub(super) struct Tok<'a> {
+    pub(super) s: &'a str,
+    pub(super) line: usize,
 }
 
 fn is_word(s: &str) -> bool {
@@ -42,7 +42,7 @@ fn is_constant(s: &str) -> bool {
 }
 
 /// The tokens of `text`, comments and preprocessor lines left out.
-fn tokens(text: &str) -> Vec<Tok<'_>> {
+pub(super) fn tokens(text: &str) -> Vec<Tok<'_>> {
     let mut out: Vec<Tok> = Vec::new();
     let (mut i, mut line) = (0, 1);
     let mut fresh = true;
@@ -260,6 +260,53 @@ pub struct Facts {
     decided_on: HashSet<String>,
     /// The settings no deciding function reads.
     unread: BTreeSet<String>,
+    /// Per struct, its members.
+    structs: HashMap<String, BTreeSet<String>>,
+    /// Per deciding function, the structs it is given, what it reads and
+    /// which functions it calls.
+    deciding: BTreeMap<String, Decision>,
+    /// What each other function reads together: fields, and the constants
+    /// a table of settings is indexed by.
+    together: Vec<BTreeSet<String>>,
+    /// Members some code tests.
+    conditions: HashSet<String>,
+    /// Names some enumeration has.
+    enumerated: HashSet<String>,
+    /// Members that hold another struct, or point to one.
+    holders: HashSet<String>,
+    /// Per deciding function, what it and its like leave out.
+    left_out: BTreeMap<String, Vec<String>>,
+}
+
+/// A function that decides if two things are the same.
+#[derive(Debug, Default, Clone)]
+struct Decision {
+    structs: BTreeSet<String>,
+    reads: BTreeSet<String>,
+    calls: BTreeSet<String>,
+}
+
+/// The fields a function reads, each the last of its expression, and the
+/// constants it indexes a field by.
+fn inputs(body: &[Tok]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = (0..body.len())
+        .filter_map(|i| path_at(body, i))
+        .filter(|p| at(body, p.end) != "=" && at(body, p.end) != "(")
+        .map(|p| p.field.to_string())
+        .collect();
+    out.extend(
+        body.windows(3)
+            .filter(|w| w[0].s == "[" && is_constant(w[1].s) && w[2].s == "]")
+            .map(|w| w[1].s.to_string()),
+    );
+    out
+}
+
+/// Whether a function's name says it makes the key an object is kept under.
+fn makes_key(name: &str) -> bool {
+    contains_any(name, &["key"])
+        && contains_any(name, &["make", "build", "creat", "gen", "compos"])
+        && contains_any(name, &["peer", "cache", "sess", "conn", "pool"])
 }
 
 /// Whether code at `path` is the target's tests, which are not read.
@@ -296,13 +343,17 @@ fn arguments<'t, 'a>(t: &'t [Tok<'a>], open: usize) -> Vec<&'t [Tok<'a>]> {
 /// The members of a struct whose name says it holds settings: the struct's
 /// name, and each member with its line.
 fn settings_structs<'a>(t: &[Tok<'a>]) -> Vec<(&'a str, Vec<(&'a str, usize)>)> {
+    structs(t, |name| {
+        contains_any(name, &["conf", "cfg", "option", "opts", "setting", "param"])
+    })
+}
+
+/// The structs `t` defines whose name passes `of`, with their members.
+fn structs<'a>(t: &[Tok<'a>], of: impl Fn(&str) -> bool) -> Vec<(&'a str, Vec<(&'a str, usize)>)> {
     let mut out = Vec::new();
     for i in 0..t.len() {
         let name = at(t, i + 1);
-        if at(t, i) != "struct"
-            || at(t, i + 2) != "{"
-            || !contains_any(name, &["conf", "cfg", "option", "opts", "setting", "param"])
-        {
+        if at(t, i) != "struct" || at(t, i + 2) != "{" || !of(name) {
             continue;
         }
         let end = past_bracket(t, i + 2).saturating_sub(1);
@@ -393,6 +444,12 @@ impl Facts {
             }
             // `x->f = table[CONSTANT];`
             let end = (i + 2..t.len()).find(|k| t[*k].s == ";").unwrap_or(t.len());
+            // or through a call that copies it.
+            let end = if at(&t, end.saturating_sub(1)) == ")" {
+                end - 1
+            } else {
+                end
+            };
             if end >= 3
                 && at(&t, end - 1) == "]"
                 && at(&t, end - 3) == "["
@@ -434,6 +491,35 @@ impl Facts {
             self.members
                 .extend(members.into_iter().map(|(m, _)| m.to_string()));
         }
+        for i in 0..t.len() {
+            let open = i + if at(&t, i + 1) == "{" { 1 } else { 2 };
+            if t[i].s == "enum" && at(&t, open) == "{" {
+                let end = past_bracket(&t, open);
+                self.enumerated.extend(
+                    t[open..end]
+                        .iter()
+                        .filter(|t| is_constant(t.s))
+                        .map(|t| t.s.to_string()),
+                );
+            }
+            if t[i].s == "struct" && ["*", ";"].contains(&at(&t, i + 3)) {
+                self.holders.insert(at(&t, i + 2).to_string());
+            }
+            if t[i].s == "struct" && at(&t, i + 2) == "*" {
+                self.holders.insert(at(&t, i + 3).to_string());
+            }
+        }
+        for (name, members) in structs(&t, |_| true) {
+            self.structs
+                .entry(name.to_string())
+                .or_default()
+                .extend(members.into_iter().map(|(m, _)| m.to_string()));
+        }
+        self.conditions.extend((0..t.len()).filter_map(|i| {
+            let p = path_at(&t, i)?;
+            (["==", "!="].contains(&at(&t, p.end)) || before(&t, i) == "!")
+                .then(|| p.field.to_string())
+        }));
         for f in functions(&mask(text)) {
             let body = body_of(&t, &f);
             if handles_options(&f.name, body) {
@@ -447,6 +533,29 @@ impl Facts {
                         .filter(|w| w[0].s == "[" && is_constant(w[1].s) && w[2].s == "]")
                         .map(|w| w[1].s.to_string()),
                 );
+            }
+            if decides(&f.name) {
+                let header = t.partition_point(|t| t.line < f.start)
+                    ..t.partition_point(|t| t.line <= f.body);
+                let d = self.deciding.entry(f.name.clone()).or_default();
+                d.structs.extend(
+                    t.get(header)
+                        .unwrap_or_default()
+                        .windows(3)
+                        .filter(|w| w[0].s == "struct" && w[2].s == "*")
+                        .map(|w| w[1].s.to_string()),
+                );
+                d.reads.extend(inputs(body));
+                d.calls.extend(
+                    body.windows(2)
+                        .filter(|w| w[1].s == "(" && is_word(w[0].s) && w[0].s != f.name)
+                        .map(|w| w[0].s.to_string()),
+                );
+            } else if !handles_options(&f.name, body) {
+                let read = inputs(body);
+                if read.len() > 1 {
+                    self.together.push(read);
+                }
             }
             if decides(&f.name) {
                 self.decided_on
@@ -489,7 +598,252 @@ impl Facts {
             BTreeSet::new()
         };
         self.decided_on.retain(|f| settings.contains(f));
+        self.leave_out();
     }
+
+    /// For each function that decides on a setting, and each that calls two
+    /// of them, the inputs of its objects that none of them reads and that
+    /// other code reads beside one it does compare.
+    fn leave_out(&mut self) {
+        let mut own: BTreeSet<String> = self
+            .deciding
+            .iter()
+            .filter(|(_, d)| d.reads.iter().any(|r| self.decided_on.contains(r)))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let over: Vec<String> = self
+            .deciding
+            .iter()
+            .filter(|(_, d)| d.calls.iter().filter(|c| own.contains(*c)).count() >= 2)
+            .map(|(n, _)| n.clone())
+            .collect();
+        // What an umbrella function calls decides with it.
+        let under: Vec<String> = over
+            .iter()
+            .flat_map(|o| &self.deciding[o].calls)
+            .filter(|c| self.deciding.contains_key(*c))
+            .cloned()
+            .collect();
+        own.extend(over.iter().cloned());
+        own.extend(under);
+        let read: BTreeSet<&String> = self.deciding.values().flat_map(|d| &d.reads).collect();
+        // A setting under a constant, compared as the field it is copied to.
+        let copied: HashMap<&String, &String> =
+            self.from_table.iter().map(|(f, c)| (c, f)).collect();
+        let compared =
+            |i: &String| read.contains(i) || copied.get(i).is_some_and(|f| read.contains(f));
+        let given: BTreeSet<&String> = own
+            .iter()
+            .flat_map(|o| &self.deciding[o].structs)
+            .filter_map(|s| self.structs.get(s))
+            .flatten()
+            .collect();
+        let input = |i: &String| {
+            !compared(i)
+                && !self.holders.contains(i)
+                && ((self.indexes.contains(i) && self.enumerated.contains(i))
+                    || (given.contains(i) && self.conditions.contains(i)))
+        };
+        // How many functions read each, so that one read everywhere relates
+        // nothing.
+        let mut count: HashMap<&String, usize> = HashMap::new();
+        for i in self.together.iter().flatten() {
+            *count.entry(i).or_default() += 1;
+        }
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for o in &own {
+            let d = &self.deciding[o];
+            let mut reads: BTreeSet<&String> = d.reads.iter().collect();
+            if over.contains(o) {
+                reads.extend(
+                    d.calls
+                        .iter()
+                        .filter_map(|c| self.deciding.get(c))
+                        .flat_map(|d| &d.reads),
+                );
+            }
+            let mut near: BTreeMap<&String, usize> = BTreeMap::new();
+            for t in &self.together {
+                let beside = t.iter().any(|i| {
+                    (reads.contains(i) || copied.get(i).is_some_and(|f| reads.contains(f)))
+                        && count.get(i).is_some_and(|n| *n <= 12)
+                });
+                if beside {
+                    for i in t.iter().filter(|i| input(i)) {
+                        *near.entry(i).or_default() += 1;
+                    }
+                }
+            }
+            let mut near: Vec<(&String, usize)> = near.into_iter().collect();
+            // Those read mostly beside a compared one first.
+            let share =
+                |(i, n): &(&String, usize)| n * 1000 / count.get(*i).copied().unwrap_or(1).max(3);
+            near.sort_by_key(|x| (std::cmp::Reverse(share(x)), x.0));
+            out.insert(
+                o.clone(),
+                near.into_iter()
+                    .take(MAX_LEFT_OUT)
+                    .map(|(i, _)| i.clone())
+                    .collect(),
+            );
+        }
+        self.left_out = out;
+        self.together.clear();
+        self.deciding.clear();
+        self.structs.clear();
+        self.conditions.clear();
+        self.enumerated.clear();
+        self.holders.clear();
+    }
+}
+
+/// The most inputs one deciding function's site names.
+const MAX_LEFT_OUT: usize = 12;
+
+/// One `if` of a chain: its line, its condition and what it runs.
+struct Arm<'t, 'a> {
+    line: usize,
+    when: &'t [Tok<'a>],
+    then: &'t [Tok<'a>],
+}
+
+/// The end of the statement at `i`, one past it.
+fn past_statement(t: &[Tok], i: usize) -> usize {
+    match at(t, i) {
+        "{" => past_bracket(t, i),
+        "if" | "while" | "for" | "switch" => {
+            let end = past_statement(t, past_bracket(t, i + 1));
+            if at(t, i) == "if" && at(t, end) == "else" {
+                past_statement(t, end + 1)
+            } else {
+                end
+            }
+        }
+        _ => {
+            let mut k = i;
+            while k < t.len() && t[k].s != ";" {
+                k = if ["(", "{", "["].contains(&t[k].s) {
+                    past_bracket(t, k)
+                } else {
+                    k + 1
+                };
+            }
+            k + 1
+        }
+    }
+}
+
+/// Whether `t` compares two values.
+fn compares(t: &[Tok]) -> bool {
+    t.iter().enumerate().any(|(i, x)| {
+        ["==", "!="].contains(&x.s)
+            || (at(t, i + 1) == "("
+                && contains_any(x.s, &["cmp", "equal", "match", "same", "differ"]))
+    })
+}
+
+fn refuses(t: &[Tok]) -> bool {
+    t.windows(2)
+        .any(|w| w[0].s == "return" && ["FALSE", "false", "0", "NULL"].contains(&w[1].s))
+}
+
+/// Where a deciding function accepts, or goes on, without a comparison that
+/// its other branches make: the line, and how.
+fn skips(body: &[Tok]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let text = |t: &[Tok]| -> String {
+        let s: Vec<&str> = t.iter().map(|t| t.s).collect();
+        s.join(" ").chars().take(100).collect()
+    };
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].s == "return"
+            && ["TRUE", "true", "1"].contains(&at(body, i + 1))
+            && body[i + 2..].iter().any(|t| t.s == "return")
+        {
+            out.push((
+                body[i].line,
+                "accepts here, before the comparisons after it".to_string(),
+            ));
+        }
+        if body[i].s != "if" {
+            i += 1;
+            continue;
+        }
+        let mut arms: Vec<Arm> = Vec::new();
+        let mut other = false;
+        let mut k = i;
+        while at(body, k) == "if" {
+            let c = past_bracket(body, k + 1);
+            let end = past_statement_alone(body, c);
+            arms.push(Arm {
+                line: body[k].line,
+                when: body.get(k + 2..c.saturating_sub(1)).unwrap_or_default(),
+                then: body.get(c..end.min(body.len())).unwrap_or_default(),
+            });
+            if at(body, end) != "else" {
+                break;
+            }
+            k = end + 1;
+            other = at(body, k) != "if";
+        }
+        let inner = |a: &Arm| compares(a.then) && refuses(a.then);
+        if arms.iter().any(inner) {
+            if let [a] = &arms[..] {
+                // The condition is the comparison where the body ends by
+                // refusing.
+                let decides = compares(a.when)
+                    && refuses(a.then.rsplitn(3, |t| t.s == ";").nth(1).map_or(&[], |t| t));
+                if !other && !decides {
+                    out.push((a.line, format!("compares only when {}", text(a.when))));
+                }
+            } else if let Some(a) = arms.iter().skip(1).find(|a| refuses(a.then)) {
+                out.push((
+                    a.line,
+                    format!("makes other comparisons when {}", text(a.when)),
+                ));
+            }
+        } else if let [a] = &arms[..]
+            && refuses(a.then)
+        {
+            // `if (only_when && differs)`
+            let parts = split_and(a.when);
+            if let Some(w) = parts.iter().find(|p| !compares(p))
+                && parts.iter().any(|p| compares(p))
+            {
+                out.push((a.line, format!("compares only when {}", text(w))));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The end of the statement at `i`, an `else` after it left out.
+fn past_statement_alone(t: &[Tok], i: usize) -> usize {
+    if at(t, i) == "{" {
+        past_bracket(t, i)
+    } else {
+        past_statement(t, i)
+    }
+}
+
+/// `t` split at the `&&` outside brackets.
+fn split_and<'t, 'a>(t: &'t [Tok<'a>]) -> Vec<&'t [Tok<'a>]> {
+    let (mut out, mut start, mut depth) = (Vec::new(), 0, 0i32);
+    for (k, x) in t.iter().enumerate() {
+        match x.s {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "&&" if depth == 0 => {
+                out.push(&t[start..k]);
+                start = k + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&t[start..]);
+    out
 }
 
 /// Where a value goes in the text around it.
@@ -660,20 +1014,13 @@ pub fn sites(path: &str, text: &str, facts: &Facts) -> Vec<Site> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut add = |line: usize, kind: SiteKind, what: String, function: Option<&str>| {
-        out.push(Site {
-            file: path.to_string(),
+        out.push(Site::at(
+            path,
             line,
             kind,
-            callee: what,
-            function: function.map(str::to_string),
-            holder: None,
-            sources: Vec::new(),
-            shares: None,
-            struct_type: None,
-            paths: Vec::new(),
-            reentry_paths: Vec::new(),
-            reentry_paths_unlisted: 0,
-        });
+            what,
+            function.map(str::to_string),
+        ));
     };
     for f in functions(&mask(text)) {
         let body = body_of(&t, &f);
@@ -685,20 +1032,23 @@ pub fn sites(path: &str, text: &str, facts: &Facts) -> Vec<Site> {
         if facts.passed_to_sort.contains(&f.name) {
             add(named, SiteKind::Comparator, f.name.clone(), Some(&f.name));
         }
-        // A function that decides on some setting, and those its file sets
-        // something up with that no such function reads.
-        if decides(&f.name) && fields(body).any(|(_, n)| facts.decided_on.contains(n)) {
-            let missing: Vec<&str> = facts
-                .unread
-                .iter()
-                .filter(|s| {
-                    facts
-                        .set_up_with
-                        .get(*s)
-                        .is_some_and(|by| by.iter().any(|(file, _)| file == path))
-                })
-                .map(String::as_str)
-                .collect();
+        // A function that decides on some setting: what it leaves out, and
+        // where it compares less than its other branches do.
+        if let Some(near) = facts.left_out.get(&f.name) {
+            let mut missing: Vec<&str> = near.iter().map(String::as_str).collect();
+            missing.extend(
+                facts
+                    .unread
+                    .iter()
+                    .filter(|s| {
+                        facts
+                            .set_up_with
+                            .get(*s)
+                            .is_some_and(|by| by.iter().any(|(file, _)| file == path))
+                    })
+                    .map(String::as_str)
+                    .filter(|s| !near.iter().any(|n| n == s)),
+            );
             if !missing.is_empty() {
                 add(
                     named,
@@ -707,6 +1057,22 @@ pub fn sites(path: &str, text: &str, facts: &Facts) -> Vec<Site> {
                     Some(&f.name),
                 );
             }
+            for (line, how) in skips(body) {
+                add(
+                    line,
+                    SiteKind::UncomparedSetting,
+                    format!("{}, which {how}", f.name),
+                    Some(&f.name),
+                );
+            }
+        }
+        if makes_key(&f.name) && inputs(body).len() >= 3 {
+            add(
+                named,
+                SiteKind::UncomparedSetting,
+                format!("{}, which makes the key an object is kept under", f.name),
+                Some(&f.name),
+            );
         }
         let checked: HashSet<String> = tested(body).into_iter().map(|p| p.text).collect();
         let mut seen = HashSet::new();
@@ -906,5 +1272,66 @@ mod tests {
         assert!(found(&files[..2], "c.h", kind).is_empty());
         assert_eq!(struct_around(h, 3), Some((1, 6)));
         assert_eq!(struct_around(opt, 3), None);
+    }
+
+    /// A function that decides on reuse names what code reads beside an
+    /// input it compares, and each branch that compares less is a site; so
+    /// is the function that makes a cache key.
+    #[test]
+    fn a_reuse_decision_names_what_it_and_its_branches_leave_out() {
+        let header = "enum opt { S_DEV, S_ADDR, S_LAST };\n\
+                      struct conf { int level; int mode; };\n\
+                      struct link {\n  struct conf conf;\n  char *dev;\n  int a_state;\n  int b_state;\n};\n";
+        let opts = "int set_option(struct all *s, int opt)\n{\n  s->set.level = 1;\n  s->set.mode = 2;\n  \
+                    store(&s->str[S_DEV]);\n  store(&s->str[S_ADDR]);\n  return 0;\n}\n";
+        let make = "int link_connect(struct all *s, struct link *l)\n{\n  l->dev = dup(s->str[S_DEV]);\n  \
+                    bind(s->str[S_DEV], s->str[S_ADDR], s->set.level, s->set.mode);\n  return 0;\n}\n\
+                    int link_login(struct link *l)\n{\n  if(l->a_state == 1 || l->b_state == 1)\n    return 1;\n  return 0;\n}\n";
+        let decide = "static bool link_match(struct link *l, struct want *w)\n{\n  \
+                      if(l->conf.level != w->conf.level || l->conf.mode != w->conf.mode)\n    return FALSE;\n  \
+                      if(w->need_dev) {\n    if(cmp(l->dev, w->dev))\n      return FALSE;\n  }\n  \
+                      if(w->tls && !same_tls(l, w))\n    return FALSE;\n  \
+                      if(w->a) {\n    if(l->a_state != w->a_state)\n      return FALSE;\n  }\n  \
+                      else if(l->a_state != 0)\n    return FALSE;\n  \
+                      if(w->any)\n    return TRUE;\n  return l->port == w->port;\n}\n";
+        let files = [
+            ("a.h", header),
+            ("opts.c", opts),
+            ("make.c", make),
+            ("decide.c", decide),
+        ];
+        let got = found(&files, "decide.c", SiteKind::UncomparedSetting);
+        let at = |line: usize| {
+            got.iter()
+                .find(|(l, _)| *l == line)
+                .map(|(_, w)| w.as_str())
+        };
+        let whole = at(1).expect("the function");
+        assert!(
+            whole.contains("b_state") && whole.contains("S_ADDR"),
+            "{whole}"
+        );
+        assert!(
+            !whole.contains("a_state") && !whole.contains("S_DEV"),
+            "{whole}"
+        );
+        for (line, word) in [
+            (5, "only when"),
+            (9, "only when"),
+            (15, "other"),
+            (18, "accepts"),
+        ] {
+            assert!(
+                at(line).is_some_and(|w| w.contains(word)),
+                "{line}: {got:?}"
+            );
+        }
+        // A straight comparison is no branch.
+        assert!(at(3).is_none(), "{got:?}");
+
+        let key = "int peer_key_make(struct peer *p, struct buf *b)\n{\n  \
+                   add(b, p->host, p->port);\n  return add(b, p->level);\n}\n";
+        let got = found(&[("k.c", key)], "k.c", SiteKind::UncomparedSetting);
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 }

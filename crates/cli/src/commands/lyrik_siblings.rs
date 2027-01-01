@@ -39,13 +39,13 @@ pub struct Sibling {
     pub end: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Lang {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Lang {
     Php,
     Js,
 }
 
-fn lang(file: &str) -> Option<Lang> {
+pub(super) fn lang(file: &str) -> Option<Lang> {
     match file.rsplit('.').next().unwrap_or_default() {
         "php" | "inc" | "phtml" => Some(Lang::Php),
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Some(Lang::Js),
@@ -54,9 +54,9 @@ fn lang(file: &str) -> Option<Lang> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Tok<'a> {
-    s: &'a str,
-    line: usize,
+pub(super) struct Tok<'a> {
+    pub(super) s: &'a str,
+    pub(super) line: usize,
 }
 
 fn word_char(c: char) -> bool {
@@ -77,7 +77,7 @@ impl<'a> Tok<'a> {
 
 /// The words, strings and operators of `text`, without comments or, in
 /// PHP, the text outside its tags. A regular expression is one token.
-fn tokens(text: &str, lang: Lang) -> Vec<Tok<'_>> {
+pub(super) fn tokens(text: &str, lang: Lang) -> Vec<Tok<'_>> {
     let mut out: Vec<Tok> = Vec::new();
     let mut line = 1;
     let mut i = 0;
@@ -417,6 +417,46 @@ pub fn siblings(file: &str, text: &str, line: usize) -> Vec<Sibling> {
                     .is_some_and(|t| CONTROL.contains(&t.s))
                 && levels.contains(&blocks[b].parent))
     })
+}
+
+/// The functions of a PHP or JavaScript file that have a name: a route, an
+/// entry of a table, a method, a function declared or assigned under one.
+/// A callback without one belongs to the function around it.
+pub(super) fn functions(file: &str, text: &str) -> Vec<super::lyrik_lifetime::Function> {
+    let Some(lang) = lang(file) else {
+        return Vec::new();
+    };
+    let toks = tokens(text, lang);
+    let blocks = blocks(&toks, text.split('\n').count());
+    (0..blocks.len())
+        .filter_map(|b| {
+            let (form, start) = form(&blocks, b)?;
+            let name = match form {
+                Form::Route { name, .. } | Form::Entry(name) | Form::Method(name) => name,
+                Form::Function => {
+                    // `function name(`, `a.name = function`, `name = (...) =>`
+                    let h = &blocks[b].head;
+                    let after = h
+                        .iter()
+                        .position(|t| t.s == "function")
+                        .and_then(|i| h.get(i + 1))
+                        .filter(|t| t.is_word());
+                    let set = h
+                        .iter()
+                        .position(|t| t.s == "=")
+                        .and_then(|i| h.get(i.checked_sub(1)?))
+                        .filter(|t| t.is_word());
+                    after.or(set)?.s.to_string()
+                }
+            };
+            Some(super::lyrik_lifetime::Function {
+                name,
+                start,
+                body: start,
+                end: blocks[b].end,
+            })
+        })
+        .collect()
 }
 
 fn head_text(head: &[Tok]) -> String {

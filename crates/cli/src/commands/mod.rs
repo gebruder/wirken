@@ -35,6 +35,7 @@ pub mod lyrik_cvss;
 pub mod lyrik_disk;
 pub mod lyrik_fix;
 pub mod lyrik_fix_arms;
+pub mod lyrik_gaps;
 pub mod lyrik_git;
 pub mod lyrik_impact;
 pub mod lyrik_ledger;
