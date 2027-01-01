@@ -365,16 +365,21 @@ out that the code beside it has:
   label and a newline by the call that writes those (CWE-79, CWE-89, CWE-93,
   CWE-116). A function that does little but call the language's own encoder is an
   encoder too;
-- a lookup whose result the target's code mostly tests, used with no test, or
-  refused only on a comparison with `undefined` or `null`, and in C a lookup at an
-  index past the one its loop bounds (CWE-252, CWE-476, CWE-754, CWE-863).
+- a lookup whose result the target's code mostly tests, whose empty value reaches
+  a use that matters: in C and PHP a dereference with no test; in JavaScript, where
+  reading a member of an empty value raises an error, a call that decides a
+  permission or writes and is given the result untested; in each, a permission
+  check that refuses only on a comparison with `undefined` or `null`; and in C a
+  lookup at an index past the one its loop bounds (CWE-252, CWE-476, CWE-754,
+  CWE-863).
 
 Code under a directory named `test`, `tests` or `fuzz` is not read for these, nor,
 for the last three, `vendor`, `node_modules`, `third_party`, `dist` and minified
 files. A clearance of a setting's declaration starts its evidence in a function
 that reads the setting. In PHP and JavaScript a chain follows a call by its name,
 a method's too, and a site outside every function starts its evidence in the
-script's own code. No driver is asked for there.
+script's own code. A site in a macro takes the macro's definition as its
+function. No driver is asked for there.
 
 The value and usage sites get the same three states as the others; a finding at
 one is staged as `improper_error_handling`, `integer_truncation`,
@@ -3225,11 +3230,14 @@ a `pqc` finding.
 **Unparseable staged findings.** After each walk turn the runner rewrites any
 staged finding or rejection whose strings hold raw control characters (a tab
 copied from tab-indented source, say) with those characters escaped, so it
-parses. A staged finding that still cannot be parsed at aggregation is dropped
-on its own: `findings.json` lists it under `unparseable_findings` (`walk`,
-`file`, `error`), the per-run log records `lyrik.finding.unparseable`, the run
-prints how many were dropped from which walks, and every other finding of the
-run is kept.
+parses. A staged finding that still cannot be parsed, or is malformed (its
+`location` has no `file` or no `line_start`, or its `origin` is not an object),
+goes back to its walk once, before the walk is asked about its open claims, to be
+written again. One that still cannot be read at aggregation is dropped on its own:
+`findings.json` lists it under `unparseable_findings` (`walk`, `file`, `error`,
+which starts with `malformed:` for the second case), the per-run log records
+`lyrik.finding.unparseable`, the run prints how many were dropped from which walks,
+and every other finding of the run is kept. A malformed finding answers no claim.
 
 **Funnel.** `findings.json` carries `funnel`, the run prints it at the end,
 and the SARIF report carries it under the run's `properties.lyrik.funnel`:

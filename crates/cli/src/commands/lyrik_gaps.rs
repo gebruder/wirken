@@ -831,6 +831,8 @@ fn some_members(t: &[Tok], facts: &Facts) -> Option<String> {
 pub fn sites(path: &str, text: &str, facts: &Facts) -> Vec<Site> {
     let t = tokens(path, text);
     let c = is_c(path);
+    let raises =
+        !c && !path.ends_with(".php") && !path.ends_with(".inc") && !path.ends_with(".phtml");
     let mut out: Vec<Found> = Vec::new();
     let all = funcs(path, text, &t);
     for f in &all {
@@ -868,7 +870,7 @@ pub fn sites(path: &str, text: &str, facts: &Facts) -> Vec<Site> {
         {
             out.push((f.start, SiteKind::MissingGuard, what, name.clone()));
         }
-        empty_results(f, facts, c, &mut out);
+        empty_results(f, facts, c, raises, &mut out);
         if c {
             pieces(f, &mut out);
         }
@@ -956,8 +958,44 @@ fn odd_ones(f: &Func, facts: &Facts, out: &mut Vec<Found>) {
     }
 }
 
-/// The lookups of `f` whose empty result is used, stored or half refused.
-fn empty_results(f: &Func, facts: &Facts, c: bool, out: &mut Vec<Found>) {
+/// Whether a function's name says it decides who may do something.
+fn permits(name: &str) -> bool {
+    checks(name)
+        && words(name).iter().any(|w| {
+            [
+                "check", "verif", "allow", "auth", "permi", "access", "ensure", "require",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p))
+        })
+}
+
+/// Whether `t` hands `what` whole to a call that decides a permission or
+/// writes, before anything reads a member of it.
+fn handed_on(t: &[Tok], what: &[&str]) -> bool {
+    let n = what.len();
+    let Some(k) = (0..t.len()).find(|k| (0..n).all(|j| at(t, k + j) == what[j])) else {
+        return false;
+    };
+    [",", ")"].contains(&at(t, k + n))
+        && ["(", ","].contains(&before(t, k))
+        && calls(&t[..k]).iter().any(|(i, name, _)| {
+            past(t, *i) > k
+                && (permits(name)
+                    || words(name).first().is_some_and(|w| {
+                        [
+                            "insert", "update", "upsert", "save", "store", "write", "set",
+                        ]
+                        .contains(&w.as_str())
+                    }))
+        })
+}
+
+/// The lookups of `f` whose empty result reaches a use that matters: a
+/// dereference, a permission decision or a write. Where reading a member of
+/// an empty value raises an error, as in JavaScript, the read itself stops
+/// the code, so only the last two count.
+fn empty_results(f: &Func, facts: &Facts, c: bool, raises: bool, out: &mut Vec<Found>) {
     let t = f.body;
     for l in lookups(t) {
         // Code that uses it mostly takes it for one that can be empty.
@@ -984,7 +1022,7 @@ fn empty_results(f: &Func, facts: &Facts, c: bool, out: &mut Vec<Found>) {
         let what = format!("{} = {}", l.to.concat(), l.full);
         if let Some((i, _)) = found.first() {
             // A refusal of one empty value lets the others through.
-            let refuses = checks(f.name.rsplit([' ', '.']).next().unwrap_or_default())
+            let refuses = permits(f.name.rsplit([' ', '.']).next().unwrap_or_default())
                 || rest[*i..].iter().take(12).any(|t| t.s == "throw");
             if refuses && found.iter().all(|(_, every)| !every) {
                 out.push((
@@ -1008,7 +1046,12 @@ fn empty_results(f: &Func, facts: &Facts, c: bool, out: &mut Vec<Found>) {
             (0..n).all(|j| at(rest, k + j) == l.to[j])
                 && ["->", ".", "["].contains(&at(rest, k + n))
         });
-        if read || (c && n > 1) {
+        let matters = if raises {
+            read && !["||", "??"].contains(&at(t, l.end)) && handed_on(rest, &l.to)
+        } else {
+            read || (c && n > 1)
+        };
+        if matters {
             out.push((l.line, SiteKind::EmptyResult, what, Some(f.name.clone())));
         }
     }
@@ -1150,10 +1193,11 @@ mod tests {
                   function b(id) {\n  const x = Cache.getThing(id);\n  if (!x) throw new Error();\n  x.go();\n}\n\
                   function use(id) {\n  const x = Cache.getThing(id);\n  return x.name;\n}\n\
                   function checkIt(id) {\n  const x = Cache.getThing(id);\n  if (x === undefined) {\n    throw new Error();\n  }\n}\n\
-                  function opt(id) {\n  const x = Cache.getThing(id);\n  return x?.name;\n}\n";
+                  function opt(id) {\n  const x = Cache.getThing(id);\n  return x?.name;\n}\n\
+                  function gate(u, id) {\n  const x = Cache.getThing(id);\n  const ok = allowMember(u, x);\n  return ok && x.name;\n}\n";
         let got = found(&[("a.js", js)], "a.js", SiteKind::EmptyResult);
         let lines: Vec<usize> = got.iter().map(|(l, _)| *l).collect();
-        assert_eq!(lines, vec![12, 17], "{got:?}");
+        assert_eq!(lines, vec![17, 26], "{got:?}");
 
         let c = "int n(struct s *s)\n{\n  struct x *x = list_value(s->l, 0);\n  if(x == NULL)\n    return 0;\n  return 1;\n}\n\
                  int m(struct s *s)\n{\n  int i;\n  for(i = 0; i < s->n; i++) {\n    s->cur = list_value(s->l, i);\n    \

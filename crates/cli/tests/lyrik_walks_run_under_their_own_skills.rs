@@ -104,7 +104,10 @@ fn a_refused_exec_is_skipped_and_writes_stay_under_lyrik() {
         ),
         call(
             "write_file",
-            serde_json::json!({"path": finding, "content": "{}"}),
+            serde_json::json!({
+                "path": finding,
+                "content": r#"{"location": {"file": "src/auth.c", "line_start": 1}}"#,
+            }),
         ),
         serde_json::json!({"role": "assistant", "content": "Done."}),
     ]);

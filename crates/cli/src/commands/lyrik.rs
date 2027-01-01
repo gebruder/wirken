@@ -3487,7 +3487,7 @@ async fn dispatch_via_agent_runtime(
             .map(|(name, w)| format!("{name} {}", w.unparseable))
             .collect();
         println!(
-            "{} staged finding(s) could not be parsed and were dropped ({}); every other finding \
+            "{} staged finding(s) could not be read and were dropped ({}); every other finding \
              is kept; findings.json lists them under unparseable_findings",
             funnel.merged.unparseable,
             by_walk.join(", ")
@@ -7564,6 +7564,7 @@ async fn dispatch_walks_concurrent(
             // so another walk reading it sees this walk's records.
             let run_rel = format!(".lyrik/state/runs/{run_id_t}");
             let run_dir_t = target_t.join(&run_rel);
+            let walk_dir_t = run_dir_t.join("staging").join(&walk_name);
             let gaps_coverage = chain_coverage.clone();
             let turns = super::lyrik_walks::drive_walk_turns(
                 &walk_name,
@@ -7589,11 +7590,12 @@ async fn dispatch_walks_concurrent(
                 || {
                     super::lyrik_ledger::open_claims_prompt(
                         &target_t,
-                        &run_dir_t.join("staging").join(&walk_name),
+                        &walk_dir_t,
                         &walk_name,
                         &run_id_t,
                     )
                 },
+                || super::lyrik_walks::repair_prompt(&walk_dir_t, &walk_name, &run_id_t),
             )
             .await;
             let coverage = {
@@ -8011,7 +8013,8 @@ fn aggregate_findings_multi(
             // A staged finding that cannot be read even with the control
             // characters in its strings escaped is dropped on its own,
             // with why; every other finding of the run is kept.
-            let mut parsed = match super::lyrik_walks::read_staged_json(p) {
+            // So is one with no location the runner can read.
+            let mut parsed = match super::lyrik_walks::read_staged_finding(p) {
                 Ok(v) => v,
                 Err(why) => {
                     counts.unparseable += 1;
@@ -9502,7 +9505,7 @@ fn aggregate_findings(source: &Path, dest: &Path, run_id: &str) -> Result<()> {
     let mut findings = Vec::with_capacity(entries.len());
     let mut unparseable = Vec::new();
     for p in &entries {
-        match super::lyrik_walks::read_staged_json(p) {
+        match super::lyrik_walks::read_staged_finding(p) {
             Ok(v) => findings.push(v),
             Err(why) => unparseable.push(serde_json::json!({
                 "file": p.file_name().map(|n| n.to_string_lossy().to_string()),
@@ -11963,6 +11966,11 @@ mod tests {
         std::fs::write(diff_dir.join("finding-001.json"), &tabbed).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&tabbed).is_err());
         std::fs::write(diff_dir.join("finding-002.json"), "{\"id\": \"cut off").unwrap();
+        // One with a text origin and no first line.
+        let mut no_line = finding("src/c.c", 30, "auth", "LOW");
+        no_line["location"] = serde_json::json!({"file": "src/c.c", "line": 30});
+        no_line["origin"] = serde_json::json!("src/c.c:20");
+        write_finding(&diff_dir, "finding-003.json", &no_line);
 
         let dest = tmp.path().join("findings.json");
         let sources = vec![
@@ -12001,7 +12009,13 @@ mod tests {
             "{files:?}"
         );
         let dropped = body["unparseable_findings"].as_array().unwrap();
-        assert_eq!(dropped.len(), 1, "{body}");
+        assert_eq!(dropped.len(), 2, "{body}");
+        assert!(
+            dropped[1]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("malformed: ")
+        );
         assert_eq!(dropped[0]["walk"], "differential-walk");
         assert!(
             dropped[0]["file"]
@@ -12009,8 +12023,8 @@ mod tests {
                 .unwrap()
                 .ends_with("finding-002.json")
         );
-        assert_eq!(funnel.merged.unparseable, 1);
-        assert_eq!(body["funnel"]["merged"]["unparseable"], 1, "{body}");
+        assert_eq!(funnel.merged.unparseable, 2);
+        assert_eq!(body["funnel"]["merged"]["unparseable"], 2, "{body}");
     }
 
     /// After a turn the runner rewrites a staged finding whose strings

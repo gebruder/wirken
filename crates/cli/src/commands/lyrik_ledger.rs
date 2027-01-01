@@ -662,6 +662,10 @@ fn staged_from(walk_dir: &Path, subs: &[&str]) -> Vec<StagedAt> {
             let Ok(v) = super::lyrik_walks::read_staged_json(&e.path()) else {
                 continue;
             };
+            // A finding the runner cannot read answers no claim.
+            if *sub == "findings" && super::lyrik_walks::malformed(&v).is_some() {
+                continue;
+            }
             let by_id = v
                 .get("stable_id")
                 .and_then(Value::as_str)

@@ -1442,6 +1442,76 @@ pub fn read_staged_json(path: &Path) -> std::result::Result<serde_json::Value, S
     }
 }
 
+/// Why a staged finding cannot be read, when it cannot: its `location` has
+/// no file or no first line, or its `origin` is not an object.
+pub fn malformed(finding: &serde_json::Value) -> Option<String> {
+    let mut why = Vec::new();
+    match finding.get("location") {
+        Some(l) if l.is_object() => {
+            if l.get("file")
+                .and_then(|f| f.as_str())
+                .is_none_or(|f| f.trim().is_empty())
+            {
+                why.push("`location.file` is missing");
+            }
+            if l.get("line_start")
+                .and_then(|n| n.as_u64())
+                .is_none_or(|n| n == 0)
+            {
+                why.push("`location.line_start` is not a line number");
+            }
+        }
+        _ => why.push("`location` is not an object"),
+    }
+    if finding
+        .get("origin")
+        .is_some_and(|o| !o.is_object() && !o.is_null())
+    {
+        why.push("`origin` is not an object");
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
+/// Read a staged finding: [`read_staged_json`], and refused when it is
+/// [`malformed`].
+pub fn read_staged_finding(path: &Path) -> std::result::Result<serde_json::Value, String> {
+    let v = read_staged_json(path)?;
+    match malformed(&v) {
+        Some(why) => Err(format!("malformed: {why}")),
+        None => Ok(v),
+    }
+}
+
+/// The turn that sends a walk its staged findings that cannot be read, for
+/// it to write them again. `None` when there is none.
+pub fn repair_prompt(walk_dir: &Path, walk: &str, run_id: &str) -> Option<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(walk_dir.join("findings"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    let list: String = files
+        .iter()
+        .filter_map(|p| {
+            let why = read_staged_finding(p).err()?;
+            Some(format!("- `{}`: {why}\n", p.file_name()?.to_string_lossy()))
+        })
+        .collect();
+    (!list.is_empty()).then(|| {
+        format!(
+            "The runner cannot read the findings of {walk} below. Write each file again, complete, \
+             under the same name in `.lyrik/state/runs/{run_id}/staging/{walk}/findings/`. \
+             `location` is an object with `file` (a path) and `line_start` (a line number). \
+             `origin`, if given, is an object with `file`, `function` and `line_start`; leave it \
+             out otherwise. Change nothing else about the finding. One still unreadable after \
+             this is recorded as malformed and not reported. Do not start new work.\n\n{list}"
+        )
+    })
+}
+
 /// Rewrite each staged finding and rejection that parses only once the
 /// control characters in its strings are escaped, so every later reader
 /// of the staging sees valid JSON. Run after each walk turn.
@@ -1597,6 +1667,10 @@ pub const CLAIM_ROUNDS: usize = 20;
 /// registered and left with no finding and no reason. It is sent once,
 /// when nothing else is left to send, held to [`CLAIM_ROUNDS`] tool rounds.
 /// A walk that spends them has still ended: what it left open is recorded.
+///
+/// `unreadable` returns the prompt that sends back the staged findings the
+/// runner cannot read. It is sent once, before the claims, under the same
+/// limit.
 #[allow(clippy::too_many_arguments)]
 pub async fn drive_walk_turns(
     walk_name: &str,
@@ -1609,6 +1683,7 @@ pub async fn drive_walk_turns(
     mut gaps: impl FnMut() -> Vec<super::lyrik_coverage::Gap> + Send,
     mut next_batch: impl FnMut() -> Option<String> + Send,
     mut open_claims: impl FnMut() -> Option<String> + Send,
+    mut unreadable: impl FnMut() -> Option<String> + Send,
 ) -> WalkTurns {
     let mut prompt = first_prompt;
     let mut skipped = Vec::new();
@@ -1618,12 +1693,14 @@ pub async fn drive_walk_turns(
     let mut batches = 0;
     let mut used = 0usize;
     let mut sent_gaps: Option<Vec<super::lyrik_coverage::Gap>> = None;
-    // How the walk ended before it was asked about its open claims.
-    let mut before_claims: Option<TurnEnd> = None;
+    // How the walk ended before it was sent its unreadable findings or
+    // asked about its open claims.
+    let mut before_closing: Option<TurnEnd> = None;
+    let (mut repaired, mut asked) = (false, false);
     loop {
         let end = session.send(prompt).await;
         let kept = staged();
-        let end = match (end, &before_claims) {
+        let end = match (end, &before_closing) {
             (Err(failure), Some(ended)) if failure.tool_rounds.is_some() => TurnEnd {
                 rounds: 0,
                 skipped: failure.skipped,
@@ -1672,10 +1749,17 @@ pub async fn drive_walk_turns(
         let unread = gaps();
         let progressed = sent_gaps.as_ref().is_none_or(|sent| *sent != unread);
         if unread.is_empty() || used >= rounds || !progressed {
-            if before_claims.is_none()
-                && let Some(ask) = open_claims()
-            {
-                before_claims = Some(end);
+            let mut ask = None;
+            if !repaired {
+                repaired = true;
+                ask = unreadable();
+            }
+            if ask.is_none() && !asked {
+                asked = true;
+                ask = open_claims();
+            }
+            if let Some(ask) = ask {
+                before_closing.get_or_insert(end);
                 session.limit_rounds(CLAIM_ROUNDS);
                 prompt = ask;
                 continue;
@@ -1902,6 +1986,7 @@ mod tests {
             Vec::new,
             || None,
             || None,
+            || None,
         )
         .await
     }
@@ -1973,6 +2058,7 @@ mod tests {
             },
             || None,
             || None,
+            || None,
         )
         .await;
         (out, session)
@@ -2001,11 +2087,62 @@ mod tests {
                 Vec::new,
                 || None,
                 || Some("open claims".to_string()),
+                || None,
             )
             .await;
             assert!(out.last.is_ok());
             assert_eq!(session.prompts, ["first prompt", "open claims"]);
             assert_eq!(session.limits, [CLAIM_ROUNDS]);
+        }
+    }
+
+    /// Findings the runner cannot read go back once, before the claims.
+    #[tokio::test]
+    async fn unreadable_findings_are_sent_back_once_before_the_claims() {
+        let mut session = Reading {
+            turns: vec![(50, None, Ok(())), (3, None, Err(())), (3, None, Ok(()))],
+            coverage: Default::default(),
+            prompts: Vec::new(),
+            limits: Vec::new(),
+        };
+        let out = drive_walk_turns(
+            "sink-walk",
+            "r1",
+            "first prompt".to_string(),
+            2,
+            60,
+            &mut session,
+            Vec::new,
+            Vec::new,
+            || None,
+            || Some("open claims".to_string()),
+            || Some("repair".to_string()),
+        )
+        .await;
+        assert!(out.last.is_ok());
+        assert_eq!(session.prompts, ["first prompt", "repair", "open claims"]);
+    }
+
+    #[test]
+    fn a_finding_with_no_first_line_or_a_text_origin_is_malformed() {
+        let good = serde_json::json!({"location": {"file": "a.c", "line_start": 3}});
+        assert_eq!(malformed(&good), None);
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("findings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("finding-001.json"), good.to_string()).unwrap();
+        assert_eq!(repair_prompt(tmp.path(), "sink-walk", "r1"), None);
+        for bad in [
+            serde_json::json!({"location": {"file": "a.c", "line": 3}, "origin": "a.c:1"}),
+            serde_json::json!({"location": "a.c:3"}),
+            serde_json::json!({"location": {"file": "a.c", "line_start": 3}, "origin": "a.c:1"}),
+        ] {
+            std::fs::write(dir.join("finding-002.json"), bad.to_string()).unwrap();
+            let p = repair_prompt(tmp.path(), "sink-walk", "r1").unwrap();
+            assert!(
+                p.contains("finding-002.json") && !p.contains("finding-001.json"),
+                "{p}"
+            );
         }
     }
 
@@ -2031,6 +2168,7 @@ mod tests {
             Vec::new,
             Vec::new,
             move || batches.pop_front(),
+            || None,
             || None,
         )
         .await;

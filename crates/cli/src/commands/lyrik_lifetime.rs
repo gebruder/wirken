@@ -3001,6 +3001,30 @@ fn macros_in(path: &str, text: &str) -> Vec<(String, MacroDef)> {
     out
 }
 
+/// The macro whose definition holds `line` (from 1): its name, and the
+/// first and last line of the definition.
+fn define_around(lines: &[String], line: usize) -> Option<(String, usize, usize)> {
+    let goes_on = |k: usize| lines.get(k).is_some_and(|l| l.trim_end().ends_with('\\'));
+    let mut start = line.checked_sub(1).filter(|k| *k < lines.len())?;
+    while start > 0 && goes_on(start - 1) {
+        start -= 1;
+    }
+    let name: String = lines[start]
+        .trim_start()
+        .strip_prefix('#')?
+        .trim_start()
+        .strip_prefix("define")?
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let mut end = line - 1;
+    while goes_on(end) && end + 1 < lines.len() {
+        end += 1;
+    }
+    (!name.is_empty()).then_some((name, start + 1, end + 1))
+}
+
 /// Every function-like macro the target defines, from its C sources,
 /// headers and header templates (`.h.in`).
 fn scan_macros(target: &Path) -> Macros {
@@ -3270,15 +3294,48 @@ impl<'a> Sources<'a> {
         self.files.get(file).and_then(Option::as_ref)
     }
 
-    /// The function `c` lies in, by name and span.
+    /// The function `c` lies in, by name and span, or the macro whose
+    /// definition it lies in.
     fn function_of(&mut self, c: &Cite) -> Option<Function> {
-        function_around(&self.get(&c.file)?.funcs, c.line).cloned()
+        if let Some(f) = function_around(&self.get(&c.file)?.funcs, c.line) {
+            return Some(f.clone());
+        }
+        self.macro_of(c)
+    }
+
+    /// The macro whose definition `c` lies in, outside any function.
+    fn macro_of(&mut self, c: &Cite) -> Option<Function> {
+        let src = self.get(&c.file)?;
+        if !is_c(&c.file) || function_around(&src.funcs, c.line).is_some() {
+            return None;
+        }
+        let (name, start, end) = define_around(&src.lines, c.line)?;
+        Some(Function {
+            name,
+            start,
+            body: start,
+            end,
+        })
     }
 
     fn masked_line(&mut self, c: &Cite) -> String {
-        self.get(&c.file)
-            .and_then(|s| s.masked.get(c.line.wrapping_sub(1)).cloned())
-            .unwrap_or_default()
+        let Some(src) = self.get(&c.file) else {
+            return String::new();
+        };
+        let line = src
+            .masked
+            .get(c.line.wrapping_sub(1))
+            .cloned()
+            .unwrap_or_default();
+        // The first line of a macro, blanked with the other directives.
+        if line.trim().is_empty()
+            && let Some(text) = src.lines.get(c.line.wrapping_sub(1))
+            && is_c(&c.file)
+            && define_around(&src.lines, c.line).is_some()
+        {
+            return mask(text);
+        }
+        line
     }
 
     /// Why `c` does not resolve, if it does not: the file, the line and
@@ -3731,6 +3788,20 @@ fn evidence_unplaced(sources: &mut Sources, site: &Site, evidence: &[Vec<Cite>])
     }
     // A site that is a whole function is answered by any line of it.
     if site.kind.whole() && site.function.is_some() {
+        return why;
+    }
+    // So is a macro, by a line of its definition or one that uses it.
+    if let Some(m) = sources.macro_of(&site_cite(site)) {
+        let placed = evidence.iter().flatten().any(|c| {
+            (c.file == site.file && m.start <= c.line && c.line <= m.end)
+                || has_ident(&sources.masked_line(c), &m.name)
+        });
+        if !placed {
+            why.push(format!(
+                "no cited line is in the definition of `{}` or uses it",
+                m.name
+            ));
+        }
         return why;
     }
     let site_names = names_in(&sources.masked_line(&site_cite(site)));
@@ -5127,7 +5198,7 @@ static void f(struct a *x, struct b *y, struct r *r)
         );
         write(
             "api.js",
-            "function load(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction again(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction show(id) {\n  ensure(id);\n  const x = Cache.getThing(id);\n  return x.name;\n}\nfunction other(id) {\n  const y = Cache.getThing(id);\n  return y.name;\n}\nfunction ensure(id) {\n  if (!Cache.getThing(id)) throw new Error(id);\n}\n",
+            "function load(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction again(id) {\n  const x = Cache.getThing(id);\n  if (!x) return;\n  x.go();\n}\nfunction show(id) {\n  ensure(id);\n  const x = Cache.getThing(id);\n  save(x);\n  return x.name;\n}\nfunction other(id) {\n  const y = Cache.getThing(id);\n  save(y);\n  return y.name;\n}\nfunction ensure(id) {\n  if (!Cache.getThing(id)) throw new Error(id);\n}\n",
         );
         let scoped: Vec<ScopedFile> = ["api.js", "page.php"]
             .iter()
@@ -5145,7 +5216,7 @@ static void f(struct a *x, struct b *y, struct r *r)
             at,
             [
                 ("api.js", 13, SiteKind::EmptyResult, Some("show")),
-                ("api.js", 17, SiteKind::EmptyResult, Some("other")),
+                ("api.js", 18, SiteKind::EmptyResult, Some("other")),
                 ("page.php", 3, SiteKind::OutputEncoding, None),
             ]
         );
@@ -5164,11 +5235,11 @@ static void f(struct a *x, struct b *y, struct r *r)
         let cite = |f: &str, line: usize, quote: &str| serde_json::json!({"file": f, "line": line, "quote": quote});
         verdict(
             1,
-            serde_json::json!({"file": "api.js", "line": 13, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);"), cite("api.js", 21, "throw new Error(id)")]]}),
+            serde_json::json!({"file": "api.js", "line": 13, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);"), cite("api.js", 23, "throw new Error(id)")]]}),
         );
         verdict(
             2,
-            serde_json::json!({"file": "api.js", "line": 17, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);")]]}),
+            serde_json::json!({"file": "api.js", "line": 18, "holds": true, "guarantee": "checked", "why": "refused before", "evidence": [[cite("api.js", 12, "ensure(id);")]]}),
         );
         verdict(
             3,
@@ -5187,6 +5258,37 @@ static void f(struct a *x, struct b *y, struct r *r)
             s.checks
         );
         assert!(check_failed_sites(&s).is_empty());
+    }
+
+    /// A site in a macro is answered by a line of its definition, or by one
+    /// of a function that uses it, and by no other.
+    #[test]
+    fn a_macro_s_definition_is_the_scope_of_its_site() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("m.c"),
+            "#define IS_NAME(k) \\\n  ((k) == K_A || (k) == K_B)\nint f(int k)\n{\n  return IS_NAME(k);\n}\nint g(int k)\n{\n  return k;\n}\n",
+        )
+        .unwrap();
+        let site = Site::at("m.c", 1, SiteKind::MissingGuard, "IS_NAME".into(), None);
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(staging.join(VERDICTS_DIR)).unwrap();
+        for (line, quote, state) in [
+            (1, "#define IS_NAME(k)", SiteState::Cleared),
+            (2, "(k) == K_A", SiteState::Cleared),
+            (5, "return IS_NAME(k);", SiteState::Cleared),
+            (9, "return k;", SiteState::Unreviewed),
+        ] {
+            std::fs::write(
+                staging.join(VERDICTS_DIR).join("site-1.json"),
+                serde_json::json!({"file": "m.c", "line": 1, "holds": true, "guarantee": "checked",
+                    "why": "each member is decided", "evidence": [[{"file": "m.c", "line": line, "quote": quote}]]})
+                .to_string(),
+            )
+            .unwrap();
+            let s = settle(tmp.path(), &staging, std::slice::from_ref(&site), &[]);
+            assert_eq!(s.checks[0].state, state, "{line}: {:?}", s.checks);
+        }
     }
 
     /// The expectations are class knowledge: no CVE identifier and no

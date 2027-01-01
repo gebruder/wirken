@@ -32,6 +32,12 @@ tagged.
 
 ### Changed
 
+- Lyrik: a staged finding with no `location.line_start`, or an `origin` that is not
+  an object, goes back to its walk once and is listed under `unparseable_findings`
+  if it is still unreadable ([lyrik.md](docs/lyrik.md#reports-and-audit)).
+- Lyrik: the lifetime review takes a macro's definition as the scope of a site in
+  it, and lists an empty lookup result in JavaScript only where it reaches a
+  permission decision or a write.
 - Lyrik: a walk drops a claim it registered only by citing the line of the
   repository that defeats it or the staged finding it repeats. Any other claim is
   reported as a finding with `unproven` and `confidence` `low`. A walk is asked
